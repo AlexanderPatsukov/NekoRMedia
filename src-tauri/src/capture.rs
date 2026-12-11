@@ -42,6 +42,18 @@ const HUD_AHEAD: i64 = 300_000;
 const HUD_SETTLE: Duration = Duration::from_millis(450);
 /// The longest a scene change waits for its HUD pictures.
 const HUD_WAIT: Duration = Duration::from_millis(2000);
+/// The `scale` options that turn RGB (a display, a window, the HUD) into YUV the way OBS does and players expect of HD
+/// video: BT.709, limited range. ffmpeg's default is BT.601, and the recordings were not tagged at all, so players
+/// (which take untagged HD for BT.709) showed them with shifted colours: reds and greens off, a dull picture.
+const TO_709: &str = "out_color_matrix=bt709:out_range=tv";
+/// Inside the run's graph the pictures stay untagged: ffmpeg 7.1 and later negotiate colour spaces, and one tagged
+/// input of an `overlay` among untagged ones would make it convert the others (and those from the feeds are already
+/// BT.709). Only the picture going to the encoder is tagged (`TAG_709`).
+const UNTAG: &str = "setparams=colorspace=unknown:range=unknown";
+/// The tags of the picture that goes to the encoder (it writes them into the video, see `COLOR_ARGS`).
+const TAG_709: &str = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
+/// The encoder's colour tags: BT.709, limited range (as OBS writes them).
+const COLOR_ARGS: [&str; 8] = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"];
 
 fn yes() -> bool {
     true
@@ -409,6 +421,16 @@ impl CaptureConfig {
     }
     fn is_camera(&self, k: usize) -> bool {
         matches!(self.slots.get(k).and_then(|&s| self.sources.get(s)), Some(Source::Camera(_)))
+    }
+    /// Whether source `si` comes into the run as RGB (GDI grabs it, or it is the avatar), so the run turns it into YUV
+    /// itself. Displays and games from a feed come as YUV already (BT.709: see `display_args`).
+    fn rgb_source(&self, si: usize) -> bool {
+        match self.sources.get(si) {
+            Some(Source::Screen(s)) => s.gdi && !s.test,
+            Some(Source::Window(w)) => !w.test && !w.missing && !(w.game && w.feed.is_some()),
+            Some(Source::Avatar(_)) => true,
+            _ => false,
+        }
     }
     /// The sources that go in (some slot shows them), by ffmpeg input: input `i` is read by sources `inputs()[i]`.
     fn inputs(&self) -> Vec<Vec<usize>> {
@@ -879,7 +901,7 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
                         // the crop changes size (the one ffmpeg would insert keeps converting the old size)
                         let on = planes_on.get(idx).copied().flatten();
                         let [x, y, cw, ch] = on.unwrap_or(NO_CROP);
-                        g.push(format!("[{i}:v]settb=AVTB,setpts=PTS-{},crop@k{set}_{j}=w={cw}:h={ch}:x={x}:y={y},scale@y{set}_{j}=w={cw}:h={ch},format=yuva420p[h{set}_{j}]", t0 - HUD_AHEAD));
+                        g.push(format!("[{i}:v]settb=AVTB,setpts=PTS-{},crop@k{set}_{j}=w={cw}:h={ch}:x={x}:y={y},scale@y{set}_{j}=w={cw}:h={ch}:{TO_709},format=yuva420p,{UNTAG}[h{set}_{j}]", t0 - HUD_AHEAD));
                         over(g, cur, &format!("h{set}_{j}"), &format!("h{set}_{j}"), x, y, on.is_some(), "repeat");
                     }
                 }
@@ -918,7 +940,9 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
                     // the avatar keeps its transparency (the overlay blends it in)
                     let is_avatar = matches!(c.slots.get(k).and_then(|&s| c.sources.get(s)), Some(Source::Avatar(_)));
                     let pf = if is_avatar { "yuva420p" } else { "yuv420p" };
-                    g.push(format!("[{feed}]crop@x{k}=w={xw}:h={xh}:x={xx}:y={xy},scale@r{k}=w={sw}:h={sh}:eval=frame,format={pf},setsar=1[v{k}]"));
+                    // a source that comes as RGB is turned into YUV here: as BT.709 (see TO_709)
+                    let (to, untag) = if c.slots.get(k).is_some_and(|&s| c.rgb_source(s)) { (format!(":{TO_709}"), format!(",{UNTAG}")) } else { (String::new(), String::new()) };
+                    g.push(format!("[{feed}]crop@x{k}=w={xw}:h={xh}:x={xx}:y={xy},scale@r{k}=w={sw}:h={sh}:eval=frame{to},format={pf}{untag},setsar=1[v{k}]"));
                     let (x, y) = at(v);
                     // the avatar's feed ends a moment before the run when it stops: its last frame stays
                     over(&mut g, &mut cur, &format!("v{k}"), &format!("r{k}"), x, y, v.is_some(), if is_avatar { "repeat" } else { "pass" });
@@ -933,11 +957,11 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
             if live {
                 if two {
                     g.push(format!("[{b}]fps={fps},split=3[r0][q0][p0]"));
-                    g.push("[q0]format=nv12[q]".into());
+                    g.push(format!("[q0]format=nv12,{TAG_709}[q]"));
                 } else {
                     g.push(format!("[{b}]fps={fps},split[r0][p0]"));
                 }
-                g.push("[r0]format=nv12[r]".into());
+                g.push(format!("[r0]format=nv12,{TAG_709}[r]"));
                 g.push(format!("[p0]fps={pfps},scale={}:-2,format=yuvj420p[p]", c.preview_width));
             } else {
                 g.push(format!("[{b}]fps={pfps},scale={}:-2,format=yuvj420p[p]", c.preview_width));
@@ -952,6 +976,10 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
         if has_video {
             push(&mut a, &["-map", "[r]"]);
             a.extend(video_codec_args(enc, fps, c.quality, c.bitrate, streaming, &c.preset));
+            // the picture is BT.709 (on the fast path the encoder converts the display's RGB itself and tags it)
+            if !fast {
+                push(&mut a, &COLOR_ARGS);
+            }
         }
         if let Some(ai) = audio_in {
             aac(&mut a, ai);
@@ -979,6 +1007,7 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
             if has_video {
                 push(&mut a, &["-map", "[q]"]);
                 a.extend(video_codec_args(enc, fps, c.record_quality.unwrap_or(c.quality), c.bitrate, false, &c.preset));
+                push(&mut a, &COLOR_ARGS);
             }
             if let Some(ai) = audio_in {
                 aac(&mut a, ai);
@@ -1745,6 +1774,45 @@ pub struct Session {
     /// wall-clock µs of the run's zero
     #[cfg_attr(not(test), allow(dead_code))]
     pub t0: i64,
+    /// Windows' 1 ms timer while it runs
+    _timer: FineTimer,
+}
+
+/// While a run goes on, this program's threads wake within a millisecond of when they ask to (Windows' default is its
+/// 15.6 ms tick). The relays send each display's frames on a clock of their own: at 60 frames a second (16.7 ms apart)
+/// a 15.6 ms tick made them come 15.6 or 31.2 ms apart, so the run showed some frames twice and skipped others (the
+/// recording jerked, worse than OBS). Windows 11 ignores the request of a program whose window is minimized or covered
+/// unless it says otherwise, and the window usually is while the desktop is recorded, so it says so.
+struct FineTimer;
+
+impl FineTimer {
+    fn new() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                PROCESS_POWER_THROTTLING_STATE,
+            };
+            // control the "ignore timer resolution" throttling, and turn it off (an older Windows: the call fails, harmless)
+            let st = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                StateMask: 0,
+            };
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st as *const _ as *const core::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+            windows_sys::Win32::Media::timeBeginPeriod(1);
+        }
+        FineTimer
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::Media::timeEndPeriod(1);
+        }
+    }
 }
 
 fn parse_progress(line: &str, st: &mut Stats) {
@@ -1852,6 +1920,8 @@ impl Session {
     /// the HUD pictures (none: they are left out).
     pub fn start(mut cfg: CaptureConfig, urls: Vec<String>, audio: Option<&AudioEngine>, hud: Option<Arc<HudStore>>) -> anyhow::Result<Session> {
         cfg.sanitize();
+        // before the relays start (see FineTimer)
+        let timer = FineTimer::new();
         let bin = ffmpeg::ffmpeg_path().ok_or_else(|| anyhow::anyhow!("ffmpeg not found"))?;
         let mut missing = Vec::new();
         // windows by the title they have now (gdigrab gives up on the whole run when one is not there)
@@ -1948,8 +2018,9 @@ impl Session {
                 let l = std::net::TcpListener::bind("127.0.0.1:0")?;
                 let f = Feed { port: l.local_addr()?.port(), width: rw, height: rh, fps: feed_fps };
                 let args = display_args(index, rect, &f, cursor);
+                let keep = format!("display {index} {rect:?} {rw}x{rh}");
                 let (stop, b, f2) = (hud_stop.clone(), bin.clone(), f.clone());
-                threads.push(std::thread::Builder::new().name(format!("capture-display{}", group[0])).spawn(move || relay(l, b, f2, stop, move || Some(args.clone())))?);
+                threads.push(std::thread::Builder::new().name(format!("capture-display{}", group[0])).spawn(move || relay(l, b, f2, stop, Some(keep), move || Some(args.clone())))?);
                 if let Some(Source::Screen(s)) = cfg.sources.get_mut(group[0]) {
                     s.feed = Some(f);
                 }
@@ -2008,7 +2079,7 @@ impl Session {
             }
         }
         let rec_in_tee = cfg.record.is_some() && !cfg.two_encodings(!urls.is_empty());
-        Ok(Session { child, stdin, stats, frame, threads, audio: link, hud_stop, ctl, rec_in_tee, inputs, missing, cfg, started: Instant::now(), t0 })
+        Ok(Session { child, stdin, stats, frame, threads, audio: link, hud_stop, ctl, rec_in_tee, inputs, missing, cfg, started: Instant::now(), t0, _timer: timer })
     }
 
     pub fn running(&mut self) -> bool {
@@ -2387,7 +2458,7 @@ fn game_args(hwnd: isize, f: &Feed, cursor: bool) -> Vec<String> {
         f.height,
         cursor as u8
     );
-    ["-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", &spec, "-vf", "hwdownload,format=bgra,format=yuv420p", "-f", "rawvideo", "pipe:1"].iter().map(|x| x.to_string()).collect()
+    ["-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", &spec, "-vf", &format!("hwdownload,format=bgra,scale={TO_709},format=yuv420p"), "-f", "rawvideo", "pipe:1"].iter().map(|x| x.to_string()).collect()
 }
 
 /// The ffmpeg that grabs a display (`index`) by Desktop Duplication: all of it or the part `rect` (x, y, width,
@@ -2398,7 +2469,7 @@ fn display_args(index: u32, rect: Option<[i32; 4]>, f: &Feed, cursor: bool) -> V
     if let Some([x, y, w, h]) = rect {
         spec += &format!(":video_size={w}x{h}:offset_x={x}:offset_y={y}");
     }
-    let vf = format!("hwdownload,format=bgra,scale={}:{},format=yuv420p", f.width, f.height);
+    let vf = format!("hwdownload,format=bgra,scale={}:{}:{TO_709},format=yuv420p", f.width, f.height);
     ["-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", &spec, "-vf", &vf, "-f", "rawvideo", "pipe:1"].iter().map(|x| x.to_string()).collect()
 }
 
@@ -2406,7 +2477,8 @@ fn display_args(index: u32, rect: Option<[i32; 4]>, f: &Feed, cursor: bool) -> V
 /// later, or one that made a new window, shows up by itself.
 fn feed_game(l: std::net::TcpListener, bin: std::path::PathBuf, win: WindowSrc, f: Feed, stop: Arc<AtomicBool>) {
     let f2 = f.clone();
-    relay(l, bin, f, stop, move || {
+    let keep = format!("game {} {}x{}", win.exe.as_deref().unwrap_or(&win.title), f.width, f.height);
+    relay(l, bin, f, stop, Some(keep), move || {
         let open = open_windows();
         let infos: Vec<WindowInfo> = open.iter().map(|(x, _)| x.clone()).collect();
         let i = find_game_at(&win, &infos)?;
@@ -2419,13 +2491,19 @@ fn feed_game(l: std::net::TcpListener, bin: std::path::PathBuf, win: WindowSrc, 
 /// may stop giving frames (a game minimized or not drawing; the run would wait on it), so the last one is sent again
 /// meanwhile; and it is started again whenever it ends (the game closed, the display taken by a fullscreen game or the
 /// sign-in screen: Desktop Duplication's "access lost").
-fn relay(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop: Arc<AtomicBool>, mut args: impl FnMut() -> Option<Vec<String>> + Send + 'static) {
+///
+/// `keep` names what it grabs (a display and its part, a game) for `LAST_FRAMES`: the run starts with the last frame the
+/// previous run of the same thing had, not black.
+fn relay(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop: Arc<AtomicBool>, keep: Option<String>, mut args: impl FnMut() -> Option<Vec<String>> + Send + 'static) {
     let (w, h) = (f.width as usize, f.height as usize);
     let size = w * h * 3 / 2;
-    let mut black = vec![16u8; w * h];
-    black.resize(size, 128);
+    let first = keep.as_deref().and_then(|k| last_frame(k, size)).unwrap_or_else(|| {
+        let mut black = vec![16u8; w * h];
+        black.resize(size, 128);
+        black
+    });
     // the latest frame and how many came (a new one wakes the sender)
-    let latest = Arc::new((Mutex::new((black, 0u64)), Condvar::new()));
+    let latest = Arc::new((Mutex::new((first, 0u64)), Condvar::new()));
     let child: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
     let debug = std::env::var_os("NV_CAPTURE_DEBUG").is_some();
     // the grabber: runs the ffmpeg, keeps its latest frame
@@ -2520,6 +2598,34 @@ fn relay(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop: Arc<A
     if let Ok(g) = grab {
         let _ = g.join();
     }
+    // its last frame, for the next run of the same thing
+    if let Some(k) = keep {
+        let g = latest.0.lock().unwrap();
+        if g.1 > 0 {
+            keep_frame(k, g.0.clone());
+        }
+    }
+}
+
+/// The last frame of what a relay grabbed (by its `keep` name, see `relay`). Starting or stopping a recording, or a
+/// change to the scene, starts a new run, and each of its displays a new ffmpeg, which takes a moment to give its first
+/// frame: the run used to show black meanwhile, so the preview blinked and every recording began with black frames.
+static LAST_FRAMES: Mutex<Vec<(String, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+/// How many `LAST_FRAMES` are kept (the oldest goes first).
+const LAST_FRAMES_KEPT: usize = 8;
+
+fn keep_frame(key: String, frame: Vec<u8>) {
+    let mut all = LAST_FRAMES.lock().unwrap();
+    all.retain(|(k, _)| *k != key);
+    if all.len() >= LAST_FRAMES_KEPT {
+        all.remove(0);
+    }
+    all.push((key, Arc::new(frame)));
+}
+
+/// The kept frame of `key`, if one of `size` bytes is there.
+fn last_frame(key: &str, size: usize) -> Option<Vec<u8>> {
+    LAST_FRAMES.lock().unwrap().iter().find(|(k, f)| k == key && f.len() == size).map(|(_, f)| f.as_ref().clone())
 }
 
 /// The sources a run lost: those missing from the start, then those whose input ended with an error (ffmpeg's input
@@ -2680,6 +2786,8 @@ mod tests {
         let g = graph(&a);
         assert!(g.starts_with("[0:v]settb=AVTB,setpts=PTS-STARTPTS+if(eq(N\\,0)\\,st(0\\,RTCTIME-1000)\\,ld(0)),fps=60,split[r][p0]"), "{g}");
         assert!(s.contains("-c:v h264_nvenc -preset p7 -tune hq -rc vbr -cq 20"), "{s}");
+        // the encoder converts the display's RGB itself and tags it: no tags of ours
+        assert!(!s.contains("-colorspace"), "{s}");
         assert!(s.contains("-i tcp://127.0.0.1:5555") && s.contains("-map 1:a -c:a aac -b:a 160k"), "{s}");
         assert!(s.contains("-f tee [f=matroska]C:/Rec/a b.mkv"), "{s}");
         assert!(s.ends_with("-map [p] -c:v mjpeg -q:v 7 -f image2pipe pipe:1"), "{s}");
@@ -2731,8 +2839,8 @@ mod tests {
         // the camera's square cut is hidden (it is round), tiny; the round one is 360 across
         assert!(g.contains("crop@r1=w='min(iw\\,ih*1.20333)':h='min(ih\\,iw/1.20333)',scale@r1=w=2:h=2:eval=frame"), "{g}");
         assert!(g.contains("alphamerge,scale@c1=w=360:h=360:eval=frame"), "{g}");
-        assert!(g.contains("[4:v]settb=AVTB,setpts=PTS--299993,crop@k0_0=w=1920:h=1080:x=0:y=0,scale@y0_0=w=1920:h=1080,format=yuva420p[h0_0]"), "{g}");
-        assert!(g.contains("[7:v]settb=AVTB,setpts=PTS--299993,crop@k1_0=w=2:h=2:x=0:y=0,scale@y1_0=w=2:h=2,format=yuva420p[h1_0]"), "{g}");
+        assert!(g.contains("[4:v]settb=AVTB,setpts=PTS--299993,crop@k0_0=w=1920:h=1080:x=0:y=0,scale@y0_0=w=1920:h=1080:out_color_matrix=bt709:out_range=tv,format=yuva420p,setparams=colorspace=unknown:range=unknown[h0_0]"), "{g}");
+        assert!(g.contains("[7:v]settb=AVTB,setpts=PTS--299993,crop@k1_0=w=2:h=2:x=0:y=0,scale@y1_0=w=2:h=2:out_color_matrix=bt709:out_range=tv,format=yuva420p,setparams=colorspace=unknown:range=unknown[h1_0]"), "{g}");
         in_order(
             &g,
             &[
@@ -2956,7 +3064,7 @@ mod tests {
         // its ffmpeg: Windows Graphics Capture of that window, nothing else
         let f = Feed { port: 5000, width: 1280, height: 720, fps: 60 };
         let a = game_args(0x1234, &f, false).join(" ");
-        assert!(a.contains("-i gfxcapture=hwnd=4660:max_framerate=60:width=1280:height=720:resize_mode=scale_aspect:capture_cursor=0 ") && a.ends_with("-f rawvideo pipe:1"), "{a}");
+        assert!(a.contains("-i gfxcapture=hwnd=4660:max_framerate=60:width=1280:height=720:resize_mode=scale_aspect:capture_cursor=0 ") && a.ends_with("-vf hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p -f rawvideo pipe:1"), "{a}");
         // the run reads it from the feed's socket, laid out like a window
         let mut c = cfg();
         let Source::Window(mut w) = s else { unreachable!() };
@@ -3011,7 +3119,7 @@ mod tests {
         // that ffmpeg: Desktop Duplication of that part, scaled to the feed's size (the display's may change)
         let f = Feed { port: 5001, width: 800, height: 450, fps: 30 };
         let a = display_args(1, Some([100, 50, 800, 450]), &f, true).join(" ");
-        assert!(a.contains("-i ddagrab=output_idx=1:framerate=30:draw_mouse=1:video_size=800x450:offset_x=100:offset_y=50 -vf hwdownload,format=bgra,scale=800:450,format=yuv420p -f rawvideo pipe:1"), "{a}");
+        assert!(a.contains("-i ddagrab=output_idx=1:framerate=30:draw_mouse=1:video_size=800x450:offset_x=100:offset_y=50 -vf hwdownload,format=bgra,scale=800:450:out_color_matrix=bt709:out_range=tv,format=yuv420p -f rawvideo pipe:1"), "{a}");
         assert!(!display_args(0, None, &f, false).join(" ").contains("offset_x"));
         // the run reads the feed (no grab of its own), each source cut from the rectangle
         c.sources.pop();
@@ -3042,7 +3150,7 @@ mod tests {
         let at = a.len() - 3;
         a.splice(at..at, ["-t".to_string(), "1".to_string()]);
         let t = std::thread::spawn(move || {
-            relay(l, ffmpeg::ffmpeg_path().unwrap(), f2, s2, move || {
+            relay(l, ffmpeg::ffmpeg_path().unwrap(), f2, s2, None, move || {
                 n2.fetch_add(1, Ordering::Relaxed);
                 Some(a.clone())
             })
@@ -3088,7 +3196,7 @@ mod tests {
         a[vf] = a[vf].replace("format=bgra,", &format!("format=bgra,{tag}"));
         let stop = Arc::new(AtomicBool::new(false));
         let (f2, s2, b2) = (f.clone(), stop.clone(), bin.clone());
-        let relay_t = std::thread::spawn(move || relay(l, b2, f2, s2, move || Some(a.clone())));
+        let relay_t = std::thread::spawn(move || relay(l, b2, f2, s2, None, move || Some(a.clone())));
         let mut c = cfg();
         c.record = live.clone();
         c.fps = rate;
@@ -3184,7 +3292,7 @@ mod tests {
         assert_eq!(a[i - 1..i + 7], ["-f", "gdigrab", "-framerate", "60", "-draw_mouse", "0", "-i", "title=Notes — a [b]: c"]);
         let g = graph(&a);
         assert!(g.contains("[1:v]settb=AVTB") && g.contains(",setsar=1[s1_0]") && !g.contains("[1:v]hwdownload"), "{g}");
-        assert!(g.contains("[s1_0]crop@x1=w=iw*1.00000:h=ih*1.00000:x=iw*0.00000:y=ih*0.00000,scale@r1=w=1280:h=720:eval=frame,format=yuv420p,setsar=1[v1]") && g.contains("overlay@r1=x=100:y=50:enable=1:eof_action=pass"), "{g}");
+        assert!(g.contains("[s1_0]crop@x1=w=iw*1.00000:h=ih*1.00000:x=iw*0.00000:y=ih*0.00000,scale@r1=w=1280:h=720:eval=frame:out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=unknown:range=unknown,setsar=1[v1]") && g.contains("overlay@r1=x=100:y=50:enable=1:eof_action=pass"), "{g}");
         assert!(!g.contains("hflip@m1") && !g.contains("overlay@c1"), "{g}");
         // the cursor drawn in; a window alone is not the fast path
         let Source::Window(w) = &mut c.sources[1] else { unreachable!() };
@@ -3418,7 +3526,7 @@ mod tests {
         let all = a.join(" ");
         assert!(all.contains("color=c=black@0.0:s=720x960"), "a transparent stand-in without a feed: {all}");
         let fc = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
-        assert!(fc.contains("scale@r1=w=720:h=960:eval=frame,format=yuva420p"), "{fc}");
+        assert!(fc.contains("scale@r1=w=720:h=960:eval=frame:out_color_matrix=bt709:out_range=tv,format=yuva420p,setparams=colorspace=unknown:range=unknown,"), "{fc}");
         assert!(fc.contains("scale@r0=w=2560:h=1440:eval=frame,format=yuv420p,"), "{fc}");
         // with a feed: raw RGBA from its socket
         let mut c2 = c.clone();
@@ -3583,9 +3691,68 @@ mod tests {
         let launched = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as i64 - t0) as f64 / 1e6;
         let v0 = start_of("video");
         assert!(v0 > 0.0 && v0 < launched, "the picture starts at {v0:.3} s ({starts})");
+        // tagged BT.709, limited range, as OBS records (players took the untagged picture for BT.709 anyway)
+        let tags = ffmpeg::ffprobe().unwrap().args(["-select_streams", "v", "-show_entries", "stream=color_space,color_primaries,color_transfer,color_range", "-of", "csv=p=0"]).arg(&rec).output().unwrap().stdout;
+        let tags = String::from_utf8_lossy(&tags).trim().to_string();
+        assert_eq!(tags, "tv,bt709,bt709,bt709", "the recording's colour tags");
         let mp4 = finish_recording(&rec.to_string_lossy(), true).unwrap();
         assert!(mp4.ends_with(".mp4") && !rec.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RGB becomes YUV as BT.709 (`TO_709`, as a display's or a game's ffmpeg converts it): pure red is Y 63, Cb 102,
+    /// Cr 240 (BT.601, ffmpeg's default, gives Y 81, Cb 90).
+    #[test]
+    fn rgb_becomes_bt709() {
+        let out = ffmpeg::ffmpeg()
+            .unwrap()
+            .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=16x16,format=bgra", "-vf", &format!("scale={TO_709},format=yuv420p"), "-frames:v", "1", "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(out.len(), 16 * 16 * 3 / 2);
+        let (y, cb, cr) = (out[0] as i32, out[256] as i32, out[256 + 64] as i32);
+        assert!((y - 63).abs() <= 1 && (cb - 102).abs() <= 1 && (cr - 240).abs() <= 1, "Y {y} Cb {cb} Cr {cr}");
+    }
+
+    /// The picture that goes to the encoder is tagged BT.709, the run's graph inside stays untagged (see `UNTAG`).
+    #[test]
+    fn the_encoded_picture_is_tagged_bt709() {
+        let mut c = cfg();
+        c.sources = vec![screen(1920, 1080, true)];
+        c.slots = vec![0];
+        c.place.slots = vec![at([0, 0, 960, 540])];
+        c.record = Some("C:/Rec/a.mkv".into());
+        let a = build_args(&c, &[], 0, None, &[], Some(1), &[]);
+        let (s, g) = (joined(&a), graph(&a));
+        assert!(g.contains("[r0]format=nv12,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[r]"), "{g}");
+        assert!(s.contains("-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"), "{s}");
+        // a source that comes as YUV (a feed, a test picture) is not converted again
+        assert!(g.contains("scale@r0=w=960:h=540:eval=frame,format=yuv420p,setsar=1[v0]"), "{g}");
+    }
+
+    /// A relay starts with the last frame the previous run of the same thing sent, not black (see `LAST_FRAMES`).
+    #[test]
+    fn a_relay_starts_with_the_last_frame() {
+        let size = 16 * 16 * 3 / 2;
+        keep_frame("test relay".into(), vec![77; size]);
+        // a frame of another size is not taken
+        assert!(last_frame("test relay", size + 1).is_none());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let f = Feed { port: l.local_addr().unwrap().port(), width: 16, height: 16, fps: 30 };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (f2, s2) = (f.clone(), stop.clone());
+        // its ffmpeg never starts: what the run gets meanwhile
+        let t = std::thread::spawn(move || relay(l, PathBuf::from("none"), f2, s2, Some("test relay".into()), || None));
+        let mut s = TcpStream::connect(("127.0.0.1", f.port)).unwrap();
+        let mut buf = vec![0u8; size];
+        s.read_exact(&mut buf).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(s);
+        t.join().unwrap();
+        assert!(buf.iter().all(|&b| b == 77), "the first frame is the kept one");
+        // nothing grabbed this time: the kept frame stays as it was
+        assert!(last_frame("test relay", size).is_some_and(|f| f.iter().all(|&b| b == 77)));
     }
 
     /// A window of this process (a plain "STATIC" one, white), shown without taking the focus until `stop`.

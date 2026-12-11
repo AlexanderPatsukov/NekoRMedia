@@ -32,8 +32,8 @@ cpal = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5"
-# stream keys kept encrypted for the user (DPAPI); the windows a window capture can show
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm", "Win32_System_Threading"] }
+# stream keys kept encrypted for the user (DPAPI); the windows a window capture can show; a 1 ms timer while recording
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_Media"] }
 
 [profile.dev.package."*"]
 opt-level = 3
