@@ -568,7 +568,9 @@ async fn capture_camera_modes(name: String) -> Result<Vec<capture::CamMode>, Str
 }
 
 /// Opens (or reopens) the sound devices. Not while a recording with sound runs: its sound comes from them.
-#[tauri::command]
+// async: off the main thread, which must stay free (a capture lock held while the app's own windows are asked for
+// their titles would otherwise hang it)
+#[tauri::command(async)]
 fn capture_audio(state: State<'_, AppState>, mic: Option<capaudio::AudioSrc>, system: Option<capaudio::AudioSrc>) -> Result<(), String> {
     if let Some(s) = state.capture.lock().unwrap().as_ref() {
         if s.cfg.live() && s.cfg.audio {
@@ -584,7 +586,9 @@ fn capture_audio(state: State<'_, AppState>, mic: Option<capaudio::AudioSrc>, sy
 }
 
 /// Live changes to a source's level (also while recording).
-#[tauri::command]
+// async: off the main thread, which must stay free (a capture lock held while the app's own windows are asked for
+// their titles would otherwise hang it)
+#[tauri::command(async)]
 fn capture_gain(state: State<'_, AppState>, which: String, gain: f32, muted: bool) {
     if let Some(a) = state.cap_audio.lock().unwrap().as_ref() {
         if which == "mic" {
@@ -616,9 +620,8 @@ async fn capture_start(app: AppHandle, cfg: capture::CaptureConfig) -> Result<()
             }
         }
         st.hud.keep(cfg.huds());
-        let audio = st.cap_audio.lock().unwrap();
-        let s = capture::Session::start(cfg, urls, audio.as_ref(), Some(st.hud.clone())).map_err(err)?;
-        drop(audio);
+        // the sound engine's lock is taken inside, only where the run hooks into it (see Session::start)
+        let s = capture::Session::start(cfg, urls, Some(&st.cap_audio), Some(st.hud.clone())).map_err(err)?;
         *st.capture.lock().unwrap() = Some(s);
         Ok(())
     })
@@ -653,7 +656,9 @@ async fn capture_avatar(request: tauri::ipc::Request<'_>) -> Result<(), String> 
 }
 
 /// Where the running capture shows each slot, and which set of HUD pictures (at once, while it goes on).
-#[tauri::command]
+// async: off the main thread, which must stay free (a capture lock held while the app's own windows are asked for
+// their titles would otherwise hang it)
+#[tauri::command(async)]
 fn capture_place(state: State<'_, AppState>, place: capture::Place) {
     if let Some(s) = state.capture.lock().unwrap().as_ref() {
         s.place(place);
@@ -661,7 +666,9 @@ fn capture_place(state: State<'_, AppState>, place: capture::Place) {
 }
 
 /// A scene change in the running capture: the new scene's HUD pictures are already in the set `place` names.
-#[tauri::command]
+// async: off the main thread, which must stay free (a capture lock held while the app's own windows are asked for
+// their titles would otherwise hang it)
+#[tauri::command(async)]
 fn capture_switch(state: State<'_, AppState>, place: capture::Place, transition: capture::Transition) {
     if let Some(s) = state.capture.lock().unwrap().as_ref() {
         s.switch(place, transition);
@@ -720,7 +727,9 @@ struct CapPoll {
     switching: bool,
 }
 
-#[tauri::command]
+// async: off the main thread, which must stay free (a capture lock held while the app's own windows are asked for
+// their titles would otherwise hang it)
+#[tauri::command(async)]
 fn capture_poll(state: State<'_, AppState>) -> CapPoll {
     let levels = state.cap_audio.lock().unwrap().as_ref().map(|a| a.levels());
     let mut g = state.capture.lock().unwrap();
