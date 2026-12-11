@@ -1,0 +1,13 @@
+[package]
+name = "nv-micfx"
+version = "0.1.0"
+edition = "2021"
+description = "NekoRMedia's music-to-microphone effect: an audio processing object (APO) that Windows runs on a microphone, mixing in the Player's sound"
+
+[lib]
+name = "nv_micfx"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_Media_Audio", "Win32_Media_Audio_Apo", "Win32_Media_Multimedia", "Win32_System_Memory", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemInformation"] }

@@ -18,6 +18,22 @@ export interface MediaInfo {
   size: number;
 }
 
+export interface MicfxMic {
+  id: string;
+  name: string;
+  /** the music-to-microphone effect is on it */
+  on: boolean;
+}
+
+export interface MicfxStatus {
+  /** Windows only */
+  supported: boolean;
+  /** the microphones (ids) it is on */
+  on: string[];
+  /** the effect ran a moment ago (a program is listening to the microphone) */
+  live: boolean;
+}
+
 export interface PlayPlan {
   mode: "direct" | "ready" | "remux" | "proxy";
   playPath: string;
@@ -259,6 +275,14 @@ export const api = {
   /** bytes go as a raw IPC body (no JSON), the path base64-encoded in a header */
   writeBinary: (path: string, bytes: Uint8Array) =>
     invoke<void>("write_binary_file", bytes, { headers: { "x-path": btoa(String.fromCharCode(...new TextEncoder().encode(path))) } }),
+  /** music to the microphone (Windows): the microphones, the state, turning it on (asks for the administrator) */
+  micfxMics: () => invoke<MicfxMic[]>("micfx_mics"),
+  micfxStatus: () => invoke<MicfxStatus>("micfx_status"),
+  micfxSet: (id: string, on: boolean) => invoke<void>("micfx_set", { id, on }),
+  /** stereo float frames, interleaved, as a raw IPC body */
+  micfxPush: (frames: Float32Array, rate: number) =>
+    invoke<void>("micfx_push", new Uint8Array(frames.buffer, frames.byteOffset, frames.byteLength), { headers: { "x-rate": String(rate) } }),
+  micfxGain: (gain: number) => invoke<void>("micfx_gain", { gain }),
   downloadFile: (url: string, path: string, size: number) => invoke<string>("download_file", { url, path, size }),
   downloadCancel: () => invoke<void>("download_cancel"),
   reveal: (path: string) => invoke<void>("reveal_in_explorer", { path }),

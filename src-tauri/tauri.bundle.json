@@ -6,7 +6,8 @@
       "binaries/ffprobe"
     ],
     "resources": {
-      "binaries/ffmpeg-LICENSE.txt": "ffmpeg-LICENSE.txt"
+      "binaries/ffmpeg-LICENSE.txt": "ffmpeg-LICENSE.txt",
+      "binaries/nv_micfx.dll": "nv_micfx.dll"
     }
   }
 }
