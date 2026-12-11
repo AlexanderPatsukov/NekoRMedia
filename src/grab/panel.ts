@@ -11,8 +11,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { api, isTauri } from "../backend";
 import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, select, showMenu, toast, type IconName } from "../ui";
-import { Q, cancelJob, chooseYtdlp, clearFinished, downloadedIds, enqueue, ensureYtdlp, getRate, getTools, hitSpec, moveJob, onJobEnd, onJobs, pauseJob, removeJob, resumeJob, retryJob, setLimit, setRate, toolsNow, updateYtdlp, wasDownloaded, writeArchive } from "./jobs";
-import { canCopyFile, canCopyPicture, copyFile, copyPicture } from "./copyimg";
+import { Q, cancelJob, whenDone, chooseYtdlp, clearFinished, downloadedIds, enqueue, ensureYtdlp, getRate, getTools, hitSpec, moveJob, onJobEnd, onJobs, pauseJob, removeJob, resumeJob, retryJob, setLimit, setRate, toolsNow, updateYtdlp, wasDownloaded, writeArchive } from "./jobs";
+import { canCopyFile, canCopyPicture, canCopyVideo, copyDir, copyFile, copyPicture } from "./copyimg";
 import { addToProject, placeOnTimeline } from "./toproject";
 import {
   DANBOORU_FREE_TAGS,
@@ -130,11 +130,59 @@ async function copyHitFile(x: Hit) {
   }
 }
 
-/** What can be copied of a result, for a menu: the picture, the file, the link. */
+/** A video (or sound) page onto the clipboard as a file: yt-dlp downloads it to the cache first, in the downloads
+ *  list like any download (H.264 video, which chats and players take), and the file goes onto the clipboard when it
+ *  ends. */
+async function copyHitVideo(x: Hit) {
+  if (!canCopyVideo(x)) return;
+  if (!(await ensureYtdlp())) return;
+  const dir = copyDir();
+  if (!dir) return toast(tt("gb.copyFileFail"), "error");
+  const audio = x.kind === "audio";
+  const j = enqueue(hitSpec(x, dir, { mode: audio ? "audio" : "video", height: S.ytHeight, audioFormat: S.ytFormat, compat: true }, { group: "copy" }));
+  if (!j) return;
+  toast(tt("gb.copyVideoWait"));
+  const end = await whenDone(j.id);
+  if (end.state !== "done") {
+    if (end.state === "error") toast(`${tt("gb.copyFileFail")}: ${end.error ?? ""}`, "error");
+    return;
+  }
+  const file = end.files[end.files.length - 1];
+  if (!file) return toast(tt("gb.copyFileFail"), "error");
+  try {
+    await api.clipboardWriteFiles([file]);
+    toast(tt("gb.copiedFile"));
+  } catch (err) {
+    toast(`${tt("gb.copyFileFail")}: ${errText(err)}`, "error");
+  }
+}
+
+/** Whether a result can go onto the clipboard as a file: a file the site serves, or a video page yt-dlp brings. */
+const fileable = (x: Hit) => canCopyFile(x) || canCopyVideo(x);
+/** The result as a file onto the clipboard. */
+const copyAsFile = (x: Hit) => (canCopyFile(x) ? copyHitFile(x) : copyHitVideo(x));
+/** Whether anything but the link can be copied. */
+const copyable = (x: Hit) => canCopyPicture(x) || fileable(x);
+/** "Copy": a picture as pixels (pastes anywhere), anything else as its file, else the link. */
+function copyAny(x: Hit) {
+  if (canCopyPicture(x)) return void copyHit(x);
+  if (fileable(x)) return void copyAsFile(x);
+  copyLink(x);
+}
+function copyLink(x: Hit) {
+  void navigator.clipboard
+    .writeText(x.page || x.url)
+    .then(() => toast(tt("gb.copiedLink")))
+    .catch(() => {});
+}
+
+/** What can be copied of a result, for a menu: "Copy" first (the best of the picture, the file and the link), then
+ *  each of them. */
 const copyItems = (x: Hit) => [
-  { label: tt("gb.copyPic"), disabled: !canCopyPicture(x), run: () => void copyHit(x) },
-  { label: tt("gb.copyFile"), disabled: !canCopyFile(x), run: () => void copyHitFile(x) },
-  { label: tt("gb.copyLink"), run: () => void navigator.clipboard.writeText(x.url).catch(() => {}) },
+  { label: tt("gb.copyAny"), run: () => copyAny(x) },
+  ...(canCopyPicture(x) ? [{ label: tt("gb.copyPic"), run: () => void copyHit(x) }] : []),
+  { label: tt("gb.copyFile"), disabled: !fileable(x), run: () => void copyAsFile(x) },
+  { label: tt("gb.copyLink"), run: () => copyLink(x) },
 ];
 
 // ------------------------------------------------------------ the look
@@ -714,6 +762,16 @@ async function download(list: Hit[]) {
   toast(n ? [tt("gb.queued", { n }), haveNote].filter(Boolean).join(" · ") : haveNote || tt("gb.already"));
 }
 
+/** A finished download's files onto the clipboard, to paste as files. */
+async function copyJobFiles(paths: string[]) {
+  try {
+    await api.clipboardWriteFiles(paths);
+    toast(tt("gb.copiedFile"));
+  } catch (err) {
+    toast(`${tt("gb.copyFileFail")}: ${errText(err)}`, "error");
+  }
+}
+
 /** Files of finished downloads into the project (or onto the timeline at the playhead). */
 async function filesToProject(paths: string[], timeline: boolean) {
   if (!paths.length) return;
@@ -1030,16 +1088,16 @@ function card(x: Hit): HTMLElement {
   // a click opens the full view; with Ctrl or Shift it picks
   el.addEventListener("click", (e) => (e.ctrlKey || e.metaKey || e.shiftKey ? toggle() : openView(x)));
   el.addEventListener("keydown", (e) => {
-    if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && canCopyFile(x)) {
+    if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && fileable(x)) {
       e.preventDefault();
       e.stopPropagation();
-      void copyHitFile(x);
+      void copyAsFile(x);
       return;
     }
-    if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && canCopyPicture(x)) {
+    if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       e.stopPropagation();
-      void copyHit(x);
+      copyAny(x);
       return;
     }
     if (e.key === " " || e.key === "Enter") {
@@ -1052,11 +1110,11 @@ function card(x: Hit): HTMLElement {
   el.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     showMenu(e.clientX, e.clientY, [
+      ...copyItems(x),
+      { sep: true },
       { label: tt("gb.view"), run: () => openView(x) },
       { label: tt("gb.download"), run: () => void download([x]) },
       { label: picked.has(x.id) ? tt("gb.unpick") : tt("gb.pick"), run: toggle },
-      { sep: true },
-      ...copyItems(x),
       { sep: true },
       { label: tt("gb.openPage"), disabled: !x.page, run: () => openPage(x) },
     ]);
@@ -1113,9 +1171,9 @@ function openView(x: Hit) {
   const count = h("span", { class: "gb-vn" });
   const pickBtn = h("button", { class: "btn btn-sm", onclick: () => togglePick() }) as HTMLButtonElement;
   const pageBtn = iconButton("external", tt("gb.openPage"), () => openPage(list[i]));
-  const copyBtn = h("button", { class: "btn btn-sm", title: tt("gb.copyPicTip"), onclick: () => void copyHit(list[i]) }, icon("copy", 13), tt("gb.copy")) as HTMLButtonElement;
+  const copyBtn = h("button", { class: "btn btn-sm", title: tt("gb.copyAnyTip"), onclick: () => copyAny(list[i]) }, icon("copy", 13), tt("gb.copy")) as HTMLButtonElement;
   // the file itself (a video, a GIF, a sound, a picture as it is), to paste as a file
-  const fileBtn = h("button", { class: "btn btn-sm", title: tt("gb.copyFileTip"), onclick: () => void copyHitFile(list[i]) }, icon("copy", 13), tt("gb.copyFileBtn")) as HTMLButtonElement;
+  const fileBtn = h("button", { class: "btn btn-sm", title: tt("gb.copyFileTip"), onclick: () => void copyAsFile(list[i]) }, icon("copy", 13), tt("gb.copyFileBtn")) as HTMLButtonElement;
   // a yt-dlp result straight from its file address (when the site's player does not show, or for other sites)
   const streamBtn = h("button", { class: "btn btn-sm", title: tt("gb.streamTip"), onclick: () => void stream() }, icon("play", 13), tt("gb.stream")) as HTMLButtonElement;
   const stream = async () => {
@@ -1164,8 +1222,9 @@ function openView(x: Hit) {
     count.textContent = `${i + 1} / ${list.length}`;
     pickBtn.textContent = picked.has(y.id) ? tt("gb.unpick") : tt("gb.pick");
     pageBtn.disabled = !y.page;
-    copyBtn.hidden = !canCopyPicture(y);
-    fileBtn.hidden = !canCopyFile(y);
+    // "Copy" for anything; "File" beside it only for a picture, whose "Copy" puts the pixels
+    copyBtn.hidden = !copyable(y);
+    fileBtn.hidden = !(canCopyPicture(y) && fileable(y));
     streamBtn.hidden = !y.viaYtdlp || !!y.entries || !isTauri() || y.id === "yt:list";
     // the list goes on: its next page comes before the last result is reached
     if (i >= list.length - 3 && pager.next && !busy && !autoStop && list.length === shownHits().length)
@@ -1213,12 +1272,9 @@ function openView(x: Hit) {
     else if (e.key === "ArrowRight") go(1);
     else if (e.key === " " && !(e.target instanceof HTMLButtonElement)) togglePick();
     else if (e.key === "Enter" && !(e.target instanceof HTMLButtonElement)) void download([list[i]]);
-    else if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey) void copyHitFile(list[i]);
-    else if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !getSelection()?.toString()) {
-      // a picture as pixels; anything else as its file
-      if (canCopyPicture(list[i])) void copyHit(list[i]);
-      else void copyHitFile(list[i]);
-    }
+    else if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey) void copyAsFile(list[i]);
+    // a picture as pixels; anything else as its file
+    else if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !getSelection()?.toString()) copyAny(list[i]);
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -1349,6 +1405,8 @@ function jobRow(j: Job): HTMLElement {
     row.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       showMenu(e.clientX, e.clientY, [
+        { label: tt("gb.copyJobFile"), disabled: !j.files.length, run: () => void copyJobFiles(j.files) },
+        { sep: true },
         { label: tt("gb.toProject"), run: () => void filesToProject(j.files, false) },
         { label: tt("gb.toTimeline"), run: () => void filesToProject(j.files, true) },
         { label: tt("gb.showInFolder"), run: () => void api.reveal(j.files[j.files.length - 1]).catch(() => {}) },

@@ -1941,7 +1941,10 @@ fn read_frames(mut out: impl Read, frame: Arc<Mutex<(u64, Vec<u8>)>>) {
 impl Session {
     /// Starts a run. With sound, the mixer starts feeding it first, so its clock defines the run's zero. `hud` holds
     /// the HUD pictures (none: they are left out).
-    pub fn start(mut cfg: CaptureConfig, urls: Vec<String>, audio: Option<&AudioEngine>, hud: Option<Arc<HudStore>>) -> anyhow::Result<Session> {
+    /// `audio` is the app's sound engine behind its lock, taken only for a moment where the run hooks into it: never
+    /// across the window lookups below, which ask the app's own windows for their titles and so wait on its main thread
+    /// (a poll there waiting on the same lock would hang the app).
+    pub fn start(mut cfg: CaptureConfig, urls: Vec<String>, audio: Option<&Mutex<Option<AudioEngine>>>, hud: Option<Arc<HudStore>>) -> anyhow::Result<Session> {
         cfg.sanitize();
         // before the relays start (see FineTimer)
         let timer = FineTimer::new();
@@ -1966,12 +1969,13 @@ impl Session {
                 }
             }
         }
-        let (link, port, t0) = match (audio, cfg.live() && cfg.audio) {
-            (Some(eng), true) => {
-                let (port, t, link) = eng.attach()?;
-                (Some(link), Some(port), t)
-            }
-            _ => (None, None, now_us()),
+        let attached = match (audio, cfg.live() && cfg.audio) {
+            (Some(a), true) => a.lock().unwrap().as_ref().map(|eng| eng.attach()).transpose()?,
+            _ => None,
+        };
+        let (link, port, t0) = match attached {
+            Some((port, t, link)) => (Some(link), Some(port), t),
+            None => (None, None, now_us()),
         };
         if !cfg.has_video() && port.is_none() {
             anyhow::bail!("nothing to record");
@@ -2096,9 +2100,9 @@ impl Session {
             threads.push(std::thread::Builder::new().name("capture-control".into()).spawn(move || control(zp, c2, Layout { cams, planes, canvas }, shown, st, s3))?);
             ctl = Some(c);
         }
-        if let Some(eng) = audio {
-            // a run without sound must not hold the mixer's output
-            if port.is_none() {
+        // a run without sound must not hold the mixer's output
+        if port.is_none() {
+            if let Some(eng) = audio.and_then(|a| a.lock().ok()).as_ref().and_then(|g| g.as_ref()) {
                 eng.detach();
             }
         }
@@ -4124,6 +4128,7 @@ mod tests {
             }
         });
         std::thread::sleep(Duration::from_millis(200));
+        let eng = Mutex::new(Some(eng));
         let sess = Session::start(c, urls, Some(&eng), None).unwrap();
         let t0 = sess.t0;
         std::thread::sleep(Duration::from_millis(3500));
