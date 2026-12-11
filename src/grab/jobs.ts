@@ -136,7 +136,8 @@ function onEnd(e: { id: string; ok: boolean; cancelled: boolean; paused?: boolea
   } else if (j) {
     if (e.ok) {
       Q.finish(e.id);
-      if (j.group !== "tool") {
+      // a tool, or a file brought only to copy it, is not a download of the user's
+      if (j.group !== "tool" && j.group !== "copy") {
         got = rememberUrl(got, j.url);
         gotSet = new Set(got);
         keep("nv.grab.got", JSON.stringify(got));

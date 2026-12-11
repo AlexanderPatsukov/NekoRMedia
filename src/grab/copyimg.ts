@@ -61,6 +61,13 @@ async function viaDownloader(x: Hit): Promise<Blob> {
  *  page that yt-dlp downloads, which may take minutes). */
 export const canCopyFile = (x: Hit) => isTauri() && !x.viaYtdlp && !x.entries && !!x.url && /^https?:/i.test(x.url);
 
+/** Whether a result is a video (or a sound) page that yt-dlp downloads, one item and not a playlist: copied as a file
+ *  once it is downloaded to the cache. */
+export const canCopyVideo = (x: Hit) => isTauri() && !!x.viaYtdlp && !x.entries && x.id !== "yt:list" && !!x.url;
+
+/** A file in the cache for a copy (its folder, made by the download). */
+export const copyDir = () => (status?.cacheDir ? `${status.cacheDir}\\clip-${Date.now().toString(36)}-${n++}` : "");
+
 /** A file name for the clipboard: the result's own name, else its title, with the file's extension. */
 export function clipName(x: Hit): string {
   const ext = x.ext || extOf(x.url) || (x.kind === "image" ? "jpg" : x.kind === "gif" ? "gif" : x.kind === "video" ? "mp4" : x.kind === "audio" ? "mp3" : "bin");
