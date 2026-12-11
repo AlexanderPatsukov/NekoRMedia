@@ -6,8 +6,9 @@
 //! it, drew the model itself in jerks. A WebSocket on 127.0.0.1 takes them as fast as they come.
 //!
 //! Only the webview knows the address: a random port and a random key in the path, asked for with
-//! `capture_avatar_socket`. Each binary message is the RGBA picture with its width and height after it (two u32,
-//! little-endian); a width of 0 forgets the frame.
+//! `capture_avatar_socket`. Each binary message is the RGBA picture (straight alpha) with 16 bytes after it: its width,
+//! its height and its flags (three u32, little-endian; flag 1: its rows come bottom first, as WebGL reads them back),
+//! then the background it goes over (red, green, blue, and 255; 0 there: transparent). A width of 0 forgets the frame.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,8 +16,11 @@ use std::sync::OnceLock;
 
 use base64::Engine as _;
 
-/// The largest message taken: a 4096×4096 RGBA picture and its size.
-const MAX_MESSAGE: usize = 4096 * 4096 * 4 + 8;
+/// The largest message taken: a 4096×4096 RGBA picture and what comes after it.
+const MAX_MESSAGE: usize = 4096 * 4096 * 4 + TRAILER;
+
+/// The bytes after a picture: width, height, flags, background.
+const TRAILER: usize = 16;
 
 /// Where the webview sends the avatar's frames: the port and the key (started the first time it is asked for).
 pub fn address() -> Result<(u16, String), String> {
@@ -161,16 +165,52 @@ fn serve(s: TcpStream, key: &str, mut frame: impl FnMut(u32, u32, Vec<u8>)) -> s
     }
 }
 
-/// A message's picture: the RGBA bytes with the width and height (u32 little-endian each) after them.
+/// A message's picture (width, height, RGBA top row first, over its background), or None when it does not add up.
 fn picture(mut m: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
-    if m.len() < 8 {
+    if m.len() < TRAILER {
         return None;
     }
-    let n = m.len() - 8;
-    let fw = u32::from_le_bytes(m[n..n + 4].try_into().ok()?);
-    let fh = u32::from_le_bytes(m[n + 4..].try_into().ok()?);
+    let n = m.len() - TRAILER;
+    let u = |i: usize| u32::from_le_bytes([m[n + i], m[n + i + 1], m[n + i + 2], m[n + i + 3]]);
+    let (w, h, flags) = (u(0), u(4), u(8));
+    let bg = [m[n + 12], m[n + 13], m[n + 14], m[n + 15]];
     m.truncate(n);
-    Some((fw, fh, m))
+    if w == 0 {
+        return Some((0, 0, Vec::new()));
+    }
+    if n != w as usize * h as usize * 4 {
+        return None;
+    }
+    if flags & 1 != 0 {
+        flip_rows(&mut m, w as usize * 4);
+    }
+    if bg[3] != 0 {
+        over(&mut m, [bg[0], bg[1], bg[2]]);
+    }
+    Some((w, h, m))
+}
+
+/// The rows the other way up (`row` bytes each).
+fn flip_rows(px: &mut [u8], row: usize) {
+    let h = px.len() / row;
+    for y in 0..h / 2 {
+        let (a, b) = px.split_at_mut((h - 1 - y) * row);
+        a[y * row..(y + 1) * row].swap_with_slice(&mut b[..row]);
+    }
+}
+
+/// Straight-alpha RGBA over a solid colour: opaque.
+fn over(px: &mut [u8], bg: [u8; 3]) {
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a == 255 {
+            continue;
+        }
+        for c in 0..3 {
+            p[c] = ((p[c] as u32 * a + bg[c] as u32 * (255 - a) + 127) / 255) as u8;
+        }
+        p[3] = 255;
+    }
 }
 
 fn close(w: &mut TcpStream, code: u16) -> std::io::Result<()> {
@@ -278,7 +318,37 @@ mod tests {
         let mut m = vec![v; (w * h * 4) as usize];
         m.extend_from_slice(&w.to_le_bytes());
         m.extend_from_slice(&h.to_le_bytes());
+        m.extend_from_slice(&[0; 8]);
         m
+    }
+
+    /// Rows bottom first come out top first; a background makes it opaque; a size that does not add up is dropped.
+    #[test]
+    fn flipped_and_over_a_background() {
+        // 1×2: the bottom row red and opaque, the top one blue at half
+        let mut m = vec![255, 0, 0, 255, 0, 0, 255, 128];
+        m.extend_from_slice(&1u32.to_le_bytes());
+        m.extend_from_slice(&2u32.to_le_bytes());
+        m.extend_from_slice(&1u32.to_le_bytes());
+        m.extend_from_slice(&[0, 255, 0, 255]);
+        let (w, h, px) = picture(m).unwrap();
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(px, vec![0, 127, 128, 255, 255, 0, 0, 255], "blue at half over green on top, red below");
+        // as they come: no flip, no background
+        let mut m = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        m.extend_from_slice(&1u32.to_le_bytes());
+        m.extend_from_slice(&3u32.to_le_bytes());
+        m.extend_from_slice(&[0; 8]);
+        assert_eq!(picture(m).unwrap().2, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        // three rows flipped: the middle one stays
+        let mut px = vec![1, 1, 2, 2, 3, 3];
+        flip_rows(&mut px, 2);
+        assert_eq!(px, vec![3, 3, 2, 2, 1, 1]);
+        let mut m = vec![0u8; 12];
+        m.extend_from_slice(&2u32.to_le_bytes());
+        m.extend_from_slice(&2u32.to_le_bytes());
+        m.extend_from_slice(&[0; 8]);
+        assert!(picture(m).is_none(), "2×2 needs 16 bytes");
     }
 
     /// A server on a port of its own sending what it gets to a channel.

@@ -291,7 +291,8 @@ let avatarPushing = false;
  * Sends the VTuber tab's picture while the run has the avatar: each one as soon as it is drawn, at the run's rate (at
  * most 60 a second, however often the screen refreshes; one at a time, never queued). They go through a local
  * WebSocket: through `invoke` each 3.6 MB picture crawled on Windows, so the recording got the avatar in jerks and the
- * tab itself drew it slowly while it was busy with them (`invoke` stays the way when the socket cannot be opened).
+ * tab itself drew it slowly while it was busy with them (`invoke` stays the way when the socket cannot be opened). A 3D
+ * avatar's picture is read back from the GPU without waiting for it (`readStart`/`readTake`).
  */
 function pushAvatar() {
   if (avatarPushing || !isTauri()) return;
@@ -318,33 +319,50 @@ function pushAvatar() {
       };
     })
     .catch(() => {});
+  /** sends a picture in `b`'s first w×h×4 bytes with what Rust needs after it: its size, whether its rows come bottom
+   * first, and the background it goes over (none: transparent) */
+  const send = (s: WebSocket, b: Uint8Array<ArrayBuffer>, w: number, h: number, flipped: boolean, bg: [number, number, number] | null) => {
+    const n = w * h * 4;
+    const dv = new DataView(b.buffer, b.byteOffset + n, 16);
+    dv.setUint32(0, w, true);
+    dv.setUint32(4, h, true);
+    dv.setUint32(8, flipped ? 1 : 0, true);
+    dv.setUint8(12, bg?.[0] ?? 0);
+    dv.setUint8(13, bg?.[1] ?? 0);
+    dv.setUint8(14, bg?.[2] ?? 0);
+    dv.setUint8(15, bg ? 255 : 0);
+    s.send(b.subarray(0, n + 16));
+  };
   const onFrame = () => {
     if (!run || !run.cfg.sources.some((x) => x.kind === "avatar")) {
       avatarPushing = false;
       e.onFrame = null;
       e.use("record", false);
-      if (ws) ws.send(new Uint8Array(8)); // a width of 0: forget it
+      if (ws) ws.send(new Uint8Array(16)); // a width of 0: forget it
       sock?.close();
       ws = sock = null;
       void api.captureAvatar(new Uint8Array(0), 0, 0).catch(() => {});
       return;
     }
     e.recordFps = Math.min(60, run.cfg.fps);
+    // a 3D picture read back from the GPU meanwhile (a picture or two ago): sent as soon as it is there
+    if (ws) {
+      const got = e.readTake(16);
+      if (got) send(ws, got.buf, got.w, got.h, true, e.backdrop());
+    }
     // at the run's rate (the VTuber tab draws on each screen refresh, 144 a second on some: the rest would only be
     // sent to be dropped), the last one sent first
     const now = performance.now();
-    if (now < next - 1 || (ws ? ws.bufferedAmount > 0 : busy)) return;
+    if (now < next - 1 || (ws ? ws.bufferedAmount > 0 || e.reading : busy)) return;
     next = Math.max(next + 1000 / e.recordFps, now);
+    // a 3D avatar: read back without waiting for the GPU (it comes with a later picture, above)
+    if (ws && e.readStart()) return;
     const f = e.avatarFrame();
     if (ws) {
-      // the picture with its width and height after it
       const n = f.rgba.length;
-      if (!buf || buf.length !== n + 8) buf = new Uint8Array(n + 8);
+      if (!buf || buf.length !== n + 16) buf = new Uint8Array(n + 16);
       buf.set(f.rgba);
-      const dv = new DataView(buf.buffer);
-      dv.setUint32(n, f.w, true);
-      dv.setUint32(n + 4, f.h, true);
-      ws.send(buf);
+      send(ws, buf, f.w, f.h, false, null);
       return;
     }
     busy = true;

@@ -1,6 +1,7 @@
 // The VTUBER engine: the camera's tracking → the solver → the avatar (3D or 2D) → one picture of a fixed size, its
 // background transparent or a colour. The tab shows that picture; the Record tab takes it as a source (its pixels,
-// straight alpha, through `avatarFrame`). It keeps going while the Record tab uses it, even with the tab hidden.
+// straight alpha: a 3D avatar's through `readStart`/`readTake`, without waiting for the GPU; otherwise through
+// `avatarFrame`). It keeps going while the Record tab uses it, even with the tab hidden.
 import { AmbientLight, Box3, DirectionalLight, HemisphereLight, PerspectiveCamera, Scene, Vector3, WebGLRenderer, SRGBColorSpace } from "three";
 import { Mic, mixMouth, type MouthSource } from "./mic";
 import { framingOf, loadAvatar3D, loadFbxAvatar, type Avatar3D } from "./model3d";
@@ -181,6 +182,12 @@ export class Engine {
   recordFps = 30;
   /** when the next picture is due for the Record tab alone (see `run`) */
   private nextDraw = 0;
+  /** the 3D picture being read back for the Record tab: the GPU buffer it goes into, the fence that says it is there */
+  private pbo: WebGLBuffer | null = null;
+  private pboBytes = 0;
+  private fence: WebGLSync | null = null;
+  private readSize: [number, number] = [0, 0];
+  private readBuf: Uint8Array<ArrayBuffer> | null = null;
   /** called when the held expression changes (the panel's buttons) */
   onEmotion: () => void = () => {};
   /** called with something to tell the streamer (a step made lighter, the chat's acts) */
@@ -223,7 +230,10 @@ export class Engine {
 
   constructor() {
     this.out = document.createElement("canvas");
-    this.octx = this.out.getContext("2d", { willReadFrequently: true })!;
+    // on the GPU (not `willReadFrequently`): a 3D avatar's picture is copied into it there each time. Kept on the CPU it
+    // was read back from the GPU at every picture, waiting for the GPU each time; while recording (the screen capture
+    // and the encoder on the same GPU) that wait grew and the model went in jerks
+    this.octx = this.out.getContext("2d")!;
     this.lights = { hemi: new HemisphereLight(0xffffff, 0x8a7fa0, 1.2), key: new DirectionalLight(0xffffff, 1.6), amb: new AmbientLight(0xffffff, 0.25) };
     this.lights.key.position.set(0.6, 1.6, 1.4);
     this.scene.add(this.lights.hemi, this.lights.key, this.lights.amb);
@@ -618,6 +628,72 @@ export class Engine {
     this.cam.updateProjectionMatrix();
   }
 
+  /** Whether a 3D picture is being read back (`readStart`) and not yet taken. */
+  get reading() {
+    return !!this.fence;
+  }
+
+  /**
+   * Starts reading back the 3D picture just drawn (call it right after a picture, from `onFrame`), for the Record tab:
+   * the GPU copies it into a buffer of its own while the next pictures are drawn, nothing waits for it. Its rows come
+   * bottom first, without the background (see `backdrop`). False: no 3D picture (take `avatarFrame` instead).
+   */
+  readStart(): boolean {
+    const r = this.renderer;
+    if (!this.avatar || !r) return false;
+    if (this.fence) return true;
+    const gl = r.getContext() as WebGL2RenderingContext;
+    if (!("fenceSync" in gl)) return false;
+    const W = r.domElement.width,
+      H = r.domElement.height;
+    const n = W * H * 4;
+    if (!this.pbo) this.pbo = gl.createBuffer();
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbo);
+    if (this.pboBytes !== n) {
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, n, gl.STREAM_READ);
+      this.pboBytes = n;
+    }
+    r.setRenderTarget(null);
+    gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    this.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    this.readSize = [W, H];
+    return true;
+  }
+
+  /**
+   * The picture `readStart` read, once the GPU has it (null until then, never waiting): its RGBA in the first `w`×`h`×4
+   * bytes of `buf`, with `spare` more bytes after them for the caller (the same buffer each time).
+   */
+  readTake(spare: number): { w: number; h: number; buf: Uint8Array<ArrayBuffer> } | null {
+    const r = this.renderer;
+    if (!r || !this.fence) return null;
+    const gl = r.getContext() as WebGL2RenderingContext;
+    const st = gl.clientWaitSync(this.fence, 0, 0);
+    if (st === gl.TIMEOUT_EXPIRED) return null;
+    gl.deleteSync(this.fence);
+    this.fence = null;
+    if (st === gl.WAIT_FAILED) return null;
+    const [W, H] = this.readSize;
+    const n = W * H * 4;
+    if (n !== this.pboBytes) return null;
+    if (!this.readBuf || this.readBuf.length !== n + spare) this.readBuf = new Uint8Array(n + spare);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbo);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.readBuf, 0, n);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    return { w: W, h: H, buf: this.readBuf };
+  }
+
+  /** The background a read-back 3D picture goes over (red, green, blue), or null: transparent. */
+  backdrop(): [number, number, number] | null {
+    const s = this.s;
+    if (s.background === "transparent") return null;
+    if (s.background === "green") return [0, 255, 0];
+    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(s.bgColor);
+    return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : [0, 0, 0];
+  }
+
   /** The current picture's pixels (RGBA, straight alpha) for the Record tab. */
   avatarFrame(): { w: number; h: number; rgba: Uint8Array } {
     const W = this.out.width,
@@ -634,6 +710,13 @@ export class Engine {
     for (const o of this.propObjs.values()) disposeProp(o);
     this.propObjs.clear();
     this.clearModel();
+    if (this.renderer) {
+      const gl = this.renderer.getContext() as WebGL2RenderingContext;
+      if (this.fence) gl.deleteSync(this.fence);
+      if (this.pbo) gl.deleteBuffer(this.pbo);
+    }
+    this.fence = this.pbo = null;
+    this.pboBytes = 0;
     this.renderer?.dispose();
     this.renderer = null;
   }
