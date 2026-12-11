@@ -445,7 +445,7 @@ const windowLabel = (w: CapWindow) => `${w.exe ? `[${w.exe}] ` : ""}${w.title}${
 /** The open window a source shows now: by its title, else (the title changed) one of its program's (as the backend finds it). */
 const windowOf = (src: Source) =>
   windows.find((w) => w.title === src.title) ??
-  (src.exe ? (windows.find((w) => !w.minimized && w.exe.toLowerCase() === src.exe.toLowerCase()) ?? (src.game ? windows.find((w) => w.exe.toLowerCase() === src.exe.toLowerCase()) : undefined)) : undefined) ??
+  (src.exe ? (windows.find((w) => !w.minimized && w.exe.toLowerCase() === src.exe.toLowerCase()) ?? (src.game || !src.gdi ? windows.find((w) => w.exe.toLowerCase() === src.exe.toLowerCase()) : undefined)) : undefined) ??
   null;
 
 /** What the run says it lost (a window closed): warned about once each; while only previewing, a lost window that is
@@ -1577,6 +1577,8 @@ function windowProps(l: Layer, src: Source) {
       ),
       src.game && (!cur || cur.minimized)
         ? h("div", { class: "cap-hint" }, t(cur ? "cap.gameMin" : "cap.gameWait"))
+        : !src.gdi && (!cur || cur.minimized)
+        ? h("div", { class: "cap-hint" }, t(cur ? "cap.windowMinKeep" : "cap.windowWait"))
         : !cur
         ? h("div", { class: "cap-err" }, t("cap.windowGone"))
         : cur.minimized
@@ -1589,6 +1591,8 @@ function windowProps(l: Layer, src: Source) {
       check(t("cap.cursor"), src.cursor, (v) => ((src.cursor = v), sourceChanged()), fixedSrc),
       check(t("cap.game"), src.game, (v) => ((src.game = v), sourceChanged(), renderProps()), fixedSrc),
       h("div", { class: "cap-hint" }, fixedSrc ? t("cap.srcFixedLive") : src.game ? t("cap.gameHint") : t("cap.windowHint")),
+      src.game ? null : check(t("cap.windowGdi"), src.gdi, (v) => ((src.gdi = v), sourceChanged(), renderProps()), fixedSrc),
+      src.game || !src.gdi ? null : h("div", { class: "cap-hint" }, t("cap.windowGdiHint")),
     ),
     sec(
       t("cap.inScene"),

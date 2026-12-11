@@ -111,7 +111,7 @@ export type CapRect = [number, number, number, number];
 export type CapSource =
   | { kind: "screen"; index: number; width: number; height: number; region: CapRect | null; cursor: boolean; gdi: boolean }
   | { kind: "camera"; name: string; size: string | null; fps: number | null; mjpeg: boolean }
-  | { kind: "window"; title: string; exe: string | null; cursor: boolean; game: boolean }
+  | { kind: "window"; title: string; exe: string | null; cursor: boolean; game: boolean; gdi: boolean }
   /** the VTuber tab's picture: RGBA frames sent by `captureAvatar` while the run goes */
   | { kind: "avatar"; width: number; height: number };
 /** How a slot shows its source (canvas pixels; a round camera is square, `rect`'s width both ways). */

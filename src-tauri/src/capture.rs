@@ -102,8 +102,11 @@ pub struct CameraSrc {
     pub test: bool,
 }
 
-/// One program's window (GDI: `gdigrab -i title=…`, its inside without the frame). Found by its title when the run
-/// starts, else by its program (a title that changed since: a browser's page, a document's name).
+/// One program's window, its inside without the frame. Grabbed by Windows Graphics Capture (as OBS's window capture:
+/// only the window's own picture, also while covered, the cursor drawn by Windows; minimized, its last frame stays),
+/// or, when `gdi`, by `gdigrab -i title=…` (the old way: whatever is on the screen where the window is, covered or
+/// minimized too). Found by its title when the run starts, else by its program (a title that changed since: a
+/// browser's page, a document's name).
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowSrc {
@@ -118,6 +121,9 @@ pub struct WindowSrc {
     /// whose frames reach the run at a steady rate (see `feed_game`)
     #[serde(default)]
     pub game: bool,
+    /// grabbed by GDI (`gdigrab`), not Windows Graphics Capture
+    #[serde(default)]
+    pub gdi: bool,
     /// a game's frames: where the run reads them (set when the run starts)
     #[serde(skip)]
     pub feed: Option<Feed>,
@@ -127,6 +133,13 @@ pub struct WindowSrc {
     /// not found when the run started: an input that ends at once stands in for it (the run goes on without it)
     #[serde(skip)]
     pub missing: bool,
+}
+
+impl WindowSrc {
+    /// Grabbed by Windows Graphics Capture through a feed of its own (see `feed_game`): every window but a GDI one.
+    pub fn wgc(&self) -> bool {
+        self.game || !self.gdi
+    }
 }
 
 /// Where the run reads frames that an ffmpeg of their own grabs (a game, a display; see `relay`): raw yuv420p of this
@@ -430,7 +443,7 @@ impl CaptureConfig {
     fn rgb_source(&self, si: usize) -> bool {
         match self.sources.get(si) {
             Some(Source::Screen(s)) => s.gdi && !s.test,
-            Some(Source::Window(w)) => !w.test && !w.missing && !(w.game && w.feed.is_some()),
+            Some(Source::Window(w)) => !w.test && !w.missing && !(w.wgc() && w.feed.is_some()),
             Some(Source::Avatar(_)) => true,
             _ => false,
         }
@@ -768,7 +781,7 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
                 }
             }
             Source::Window(win) => {
-                if let (true, Some(f)) = (win.game, &win.feed) {
+                if let (true, Some(f)) = (win.wgc(), &win.feed) {
                     beat = Some(f.fps);
                     a.extend(feed_input(f));
                 } else if win.test {
@@ -1934,13 +1947,13 @@ impl Session {
         let timer = FineTimer::new();
         let bin = ffmpeg::ffmpeg_path().ok_or_else(|| anyhow::anyhow!("ffmpeg not found"))?;
         let mut missing = Vec::new();
-        // windows by the title they have now (gdigrab gives up on the whole run when one is not there)
+        // GDI windows by the title they have now (gdigrab gives up on the whole run when one is not there)
         let inputs = cfg.inputs();
-        if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if !w.test && !w.game)) {
+        if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if !w.test && !w.wgc())) {
             let open = list_windows();
             for (si, s) in cfg.sources.iter_mut().enumerate() {
                 if let Source::Window(w) = s {
-                    if w.test || w.game || !inputs.iter().any(|g| g.contains(&si)) {
+                    if w.test || w.wgc() || !inputs.iter().any(|g| g.contains(&si)) {
                         continue;
                     }
                     match find_window(w, &open) {
@@ -1979,19 +1992,21 @@ impl Session {
                 threads.push(std::thread::Builder::new().name(format!("capture-hud{i}")).spawn(move || feed_hud(l, st, i, size, bl, stop))?);
             }
         }
-        // games: each from an ffmpeg of its own, through a socket at a steady pace (never missing: one that is not
-        // running yet shows black until it starts)
+        // windows and games (but GDI windows): each from an ffmpeg of its own (Windows Graphics Capture), through a
+        // socket at a steady pace (never missing: one that is not open yet shows black until it opens; one minimized
+        // keeps its last frame, never the screen under it)
         let feed_fps = if cfg.live() { cfg.fps.max(1) } else { cfg.preview_rate() };
         let canvas_now = cfg.canvas();
-        if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if w.game && !w.test)) {
+        if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if w.wgc() && !w.test)) {
             let open = open_windows();
             let infos: Vec<WindowInfo> = open.iter().map(|(w, _)| w.clone()).collect();
             for (si, s) in cfg.sources.iter_mut().enumerate() {
                 let Source::Window(w) = s else { continue };
-                if !w.game || w.test || !inputs.iter().any(|g| g.contains(&si)) {
+                if !w.wgc() || w.test || !inputs.iter().any(|g| g.contains(&si)) {
                     continue;
                 }
-                let own = find_game_at(w, &infos).map(|i| &infos[i]).filter(|x| !x.minimized).map(|x| (x.width, x.height));
+                // a game minimized (fullscreen, somewhere else) fills the canvas; a window keeps the size it comes back at
+                let own = find_game_at(w, &infos).map(|i| &infos[i]).filter(|x| !x.minimized || !w.game).map(|x| (x.width, x.height));
                 let (gw, gh) = game_size(own, canvas_now);
                 let l = std::net::TcpListener::bind("127.0.0.1:0")?;
                 let f = Feed { port: l.local_addr()?.port(), width: gw, height: gh, fps: feed_fps };
@@ -2346,7 +2361,7 @@ pub struct WindowInfo {
     pub title: String,
     /// the program's file name ("chrome.exe"; empty when it cannot be read)
     pub exe: String,
-    /// the inside of the window (what is grabbed), in pixels
+    /// the inside of the window (what is grabbed), in pixels; minimized, the inside it has when shown again
     pub width: u32,
     pub height: u32,
     /// minimized (it cannot be grabbed until it is shown again)
@@ -2366,7 +2381,7 @@ fn open_windows() -> Vec<(WindowInfo, isize)> {
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetClientRect, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+        AdjustWindowRectEx, EnumWindows, GetClassNameW, GetClientRect, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
     };
     unsafe fn exe_of(h: HWND) -> String {
         let mut pid = 0u32;
@@ -2412,7 +2427,19 @@ fn open_windows() -> Vec<(WindowInfo, isize)> {
         let minimized = IsIconic(h) != 0;
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetClientRect(h, &mut r);
-        let (w, ht) = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+        let (mut w, mut ht) = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+        if minimized {
+            // its size when shown again: where it goes back to, less its frame
+            let mut p: WINDOWPLACEMENT = std::mem::zeroed();
+            p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(h, &mut p) != 0 {
+                let n = p.rcNormalPosition;
+                let mut fr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                AdjustWindowRectEx(&mut fr, GetWindowLongW(h, GWL_STYLE) as u32, 0, GetWindowLongW(h, GWL_EXSTYLE) as u32);
+                w = ((n.right - n.left) - (fr.right - fr.left)).max(0) as u32;
+                ht = ((n.bottom - n.top) - (fr.bottom - fr.top)).max(0) as u32;
+            }
+        }
         if !minimized && (w < 2 || ht < 2) {
             return 1;
         }
@@ -3117,7 +3144,29 @@ mod tests {
     }
 
     fn window(title: &str, exe: Option<&str>, cursor: bool) -> WindowSrc {
-        WindowSrc { title: title.into(), exe: exe.map(Into::into), cursor, game: false, feed: None, test: false, missing: false }
+        WindowSrc { title: title.into(), exe: exe.map(Into::into), cursor, game: false, gdi: true, feed: None, test: false, missing: false }
+    }
+
+    /// A window that is not a game is grabbed by Windows Graphics Capture too, unless GDI is asked for: covered or
+    /// minimized, it never shows the screen where it is (GDI did), and the cursor moves with Windows' own picture.
+    #[test]
+    fn a_window_through_its_own_feed() {
+        let s: Source = serde_json::from_str(r#"{"kind":"window","title":"Telegram","exe":"Telegram.exe"}"#).unwrap();
+        let Source::Window(mut w) = s else { unreachable!() };
+        assert!(w.wgc() && !w.game && w.cursor);
+        let gdi: Source = serde_json::from_str(r#"{"kind":"window","title":"Telegram","gdi":true}"#).unwrap();
+        assert!(matches!(&gdi, Source::Window(g) if !g.wgc()));
+        let game: Source = serde_json::from_str(r#"{"kind":"window","title":"Game","game":true,"gdi":true}"#).unwrap();
+        assert!(matches!(&game, Source::Window(g) if g.wgc()), "a game is always Windows Graphics Capture");
+        w.feed = Some(Feed { port: 5001, width: 800, height: 600, fps: 120 });
+        let mut c = cfg();
+        c.sources.push(Source::Window(w));
+        c.slots = vec![0, 1];
+        c.place.slots = vec![at([0, 0, 2560, 1440]), at([100, 50, 800, 600])];
+        assert!(!c.rgb_source(1));
+        let a = joined(&build_args(&c, &[], 0, None, &[], Some(1), &[]));
+        assert!(a.contains("-f rawvideo -pix_fmt yuv420p -video_size 800x600 -framerate 120 -i tcp://127.0.0.1:5001"), "{a}");
+        assert!(!a.contains("gdigrab"), "{a}");
     }
 
     #[test]
@@ -3151,7 +3200,7 @@ mod tests {
     fn game_feed_of_a_real_window() {
         let open = open_windows();
         let (info, _) = open.iter().find(|(w, _)| !w.minimized).expect("a window");
-        let win = WindowSrc { title: info.title.clone(), exe: Some(info.exe.clone()), cursor: false, game: true, feed: None, test: false, missing: false };
+        let win = WindowSrc { title: info.title.clone(), exe: Some(info.exe.clone()), cursor: false, game: true, gdi: false, feed: None, test: false, missing: false };
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let f = Feed { port: l.local_addr().unwrap().port(), width: 640, height: 360, fps: 30 };
         let stop = Arc::new(AtomicBool::new(false));
@@ -3347,8 +3396,8 @@ mod tests {
     #[test]
     fn window_source_args() {
         // as the panel sends it
-        let s: Source = serde_json::from_str(r#"{"kind":"window","title":"Notes — a [b]: c","exe":"notes.exe","cursor":false}"#).unwrap();
-        assert!(matches!(&s, Source::Window(w) if w.title == "Notes — a [b]: c" && w.exe.as_deref() == Some("notes.exe") && !w.cursor && !w.missing));
+        let s: Source = serde_json::from_str(r#"{"kind":"window","title":"Notes — a [b]: c","exe":"notes.exe","cursor":false,"gdi":true}"#).unwrap();
+        assert!(matches!(&s, Source::Window(w) if w.title == "Notes — a [b]: c" && w.exe.as_deref() == Some("notes.exe") && !w.cursor && !w.missing && !w.wgc()));
         // a display under a window: the window is input 1, grabbed by its title, laid out like a display (no camera cut)
         let mut c = cfg();
         c.sources.push(s);

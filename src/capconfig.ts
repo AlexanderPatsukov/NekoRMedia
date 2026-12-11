@@ -107,6 +107,7 @@ export interface Source {
   /** screen and window */
   cursor: boolean;
   region: Rect | null;
+  /** screen and window: grabbed by GDI (the old way) */
   gdi: boolean;
   /** camera: its name, and "1280x720@30[:mjpeg]" or "" for its own default; avatar: mode is its size, "1280x720" */
   device: string;
@@ -329,7 +330,7 @@ export function normalizeSettings(v: any): CapSettings {
       .filter((x: Source) => x && (x.kind === "screen" || x.kind === "camera" || x.kind === "avatar" || (x.kind === "window" && typeof x.title === "string" && !!x.title)))
       .map((x: Source) => {
         const d = newSource(x.kind);
-        return { ...d, ...x, id: typeof x.id === "string" && x.id ? x.id : d.id, index: num(x.index, 0), name: str(x.name, ""), device: str(x.device, ""), mode: str(x.mode, ""), title: str(x.title, ""), exe: str(x.exe, ""), game: x.kind === "window" && x.game === true };
+        return { ...d, ...x, id: typeof x.id === "string" && x.id ? x.id : d.id, index: num(x.index, 0), name: str(x.name, ""), device: str(x.device, ""), mode: str(x.mode, ""), title: str(x.title, ""), exe: str(x.exe, ""), game: x.kind === "window" && x.game === true, gdi: x.gdi === true };
       });
     const known = new Map(s.sources.map((x) => [x.id, x.kind]));
     for (const sc of v.scenes) {
@@ -681,7 +682,7 @@ function capSource(src: Source, devices: CapDevices | null): CapSource {
     const r = src.region;
     return { kind: "screen", index: d.index, width: even(r ? r[2] : d.width), height: even(r ? r[3] : d.height), region: r, cursor: src.cursor, gdi: src.gdi };
   }
-  if (src.kind === "window") return { kind: "window", title: src.title, exe: src.exe || null, cursor: src.cursor, game: src.game };
+  if (src.kind === "window") return { kind: "window", title: src.title, exe: src.exe || null, cursor: src.cursor, game: src.game, gdi: src.gdi && !src.game };
   if (src.kind === "avatar") {
     const [w, hh] = avatarSize(src);
     return { kind: "avatar", width: w, height: hh };
