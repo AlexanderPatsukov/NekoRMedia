@@ -1,4 +1,5 @@
 mod audio;
+mod avatarws;
 mod capaudio;
 mod capture;
 mod clipboard;
@@ -655,6 +656,13 @@ async fn capture_avatar(request: tauri::ipc::Request<'_>) -> Result<(), String> 
     capture::set_avatar_frame(w.parse().map_err(err)?, h.parse().map_err(err)?, bytes.clone()).map_err(err)
 }
 
+/// Where the webview sends the avatar's frames instead (much faster than `capture_avatar` on Windows): a WebSocket on
+/// 127.0.0.1, its port and the key its path needs (`ws://127.0.0.1:{port}/avatar?t={key}`).
+#[tauri::command]
+fn capture_avatar_socket() -> Result<(u16, String), String> {
+    avatarws::address()
+}
+
 /// Where the running capture shows each slot, and which set of HUD pictures (at once, while it goes on).
 // async: off the main thread, which must stay free (a capture lock held while the app's own windows are asked for
 // their titles would otherwise hang it)
@@ -866,6 +874,7 @@ pub fn run() {
             capture_idle,
             capture_hud,
             capture_avatar,
+            capture_avatar_socket,
             capture_place,
             capture_switch,
             stream_key_set,

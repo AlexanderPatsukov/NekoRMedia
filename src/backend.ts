@@ -283,6 +283,8 @@ export const api = {
   captureHud: (index: number, png: Uint8Array) => invoke<void>("capture_hud", png, { headers: { "x-index": String(index) } }),
   /** the VTuber avatar's latest picture (RGBA, straight alpha); an empty one clears it */
   captureAvatar: (rgba: Uint8Array, w: number, h: number) => invoke<void>("capture_avatar", rgba, { headers: { "x-size": `${w}x${h}` } }),
+  /** where the avatar's pictures go faster than `captureAvatar`: a local WebSocket's port and the key its path needs */
+  captureAvatarSocket: () => invoke<[number, string]>("capture_avatar_socket"),
   /** where the running capture shows each slot and which HUD set (at once) */
   capturePlace: (place: CapPlace) => invoke<void>("capture_place", { place }),
   /** a scene change: the new scene's HUD pictures are already in the set `place` names */
