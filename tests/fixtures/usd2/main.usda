@@ -1,0 +1,92 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    endTimeCode = 5
+    startTimeCode = 1
+    timeCodesPerSecond = 24
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def "Chair1" (
+        prepend references = @./parts/chair.usdc@
+        variants = {
+            string size = "big"
+        }
+    )
+    {
+        double3 xformOp:translate = (3, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def "Chair2" (
+        prepend references = </World/Chair1>
+    )
+    {
+        double3 xformOp:translate:shift = (-3, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:translate:shift"]
+    }
+
+    def "Lamp1" (
+        prepend payload = @./parts/lamp.usda@</Lamp>
+    )
+    {
+        double3 xformOp:translate = (0, 2, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def SkelRoot "Rig"
+    {
+        def Skeleton "Skel" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {
+            rel skel:animationSource = </World/Rig/Anim>
+        }
+
+        def SkelAnimation "Anim"
+        {
+            uniform token[] blendShapes = ["Smile"]
+            float[] blendShapeWeights.timeSamples = {
+                1: [0],
+                5: [1],
+            }
+        }
+
+        def Mesh "Face" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+            int[] faceVertexIndices = [0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7]
+            point3f[] points = [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1), (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]
+            texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 0), (1, 0), (1, 1), (0, 1), (0, 0), (1, 0), (1, 1), (0, 1), (0, 0), (1, 0), (1, 1), (0, 1), (0, 0), (1, 0), (1, 1), (0, 1), (0, 0), (1, 0), (1, 1), (0, 1)] (
+                interpolation = "faceVarying"
+            )
+            uniform token[] skel:blendShapes = ["Smile"]
+            rel skel:blendShapeTargets = </World/Rig/Face/Smile>
+            rel skel:skeleton = </World/Rig/Skel>
+
+            def BlendShape "Smile"
+            {
+                uniform vector3f[] offsets = [(0, 0.5, 0), (0, 0.5, 0)]
+                uniform int[] pointIndices = [6, 7]
+            }
+        }
+    }
+
+    def Camera "Cam"
+    {
+        float2 clippingRange = (0.1, 200)
+        float focalLength = 35
+        float verticalAperture = 24
+        float xformOp:rotateY = 30
+        double3 xformOp:translate.timeSamples = {
+            1: (0, 1, 10),
+            5: (4, 1, 10),
+        }
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY"]
+    }
+}
+

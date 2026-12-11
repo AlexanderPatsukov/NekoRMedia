@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "music-widget",
+  "description": "The Player's desktop widget: its own small window, always on top",
+  "windows": ["music-widget"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-unmaximize",
+    "core:window:allow-set-maximizable",
+    "core:window:allow-set-fullscreen"
+  ]
+}

@@ -1,0 +1,11 @@
+[package]
+name = "nv-raw"
+version = "0.1.0"
+edition = "2021"
+description = "NekoVideo's camera raw decoder: a separate program, so rawler (LGPL-2.1) is not linked into the app"
+license = "LGPL-2.1-or-later"
+
+[dependencies]
+rawler = { version = "0.8", default-features = false }
+serde_json = "1"
+anyhow = "1"

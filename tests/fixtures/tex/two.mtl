@@ -1,0 +1,5 @@
+newmtl skin
+Kd 0.8 0.8 0.8
+map_Kd quad_BaseColor.png
+newmtl plain
+Kd 1 0 0

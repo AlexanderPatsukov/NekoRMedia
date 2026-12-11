@@ -1,0 +1,50 @@
+[package]
+name = "nekovideo"
+version = "0.1.0"
+edition = "2021"
+description = "NekoRMedia - video editor, player, downloader and more"
+
+# nv-raw: the camera raw decoder, a separate program so rawler (LGPL-2.1) is not linked into the app
+[workspace]
+members = ["nv-raw"]
+
+[lib]
+name = "nekovideo_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+# the Record tab's hotkeys, heard while another program is in front (like OBS)
+tauri-plugin-global-shortcut = "=2.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+arboard = "3"
+rayon = "1"
+anyhow = "1"
+base64 = "0.22"
+png = "0.17"
+# capture: microphone and system sound (WASAPI loopback)
+cpal = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5"
+# stream keys kept encrypted for the user (DPAPI); the windows a window capture can show
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm", "Win32_System_Threading"] }
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+[profile.dev.build-override]
+opt-level = 2

@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/nv-raw",
+      "binaries/ffmpeg",
+      "binaries/ffprobe"
+    ],
+    "resources": {
+      "binaries/ffmpeg-LICENSE.txt": "ffmpeg-LICENSE.txt"
+    }
+  }
+}

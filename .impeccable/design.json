@@ -1,0 +1,555 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-21T22:57:19.219Z",
+  "title": "Design System: NekoVideo",
+  "extensions": {
+    "colorMeta": {
+      "premiere-blue": {
+        "role": "primary",
+        "displayName": "Premiere Blue",
+        "canonical": "#2d8ceb",
+        "tonalRamp": [
+          "#142639",
+          "#1b4065",
+          "#1d5996",
+          "#1a73cc",
+          "#4494e4",
+          "#82b3e3",
+          "#bad1e8",
+          "#edf2f7"
+        ]
+      },
+      "premiere-blue-hi": {
+        "role": "primary",
+        "displayName": "Bright Blue",
+        "canonical": "#4ea0f0",
+        "tonalRamp": [
+          "#142639",
+          "#1a4065",
+          "#1c5a97",
+          "#1874ce",
+          "#4295e6",
+          "#81b3e4",
+          "#b9d1e9",
+          "#edf2f7"
+        ]
+      },
+      "premiere-blue-dim": {
+        "role": "primary",
+        "displayName": "Blue Wash",
+        "canonical": "rgba(45, 140, 235, 0.16)",
+        "tonalRamp": [
+          "#142639",
+          "#1b4065",
+          "#1d5996",
+          "#1a73cc",
+          "#4494e4",
+          "#82b3e3",
+          "#bad1e8",
+          "#edf2f7"
+        ]
+      },
+      "clip-video-violet": {
+        "role": "secondary",
+        "displayName": "Video Violet",
+        "canonical": "#8e7cc3",
+        "tonalRamp": [
+          "#221e2e",
+          "#382f50",
+          "#4c3e74",
+          "#5f4b9b",
+          "#8270b8",
+          "#a89dc8",
+          "#ccc7dc",
+          "#f1f0f4"
+        ]
+      },
+      "clip-audio-green": {
+        "role": "secondary",
+        "displayName": "Audio Green",
+        "canonical": "#4caf6a",
+        "tonalRamp": [
+          "#1d2f23",
+          "#2e5139",
+          "#3c764e",
+          "#489d62",
+          "#6eba85",
+          "#9cc9a9",
+          "#c6dccd",
+          "#f0f5f1"
+        ]
+      },
+      "clip-still-ochre": {
+        "role": "secondary",
+        "displayName": "Still Ochre",
+        "canonical": "#c9a04a",
+        "tonalRamp": [
+          "#322a1a",
+          "#584828",
+          "#816732",
+          "#ad8738",
+          "#c8a660",
+          "#d2be93",
+          "#e0d7c2",
+          "#f5f3ef"
+        ]
+      },
+      "clip-text-rose": {
+        "role": "secondary",
+        "displayName": "Text Rose",
+        "canonical": "#c97a9a",
+        "tonalRamp": [
+          "#301d24",
+          "#532d3c",
+          "#783a53",
+          "#a0456a",
+          "#bd6b8c",
+          "#cb9aae",
+          "#ddc5cf",
+          "#f5f0f2"
+        ]
+      },
+      "danger-red": {
+        "role": "tertiary",
+        "displayName": "Signal Red",
+        "canonical": "#e5534b",
+        "tonalRamp": [
+          "#371716",
+          "#61221e",
+          "#902823",
+          "#c32a22",
+          "#dc534c",
+          "#de8c87",
+          "#e6bebc",
+          "#f7eeee"
+        ]
+      },
+      "ok-green": {
+        "role": "tertiary",
+        "displayName": "Signal Green",
+        "canonical": "#5fbf7f",
+        "tonalRamp": [
+          "#1d3023",
+          "#2d5339",
+          "#3a794f",
+          "#45a163",
+          "#6abd86",
+          "#9acbaa",
+          "#c5ddcd",
+          "#f0f5f1"
+        ]
+      },
+      "guide-magenta": {
+        "role": "tertiary",
+        "displayName": "Guide Magenta",
+        "canonical": "#e04fd0",
+        "tonalRamp": [
+          "#361732",
+          "#5f2058",
+          "#8d2681",
+          "#be27ae",
+          "#d850c9",
+          "#db8ad2",
+          "#e5bde1",
+          "#f6eef5"
+        ]
+      },
+      "well-black": {
+        "role": "neutral",
+        "displayName": "Well Black",
+        "canonical": "#151515",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "field-black": {
+        "role": "neutral",
+        "displayName": "Field Black",
+        "canonical": "#1a1a1a",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "lane-black": {
+        "role": "neutral",
+        "displayName": "Lane Black",
+        "canonical": "#1b1b1b",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "app-graphite": {
+        "role": "neutral",
+        "displayName": "App Graphite",
+        "canonical": "#1e1e1e",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "panel-graphite": {
+        "role": "neutral",
+        "displayName": "Panel Graphite",
+        "canonical": "#232323",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "panel-raised": {
+        "role": "neutral",
+        "displayName": "Raised Panel",
+        "canonical": "#2b2b2b",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "control-graphite": {
+        "role": "neutral",
+        "displayName": "Control Graphite",
+        "canonical": "#313131",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "hover-graphite": {
+        "role": "neutral",
+        "displayName": "Hover Graphite",
+        "canonical": "#383838",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "hairline": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "#333333",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "hairline-strong": {
+        "role": "neutral",
+        "displayName": "Strong Hairline",
+        "canonical": "#3d3d3d",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "text-primary": {
+        "role": "neutral",
+        "displayName": "Text Primary",
+        "canonical": "#d4d4d4",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "text-secondary": {
+        "role": "neutral",
+        "displayName": "Text Secondary",
+        "canonical": "#9a9a9a",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      },
+      "text-tertiary": {
+        "role": "neutral",
+        "displayName": "Text Tertiary",
+        "canonical": "#8c8c8c",
+        "tonalRamp": [
+          "#151515",
+          "#1a1a1a",
+          "#1e1e1e",
+          "#232323",
+          "#2b2b2b",
+          "#333333",
+          "#3d3d3d",
+          "#d4d4d4"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "timecode-big": {
+        "displayName": "Timecode Big",
+        "purpose": "Timeline current-time readout, bright blue."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Dialog titles."
+      },
+      "panel-label": {
+        "displayName": "Panel Label",
+        "purpose": "Panel tabs, Effect Controls section headers, track IDs."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Menus, property names, buttons, bin names."
+      },
+      "timecode": {
+        "displayName": "Timecode",
+        "purpose": "Monitor timecodes and durations."
+      },
+      "meta": {
+        "displayName": "Meta",
+        "purpose": "Bin metadata, footers, field labels, shortcut hints."
+      },
+      "canvas-label": {
+        "displayName": "Canvas Label",
+        "purpose": "Clip names drawn on the timeline canvas; rulers use 400 10px."
+      }
+    },
+    "shadows": [
+      {
+        "name": "float",
+        "value": "0 6px 18px rgba(0,0,0,0.45)",
+        "purpose": "Drag chip."
+      },
+      {
+        "name": "toast",
+        "value": "0 8px 24px rgba(0,0,0,0.45)",
+        "purpose": "Toasts."
+      },
+      {
+        "name": "menu",
+        "value": "0 10px 30px rgba(0,0,0,0.5)",
+        "purpose": "Menus and context menus."
+      },
+      {
+        "name": "modal",
+        "value": "0 24px 60px rgba(0,0,0,0.6)",
+        "purpose": "Dialogs, over a 50% black backdrop."
+      },
+      {
+        "name": "focus-ring",
+        "value": "outline: 1.5px solid #2d8ceb; outline-offset: 1px",
+        "purpose": "Keyboard focus on every control."
+      }
+    ],
+    "motion": [
+      {
+        "name": "instant",
+        "value": "0ms",
+        "purpose": "All hover, toggle, selection and tab changes snap; no fades or slides."
+      },
+      {
+        "name": "progress-fill",
+        "value": "width 90ms linear",
+        "purpose": "Export progress bar only; removed under prefers-reduced-motion."
+      }
+    ],
+    "breakpoints": []
+  },
+  "components": [
+    {
+      "name": "Button",
+      "kind": "button",
+      "refersTo": "button",
+      "description": "Default command button, 26px, control graphite.",
+      "html": "<button class=\"ds-btn\">Browse</button>",
+      "css": ".ds-btn{font-family: var(--font, \"Inter Variable\", \"Segoe UI\", system-ui, sans-serif); font-size: 12px;display:inline-flex;align-items:center;height:26px;padding:0 12px;background:#313131;color:#d4d4d4;border:1px solid #3d3d3d;border-radius:3px;cursor:default}.ds-btn:hover{background:#383838}.ds-btn:active{background:#2a2a2a}.ds-btn:focus-visible{outline:1.5px solid #2d8ceb;outline-offset:1px}"
+    },
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one primary action per surface: Export, dialog confirm.",
+      "html": "<button class=\"ds-btn-primary\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 3v12\"/><path d=\"m7 10 5 5 5-5\"/><path d=\"M5 21h14\"/></svg>Export</button>",
+      "css": ".ds-btn-primary{font-family: var(--font, \"Inter Variable\", \"Segoe UI\", system-ui, sans-serif); font-size: 12px;display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 12px;background:#2d8ceb;border:1px solid #2d8ceb;color:#fff;font-weight:600;border-radius:3px;cursor:default}.ds-btn-primary:hover{background:#4ea0f0}.ds-btn-primary:focus-visible{outline:1.5px solid #4ea0f0;outline-offset:1px}"
+    },
+    {
+      "name": "Icon Button",
+      "kind": "button",
+      "refersTo": "icon-button",
+      "description": "Toolbar and transport icon button; toggled state uses blue on blue wash.",
+      "html": "<span style=\"display:flex;gap:2px\"><button class=\"ds-ibtn\" aria-label=\"Razor\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\"><circle cx=\"6\" cy=\"6\" r=\"3\"/><circle cx=\"6\" cy=\"18\" r=\"3\"/><path d=\"M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12\"/></svg></button><button class=\"ds-ibtn on\" aria-label=\"Snapping\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\"><path d=\"M6 15V9a6 6 0 0 1 12 0v6\"/><path d=\"M6 15h4M14 15h4\"/></svg></button></span>",
+      "css": ".ds-ibtn{display:inline-grid;place-items:center;width:26px;height:26px;padding:0;background:none;border:1px solid transparent;border-radius:3px;color:#9a9a9a;cursor:default}.ds-ibtn:hover{background:#383838;color:#d4d4d4}.ds-ibtn.on{color:#2d8ceb;background:rgba(45,140,235,.16)}.ds-ibtn:focus-visible{outline:1.5px solid #2d8ceb;outline-offset:1px}"
+    },
+    {
+      "name": "Solo Toggle",
+      "kind": "button",
+      "refersTo": "track-toggle-solo-on",
+      "description": "Audio track S button; on, it fills Still Ochre so solo never reads as selection.",
+      "html": "<span style=\"display:flex;gap:6px\"><button class=\"ds-tbtn\">S</button><button class=\"ds-tbtn on\">S</button></span>",
+      "css": ".ds-tbtn{font-family: var(--font, \"Inter Variable\", \"Segoe UI\", system-ui, sans-serif); font-size: 12px;width:20px;height:20px;padding:0;background:none;border:1px solid #3d3d3d;border-radius:2px;color:#9a9a9a;font-size:10.5px;font-weight:700;cursor:default}.ds-tbtn:hover{color:#d4d4d4;border-color:#555}.ds-tbtn.on{background:#c9a04a;border-color:#c9a04a;color:#141414}.ds-tbtn:focus-visible{outline:1.5px solid #2d8ceb;outline-offset:1px}"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Dialog and form input; focus turns the border blue.",
+      "html": "<label class=\"ds-field\"><span>File name</span><input class=\"ds-inp\" value=\"Untitled.mp4\"></label>",
+      "css": ".ds-field{font-family: var(--font, \"Inter Variable\", \"Segoe UI\", system-ui, sans-serif); font-size: 12px;display:flex;flex-direction:column;gap:5px;width:240px}.ds-field span{color:#9a9a9a;font-size:11px}.ds-inp{font-family: var(--font, \"Inter Variable\", \"Segoe UI\", system-ui, sans-serif); font-size: 12px;height:26px;padding:0 8px;background:#1a1a1a;border:1px solid #3d3d3d;border-radius:3px;color:#d4d4d4;outline:0}.ds-inp:focus{border-color:#2d8ceb}"
+    },
+    {
+      "name": "Workspace Tabs",
+      "kind": "nav",
+      "refersTo": "workspace-tab",
+      "description": "Top-bar workspace switcher with a 2px blue underline on the active tab.",
+      "html": "<nav class=\"ds-ws\"><button class=\"on\">Editing</button><button>Effects</button><button>Audio</button></nav>",
+      "css": ".ds-ws{display:flex;gap:2px;height:36px;background:#1a1a1a;padding:0 8px;border-bottom:1px solid #333}.ds-ws button{font-family: var(--font, \"Inter Variable\", \"Segoe UI\", system-ui, sans-serif); font-size: 12px;background:none;border:0;border-bottom:2px solid transparent;padding:0 10px;color:#9a9a9a;cursor:default}.ds-ws button:hover{color:#d4d4d4}.ds-ws button.on{color:#d4d4d4;border-bottom-color:#2d8ceb}.ds-ws button:focus-visible{outline:1.5px solid #2d8ceb;outline-offset:-2px}"
+    },
+    {
+      "name": "Panel",
+      "kind": "card",
+      "refersTo": "panel",
+      "description": "Docked panel: flat graphite, hairline border, 28px header with blue-underlined tab, scrubbable blue values.",
+      "html": "<section class=\"ds-panel\"><header><span>Effect Controls</span></header><div class=\"ds-row\"><span>Position</span><b>1613.4&nbsp;&nbsp;961.3</b></div><div class=\"ds-row\"><span>Scale</span><b>100.0%</b></div></section>",
+      "css": ".ds-panel{font-family: var(--font, \"Inter Variable\", \"Segoe UI\", system-ui, sans-serif); font-size: 12px;width:300px;background:#232323;border:1px solid #333;border-radius:4px;color:#d4d4d4;overflow:hidden}.ds-panel header{height:28px;display:flex;align-items:center;padding:0 10px;border-bottom:1px solid #333}.ds-panel header span{font-weight:600;font-size:11.5px;padding:6px 0 5px;border-bottom:2px solid #2d8ceb}.ds-row{display:flex;justify-content:space-between;align-items:center;height:27px;padding:0 10px;border-bottom:1px solid #2c2c2c}.ds-row b{font-weight:400;color:#4ea0f0;font-variant-numeric:tabular-nums;cursor:ew-resize}.ds-row b:hover{text-decoration:underline dotted;text-underline-offset:3px}"
+    },
+    {
+      "name": "Menu",
+      "kind": "custom",
+      "refersTo": "menu-item-hover",
+      "description": "Dropdown and context menu; hovered item fills solid Premiere Blue.",
+      "html": "<div class=\"ds-menu\"><button>Split at playhead<kbd>Ctrl+K</kbd></button><button>Ripple delete<kbd>Shift+Del</kbd></button><hr><button disabled>Paste attributes</button></div>",
+      "css": ".ds-menu{font-family: var(--font, \"Inter Variable\", \"Segoe UI\", system-ui, sans-serif); font-size: 12px;width:230px;padding:4px;background:#2b2b2b;border:1px solid #424242;border-radius:4px;box-shadow:0 10px 30px rgba(0,0,0,.5)}.ds-menu button{font-family: var(--font, \"Inter Variable\", \"Segoe UI\", system-ui, sans-serif); font-size: 12px;display:flex;justify-content:space-between;align-items:center;width:100%;height:26px;padding:0 10px;background:none;border:0;border-radius:2px;color:#d4d4d4;text-align:left;cursor:default}.ds-menu button:hover:not([disabled]),.ds-menu button:focus-visible{background:#2d8ceb;color:#fff;outline:0}.ds-menu button[disabled]{color:#6c6c6c}.ds-menu kbd{font-size:11px;color:#8c8c8c}.ds-menu button:hover kbd{color:#e3f0ff}.ds-menu hr{border:0;height:1px;background:#3c3c3c;margin:4px 6px}"
+    },
+    {
+      "name": "Timeline Clip",
+      "kind": "custom",
+      "refersTo": "clip-video-violet",
+      "description": "Clip block in its kind hue with a 15px label strip; selected clip gets a 2px blue outline.",
+      "html": "<div class=\"ds-lane\"><div class=\"ds-clip v sel\"><i>gameplay.mp4</i></div><div class=\"ds-clip a\"><i>music.wav</i></div></div>",
+      "css": ".ds-lane{display:flex;gap:6px;padding:6px;background:#1f1f1f}.ds-clip{width:150px;height:50px;border-radius:3px;overflow:hidden;box-shadow:inset 0 0 0 1px rgba(0,0,0,.5)}.ds-clip i{display:block;height:15px;padding:0 6px;font:600 10.5px/15px \"Inter Variable\",sans-serif;font-style:normal;color:#121212}.ds-clip.v{background:#46405a}.ds-clip.v i{background:#8e7cc3}.ds-clip.a{background:#2b5636}.ds-clip.a i{background:#4caf6a}.ds-clip.sel{box-shadow:inset 0 0 0 2px #2d8ceb}"
+    },
+    {
+      "name": "Keyframe Marks",
+      "kind": "custom",
+      "refersTo": "premiere-blue",
+      "description": "Keyframe shapes in the Effect Controls lane: diamond linear, hourglass Easy Ease, half-hourglass on one eased side, square hold; selected in blue.",
+      "html": "<svg width=\"200\" height=\"24\" viewBox=\"0 0 200 24\"><rect width=\"200\" height=\"24\" fill=\"#262626\"/><line x1=\"20\" y1=\"12\" x2=\"180\" y2=\"12\" stroke=\"#3a3a3a\"/><path d=\"M20 7 L15 12 L20 17 L25 12Z\" fill=\"#d4d4d4\" stroke=\"#111\"/><path d=\"M60 7 L55 7 L58 12 L55 17 L60 17 L65 17 L62 12 L65 7Z\" fill=\"#d4d4d4\" stroke=\"#111\"/><path d=\"M100 7 L95 12 L100 17 L105 17 L102 12 L105 7Z\" fill=\"#d4d4d4\" stroke=\"#111\"/><path d=\"M140 7 L135 12 L140 17 L145 12Z\" fill=\"#2d8ceb\" stroke=\"#bfe0ff\"/><rect x=\"176\" y=\"8\" width=\"8\" height=\"8\" fill=\"#d4d4d4\" stroke=\"#111\"/></svg>",
+      "css": ""
+    }
+  ],
+  "narrative": {
+    "northStar": "The Familiar Bench",
+    "overview": "NekoVideo is the editor a Premiere user already knows, laid out on a cleaner bench. Every panel sits where muscle memory expects it: Project bin left, Program monitor centre, Effect Controls right, Timeline full width below, menu bar and workspace tabs across the top. Nothing is reinvented and nothing is dressed up. The craft is in the restraint: flat graphite panels separated by hairlines and a 4px gutter, one blue that means \"this is selected, this is now, this has focus\", and four clip hues that let a dense timeline be read at a glance.\n\nDensity is professional: 12px Inter with tabular numerals, 26px controls, 27px property rows, 28px panel headers. The canvas surfaces (monitor, timeline lanes, keyframe lane) are drawn, not laid out, and they use the same palette as the DOM so the two never read as different products. Motion is instant: state changes snap (no fades, no slides); the only transition in the build is the export progress fill (90ms linear), dropped under reduced motion.",
+    "keyCharacteristics": [
+      "Canonical Premiere panel geometry, no novelty layout.",
+      "Flat graphite surfaces, depth by tone steps and 1px hairlines; no panel shadows.",
+      "One interaction colour (Premiere blue) for selection, playhead, focus, active tab, live values.",
+      "Four clip-kind hues used as data colour on the timeline, bin thumbnails and swatches.",
+      "Inter at 10.5 to 13px, tabular numerals everywhere numbers move.",
+      "Instant state changes, 0 to 90ms; no fades."
+    ],
+    "rules": [
+      {
+        "name": "The One Blue Rule",
+        "body": "Blue means selection, the current time, focus or an armed control, and nothing else. It is never decoration, never a section colour, never a heading.",
+        "section": "colors"
+      },
+      {
+        "name": "The Data Hue Rule",
+        "body": "Violet, green, ochre and rose identify media kinds. They appear on clips, swatches and thumbnails, never on chrome. Solo-on borrowing ochre is the single, recorded exception.",
+        "section": "colors"
+      },
+      {
+        "name": "The Weight-Not-Size Rule",
+        "body": "The ramp spans 10px to 17px. Hierarchy comes from weight (400 / 550 / 600 / 650) and colour (primary / secondary / tertiary), not from large type. No uppercase labels, no letter-spaced captions.",
+        "section": "typography"
+      },
+      {
+        "name": "The Docked-Is-Flat Rule",
+        "body": "A panel, header, row or track never casts a shadow. Only transient overlays lift.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** keep panels where Premiere puts them: bin left, Program centre, Effect Controls right, Timeline below.",
+      "**Do** use Premiere Blue (#2d8ceb) only for selection, playhead, focus and armed state; use the bright variant (#4ea0f0) when blue is text.",
+      "**Do** set every changing number in tabular figures.",
+      "**Do** separate surfaces with 1px hairlines and tone steps, keeping docked panels shadowless.",
+      "**Do** draw keyframes as diamond (linear), half-hourglass (eased side) and square (hold).",
+      "**Do** make state changes instant; the only permitted transition is 90ms linear progress, removed under reduced motion."
+    ],
+    "donts": [
+      "**Don't** add shadows, gradients or glows to docked panels, rows or tracks.",
+      "**Don't** use clip-kind hues on chrome, headers or buttons (Solo-on ochre excepted).",
+      "**Don't** introduce fades, slides or eased UI transitions.",
+      "**Don't** use type larger than 17px, uppercase labels, or tracked-out captions in the editor chrome.",
+      "**Don't** invent layout: no floating cards, sidebars-as-heroes, or decorative panels."
+    ]
+  }
+}

@@ -1,0 +1,115 @@
+/* The Player's desktop widget: one card filling its frameless window, in the Player's look (html[data-look], set
+   from the state: the YouTube look by default, then Compact, BetterTube and Anime below). */
+:root {
+  --acc: #f2333a;
+  --acc-hi: #ff5c61;
+  --bg: #141414;
+  --bg-2: #1f1f1f;
+  --line: #2c2c2c;
+  --text: #ececec;
+  --text-2: #a3a3a3;
+  --text-3: #7a7a7a;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; overflow: hidden; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 400 12px/1.35 "Inter Variable", "Segoe UI", system-ui, sans-serif;
+  font-feature-settings: "tnum" 1;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+button { font: inherit; color: inherit; }
+.ic { display: block; flex: none; }
+#widget { height: 100%; }
+.wg { display: flex; flex-direction: column; height: 100%; border: 1px solid var(--line); background: linear-gradient(180deg, #1b1b1b, var(--bg)); }
+/* the picture: only with a video and the picture on */
+.wg-pic { display: none; position: relative; flex: 1; min-height: 0; background: #000; }
+.wg.vid .wg-pic { display: block; }
+.wg-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+.wg-main { display: flex; align-items: center; gap: 10px; flex: none; height: 90px; padding: 10px 10px 10px 12px; }
+.wg.vid .wg-main { height: 86px; }
+.wg-art { display: grid; place-items: center; flex: none; width: 60px; height: 60px; border-radius: 8px; overflow: hidden; background: var(--bg-2); color: var(--text-3); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45); }
+.wg-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.wg.vid .wg-art { display: none; }
+.wg-body { display: flex; flex-direction: column; justify-content: center; gap: 6px; flex: 1; min-width: 0; height: 100%; }
+.wg-top { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.wg-t { display: flex; flex-direction: column; flex: 1; min-width: 0; padding-right: 4px; }
+.wg-t > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.wg-t b { font-size: 13px; font-weight: 650; letter-spacing: -0.01em; }
+.wg-t small { color: var(--text-2); font-size: 11.5px; }
+.wg-ctl { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.wg-btn { display: grid; place-items: center; flex: none; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--text-2); cursor: default; }
+.wg-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+.wg-btn.on { color: var(--acc-hi); }
+.wg-btn[hidden] { display: none; }
+/* the volume: the slider slides out from the button under the pointer */
+.wg-vol { display: flex; align-items: center; flex: none; }
+.wg-vol-in { width: 0; min-width: 0; height: 26px; margin: 0; padding: 0; opacity: 0; accent-color: var(--acc); transition: width 0.15s, opacity 0.15s, margin 0.15s; }
+.wg-vol:hover .wg-vol-in, .wg-vol:focus-within .wg-vol-in { width: 72px; margin: 0 4px 0 2px; opacity: 1; }
+.wg-play { display: grid; place-items: center; flex: none; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 50%; background: var(--text); color: #111; cursor: default; }
+.wg-play:hover { background: #fff; transform: scale(1.04); }
+.wg-time { flex: none; width: 34px; color: var(--text-3); font-size: 10.5px; text-align: center; }
+.wg-prog { flex: 1; min-width: 30px; height: 16px; display: flex; align-items: center; cursor: pointer; }
+.wg-prog-in { position: relative; width: 100%; height: 3px; border-radius: 2px; background: rgba(255, 255, 255, 0.14); }
+.wg-prog:hover .wg-prog-in { height: 5px; }
+.wg-prog-in i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--acc); }
+.wg-prog-in b { position: absolute; top: 50%; width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px; border-radius: 50%; background: var(--acc); opacity: 0; transition: opacity 0.12s; }
+.wg-prog:hover .wg-prog-in b { opacity: 1; }
+iframe.wg-video { border: 0; }
+/* back to the app: the one button in the colour, so it is found */
+.wg-btn.wg-back { color: var(--acc-hi); }
+.wg-btn.wg-back:hover { background: color-mix(in srgb, var(--acc) 22%, transparent); color: #fff; }
+.wg-art, .wg-pic { cursor: default; }
+
+/* ---------------------------------------------------------------- the Player's looks */
+
+/* Compact: the app's own editor greys, square-ish corners, the accent on the play button */
+html[data-look="compact"] { --bg: #1e1e1e; --bg-2: #2b2b2b; --line: #333; --text: #d4d4d4; --text-2: #9a9a9a; --text-3: #8c8c8c; }
+html[data-look="compact"] .wg { background: var(--bg); }
+html[data-look="compact"] .wg-art { border-radius: 4px; box-shadow: none; border: 1px solid var(--line); }
+html[data-look="compact"] .wg-btn { border-radius: 4px; }
+html[data-look="compact"] .wg-play { border-radius: 4px; background: var(--acc); color: #fff; }
+html[data-look="compact"] .wg-play:hover { background: var(--acc-hi); transform: none; }
+html[data-look="compact"] .wg-prog-in { border-radius: 0; height: 2px; }
+html[data-look="compact"] .wg-prog:hover .wg-prog-in { height: 4px; }
+
+/* BetterTube: the night-violet gradient with the accent glowing in it, gradient controls */
+html[data-look="anime"] { --bg: #0d0a1c; --bg-2: #1c1536; --line: rgba(255, 255, 255, 0.12); --text: #f1edff; --text-2: #b4aad6; --text-3: #8a80ad; }
+html[data-look="anime"] .wg {
+  background:
+    radial-gradient(120% 90% at 0% 0%, color-mix(in srgb, var(--acc) 26%, transparent), transparent 60%),
+    radial-gradient(90% 80% at 100% 100%, rgba(56, 217, 255, 0.14), transparent 60%),
+    linear-gradient(160deg, #150f2b, #0d0a1c 55%, #0a1024);
+}
+html[data-look="anime"] .wg-art { border-radius: 12px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5), 0 0 22px -6px var(--acc); }
+html[data-look="anime"] .wg-btn:hover { background: rgba(139, 92, 246, 0.18); }
+html[data-look="anime"] .wg-play { background: linear-gradient(135deg, var(--acc-hi), #8b5cf6); color: #fff; box-shadow: 0 0 14px -3px var(--acc); }
+html[data-look="anime"] .wg-play:hover { background: linear-gradient(135deg, var(--acc-hi), #9d74ff); }
+html[data-look="anime"] .wg-prog-in { background: rgba(255, 255, 255, 0.12); }
+html[data-look="anime"] .wg-prog-in i { background: linear-gradient(90deg, var(--acc), #8b5cf6, #38d9ff); box-shadow: 0 0 8px var(--acc); }
+html[data-look="anime"] .wg-prog-in b { background: #fff; box-shadow: 0 0 8px var(--acc); }
+
+/* Anime: paper and ink, a hard ink frame, square corners; the accent darkened toward the ink */
+html[data-look="manga"] {
+  --bg: #fbfaf7; --bg-2: #e3dfd6; --line: #17151c; --text: #17151c; --text-2: #46434c; --text-3: #5b5761;
+  --ink: #17151c;
+  --mg-v: color-mix(in srgb, var(--acc) var(--mg-mix, 72%), #17151c);
+  color-scheme: light;
+}
+html[data-look="manga"] .wg { border: 1.5px solid var(--ink); background: var(--bg); }
+html[data-look="manga"] .wg-art { border-radius: 2px; border: 1.5px solid var(--ink); box-shadow: 3px 3px 0 var(--ink); color: var(--mg-v); }
+html[data-look="manga"] .wg-pic { border-bottom: 1.5px solid var(--ink); }
+html[data-look="manga"] .wg-t b { font-weight: 750; }
+html[data-look="manga"] .wg-btn { border-radius: 2px; }
+html[data-look="manga"] .wg-btn:hover { background: rgba(23, 21, 28, 0.07); }
+html[data-look="manga"] .wg-btn.on, html[data-look="manga"] .wg-btn.wg-back { color: var(--mg-v); }
+html[data-look="manga"] .wg-btn.wg-back:hover { background: color-mix(in srgb, var(--mg-v) 14%, transparent); color: var(--mg-v); }
+html[data-look="manga"] .wg-play { border-radius: 2px; background: var(--mg-v); color: #fff; box-shadow: 2px 2px 0 var(--ink); }
+html[data-look="manga"] .wg-play:hover { background: var(--mg-v); transform: translate(-1px, -1px); box-shadow: 3px 3px 0 var(--ink); }
+html[data-look="manga"] .wg-prog-in { height: 4px; border-radius: 0; background: rgba(23, 21, 28, 0.12); }
+html[data-look="manga"] .wg-prog:hover .wg-prog-in { height: 6px; }
+html[data-look="manga"] .wg-prog-in i { background: var(--mg-v); }
+html[data-look="manga"] .wg-prog-in b { border-radius: 0; background: var(--ink); }

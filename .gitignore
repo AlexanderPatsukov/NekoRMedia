@@ -1,0 +1,19 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/
+.impeccable/mocks/
+.impeccable/review/
+.impeccable/questions/
+Projects/
+
+# local test data and scratch
+.psd-samples/
+.vt-test/
+.claude-check/
+y.mkv
+.claude/settings.local.json
+*.log
+.env
+.env.*

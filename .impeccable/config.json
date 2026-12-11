@@ -1,0 +1,25 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "roboto",
+        "createdAt": "2026-11-22T05:41:07.947Z",
+        "reason": "Claude: .tp-stage is the YouTube thumbnail preview, which mimics YouTube's own UI font (Roboto); pre-existing, not part of the nesting change"
+      },
+      {
+        "rule": "design-system-font",
+        "value": "roboto",
+        "createdAt": "2026-11-22T05:41:08.078Z",
+        "reason": "Claude: .tp-stage deliberately imitates YouTube's page typography for the thumbnail preview; pre-existing"
+      },
+      {
+        "rule": "design-system-font",
+        "value": "nr tategaki",
+        "createdAt": "2026-12-07T11:44:46.816Z"
+      }
+    ]
+  }
+}
