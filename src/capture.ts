@@ -8,6 +8,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { register as registerShortcut, unregisterAll as unregisterShortcuts } from "@tauri-apps/plugin-global-shortcut";
 import { api, isTauri, type CamMode, type CapAudioSrc, type CapDevices, type CapPoll, type CapWindow, type CaptureConfig } from "./backend";
 import {
+  fpsOf,
   SERVICES,
   buildConfig,
   canvasOf,
@@ -288,6 +289,12 @@ async function startRun(cfg: CaptureConfig) {
 /** The frame rates a recording or stream can have (OBS's common ones and high-refresh screens'). */
 const FPS_CHOICES = ["24", "25", "30", "48", "50", "60", "72", "90", "100", "120", "144", "165", "240"];
 
+/** The avatar's frames a second in a run: the fastest avatar source's, the run's at most. */
+function avatarRateOf(cfg: CaptureConfig): number {
+  const a = cfg.sources.map((x) => (x.kind === "avatar" ? x.fps || 60 : 0)).filter((x) => x > 0);
+  return Math.max(1, Math.min(cfg.fps, a.length ? Math.max(...a) : 60));
+}
+
 let avatarPushing = false;
 /**
  * Sends the VTuber tab's picture while the run has the avatar: each one as soon as it is drawn, at the run's rate (at
@@ -346,19 +353,24 @@ function pushAvatar() {
       void api.captureAvatar(new Uint8Array(0), 0, 0).catch(() => {});
       return;
     }
-    e.recordFps = Math.min(60, run.cfg.fps);
-    // a 3D picture read back from the GPU meanwhile (a picture or two ago): sent as soon as it is there
-    if (ws) {
-      const got = e.readTake(16);
-      if (got) send(ws, got.buf, got.w, got.h, true, e.backdrop());
-    }
-    // at the run's rate (the VTuber tab draws on each screen refresh, 144 a second on some: the rest would only be
-    // sent to be dropped), the last one sent first
+    e.recordFps = avatarRateOf(run.cfg);
+    // at the avatar's rate (the VTuber tab draws on each screen refresh, 144 a second on some: the rest would only be
+    // sent to be dropped)
     const now = performance.now();
-    if (now < next - 1 || (ws ? ws.bufferedAmount > 0 || e.readBusy : busy)) return;
+    const due = now >= next - 1;
+    if (ws && e.canRead) {
+      // a 3D avatar: read back without waiting for the GPU, started at its rate even while the last picture is still
+      // on its way to Rust (waiting for that as well let only every other picture through: 30 a second of 60)
+      if (due && !e.readBusy && e.readStart()) next = Math.max(next + 1000 / e.recordFps, now);
+      // the newest picture read back meanwhile, once the socket has sent the one before
+      if (ws.bufferedAmount === 0) {
+        const got = e.readTake(16);
+        if (got) send(ws, got.buf, got.w, got.h, true, e.backdrop());
+      }
+      return;
+    }
+    if (!due || (ws ? ws.bufferedAmount > 0 : busy)) return;
     next = Math.max(next + 1000 / e.recordFps, now);
-    // a 3D avatar: read back without waiting for the GPU (it comes with a later picture, above)
-    if (ws && e.readStart()) return;
     const f = e.avatarFrame();
     if (ws) {
       const n = f.rgba.length;
@@ -374,7 +386,7 @@ function pushAvatar() {
       .finally(() => (busy = false));
   };
   e.onFrame = onFrame;
-  if (run) e.recordFps = Math.min(60, run.cfg.fps);
+  if (run) e.recordFps = avatarRateOf(run.cfg);
   e.use("record", true);
 }
 
@@ -1295,6 +1307,34 @@ function num(v: number, min: number, max: number, step: number, set: (v: number)
   });
 }
 
+let fpsLists = 0;
+
+/** Frames a second, typed in (like OBS's), with the usual ones to pick from as well. */
+function fpsIn(v: number, set: (v: number) => void, disabled = false) {
+  const id = `cap-fps-${++fpsLists}`;
+  return h(
+    "span",
+    { class: "cap-fps" },
+    h("input", {
+      class: "cap-num",
+      type: "number",
+      value: String(v),
+      min: "1",
+      max: "360",
+      step: "1",
+      list: id,
+      disabled,
+      onchange: (e: Event) => {
+        const el = e.target as HTMLInputElement;
+        const x = fpsOf(el.value, v);
+        el.value = String(x);
+        set(x);
+      },
+    }),
+    h("datalist", { id }, ...FPS_CHOICES.map((c) => h("option", { value: c }))),
+  );
+}
+
 function slider(v: number, min: number, max: number, step: number, set: (v: number) => void, fmt: (v: number) => string) {
   const out = h("span", { class: "cap-val" }, fmt(v));
   const inp = h("input", {
@@ -1591,6 +1631,14 @@ function avatarProps(l: Layer, src: Source) {
     sec(
       t("cap.source"),
       row(t("cap.avatarSize"), size),
+      row(
+        t("cap.avatarFpsSet"),
+        fpsIn(src.fps || 60, (v) => {
+          src.fps = v;
+          sourceChanged();
+        }, fixedSrc),
+      ),
+      h("div", { class: "cap-hint" }, t("cap.avatarFpsNote")),
       h("div", { class: e?.tracker.active ? "cap-hint" : "cap-warn" }, e?.tracker.active ? t("cap.avatarLive", { name: e.modelName }) : t("cap.avatarNoCam")),
       row("", h("button", { class: "btn btn-sm", onclick: () => document.dispatchEvent(new CustomEvent("nv:showWs", { detail: "vtuber" })) }, icon("subject", 13), t("cap.avatarOpen"))),
       h("div", { class: "cap-hint" }, fixedSrc ? t("cap.srcFixedLive") : t("cap.avatarHint")),
@@ -2507,7 +2555,7 @@ function pageOf(page: Page, s: CapSettings, keys: Map<DestId, string>, redraw: (
           t("cap.resolution"),
           select([["source", t("cap.asSource")], ["2160", "2160p"], ["1440", "1440p"], ["1080", "1080p"], ["720", "720p"]], s.canvas, (v) => (s.canvas = v)),
         ),
-        row(t("cap.rate"), select(FPS_CHOICES.map((v) => [v, v] as [string, string]), String(s.fps), (v) => (s.fps = parseInt(v, 10)))),
+        row(t("cap.rate"), fpsIn(s.fps, (v) => (s.fps = v))),
         h("div", { class: "cap-hint" }, t("cap.rateNote")),
         row(t("cap.background"), color(s.background, (v) => (s.background = v), t("cap.background"))),
       ),
