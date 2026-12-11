@@ -178,7 +178,7 @@ export function visibleLayers(time: number): Clip[] {
 function sourceFor(c: Clip, key: string): TexImageSource | null {
   switch (c.kind) {
     case "video":
-      return videoFor(key + c.id);
+      return videoFor(key + c.id)?.el ?? null;
     case "image": {
       const img = c.mediaId ? rt(c.mediaId).image : null;
       return img && img.complete && img.naturalWidth > 0 ? img : null;
@@ -241,8 +241,10 @@ function drawLayers(g: GLRenderer, p: Project, time: number, key: string, chain:
     } else if (c.kind === "solid") g.drawLayer(null, c.color ?? "#ffffff", [x.w, x.h], m, opacity, d.fx, d.tx, false, [W, H], blend);
     else {
       const src = sourceFor(c, key);
+      // a video's picture is uploaded again only when it is current (while its element seeks, the last one stays)
+      const fresh = c.kind === "video" && !!videoFor(key + c.id)?.fresh;
       // decoding or building a preview file: show the layer bounds instead of a hole
-      if (src) g.drawLayer(src, null, [x.w, x.h], m, opacity, d.fx, d.tx, c.kind === "video", [W, H], blend);
+      if (src) g.drawLayer(src, null, [x.w, x.h], m, opacity, d.fx, d.tx, fresh, [W, H], blend);
       else if (c.kind === "video") g.drawLayer(null, "#202020", [x.w, x.h], m, opacity, [], d.tx, false, [W, H]);
     }
   }

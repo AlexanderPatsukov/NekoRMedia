@@ -8,11 +8,14 @@ import { applyAudio, onDenoiseReady, processedUrl, resumeAudio } from "./audiofx
 import { S, emit, emitNow } from "./store";
 
 interface Slot {
-  el: HTMLVideoElement;
+  /** a video clip's: a <video>; an audio clip's: an <audio>, which leaves a file's picture undecoded */
+  el: HTMLMediaElement;
   url: string;
   /** latest seek target while paused (latest wins) */
   want: number | null;
   seeking: boolean;
+  /** it has had a picture to show (while it seeks or waits for data, the monitor keeps showing the last one) */
+  shown: boolean;
 }
 
 const pool = new Map<string, Slot>();
@@ -43,14 +46,17 @@ function slotFor(c: Clip, key: string): Slot | null {
     s = undefined;
   }
   if (!s) {
-    const el = document.createElement("video");
+    // an audio clip of a video file (a recording's sound, say) used to play through a <video> too, which decoded the
+    // whole picture a second time alongside the video clip's: a 1440p or 4K recording at 120 frames a second was
+    // more than the decoder could keep up with, the picture fell behind and was pulled back by seeking, and blinked
+    const el = document.createElement(c.kind === "audio" ? "audio" : "video");
     el.preload = "auto";
     // CORS-clean so the WebGL monitor may upload frames (the asset protocol answers with CORS headers)
     el.crossOrigin = "anonymous";
-    el.playsInline = true;
+    if (el instanceof HTMLVideoElement) el.playsInline = true;
     el.muted = c.kind !== "audio";
     el.src = url;
-    const slot: Slot = { el, url, want: null, seeking: false };
+    const slot: Slot = { el, url, want: null, seeking: false, shown: false };
     el.addEventListener("seeked", () => {
       slot.seeking = false;
       if (slot.want !== null && Math.abs(el.currentTime - slot.want) > 1e-3 && el.paused) {
@@ -89,11 +95,19 @@ function drop(id: string) {
   pool.delete(id);
 }
 
-/** The element currently showing a video clip (for the monitor to draw); `key` as in slotFor. */
-export function videoFor(key: string): HTMLVideoElement | null {
+/**
+ * The element currently showing a video clip (for the monitor to draw; `key` as in slotFor), and whether its picture
+ * is current. While it seeks or waits for data it has none: the monitor keeps the last one it drew (it used to draw an
+ * empty grey box, which blinked whenever playback pulled the element back in step). None before its first picture.
+ */
+export function videoFor(key: string): { el: HTMLVideoElement; fresh: boolean } | null {
   const s = pool.get(key);
-  if (!s || s.el.readyState < 2) return null;
-  return s.el;
+  if (!s || !(s.el instanceof HTMLVideoElement)) return null;
+  if (s.el.readyState >= 2 && !s.el.seeking) {
+    s.shown = true;
+    return { el: s.el, fresh: true };
+  }
+  return s.shown ? { el: s.el, fresh: false } : null;
 }
 
 function dbToGain(db: number) {
