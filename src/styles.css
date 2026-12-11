@@ -2076,7 +2076,7 @@ button.gb-check { padding: 0; cursor: default; }
 /* ---- Player: the Anime look (.manga, on top of the YouTube one): a manga volume, black ink on newsprint, the accent as a second ink,
    a home page of mixes, Reimu printed in duotone with screentone and speed lines, a mascot at the side panel's foot ---- */
 @font-face { font-family: "NR Tategaki"; src: url("./music/art/tategaki.woff") format("woff"); font-display: swap; }
-.mp.manga, .mp-mini.manga, .gb.manga {
+.mp.manga, .mp-mini.manga {
   --app: #f5f3ee; --panel: #edeae3; --panel-2: #e3dfd6; --raised: #fbfaf7; --hover: rgba(23, 21, 28, 0.07);
   --line: rgba(23, 21, 28, 0.14); --line-2: rgba(23, 21, 28, 0.26); --text: #17151c; --text-2: #46434c; --text-3: #5b5761;
   --ink: #17151c; --paper: #fbfaf7;
@@ -2370,8 +2370,8 @@ button.gb-check { padding: 0; cursor: default; }
 .mp-wpanel-list .mp-web-more { padding: 10px 6px 14px; }
 @media (prefers-reduced-motion: reduce) { .mp-web-more.busy::before { animation-duration: 2.4s; } }
 
-/* ---- Downloader: the Player's looks (.yt, and .anime or .manga on top of it), chosen from its look menu or following the Player ---- */
-.gb.yt { --app: #0f0f0f; --panel: #0f0f0f; --panel-2: #272727; --raised: #212121; --line: rgba(255, 255, 255, 0.1); --line-2: rgba(255, 255, 255, 0.18); }
+/* ---- Downloader looks, its own and apart from the Player's: .yt (YouTube), .yt.anime (BetterTube), .manga (Anime) ---- */
+.gb.yt { color-scheme: dark; --app: #0f0f0f; --panel: #0f0f0f; --panel-2: #272727; --raised: #212121; --line: rgba(255, 255, 255, 0.1); --line-2: rgba(255, 255, 255, 0.18); }
 .gb.yt .btn, .gb.yt .inp, .gb.yt .sel { border-radius: 18px; }
 .gb.yt .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
 .gb.yt .gb-top { gap: 10px; padding: 12px 18px; border-bottom: 0; background: var(--app); }
@@ -2447,46 +2447,105 @@ button.gb-check { padding: 0; cursor: default; }
 .gb.anime .gb-vbar { background: rgba(16, 11, 34, 0.7); border-bottom-color: rgba(255, 255, 255, 0.07); }
 .gb.anime .gb-vmedia:not(iframe) { border-radius: 16px; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 26px 60px -18px var(--blue), 0 0 80px -30px var(--ani-c); }
 
-/* Anime: a manga volume, black ink on paper, the colour as a second ink, panels with hard shadows */
-.gb.manga { background: var(--app); }
-.gb.manga ::selection { background: var(--mg-v); color: #fff; }
-.gb.manga ::-webkit-scrollbar-thumb { background: rgba(23, 21, 28, 0.26); border-color: var(--app); }
-.gb.manga .gb-top, .gb.manga .gb-side { background: radial-gradient(circle, rgba(23, 21, 28, 0.07) 0.8px, transparent 1.2px) 0 0 / 6px 6px, var(--panel); }
-.gb.manga .gb-top { border-bottom: 1.5px solid var(--ink); }
-.gb.manga .gb-side { border-left: 1.5px solid var(--ink); }
-.gb.manga .btn { background: var(--raised); border-color: var(--line-2); color: var(--text); }
-.gb.manga .btn:hover { background: var(--panel-2); }
-.gb.manga .btn.primary, .gb.manga .gb-go { background: var(--mg-v); border-color: var(--mg-v); color: #fff; }
-.gb.manga .inp, .gb.manga .sel, .gb.manga .gb-q, .gb.manga .gb-links { background: var(--raised); border-color: var(--ink); color: var(--text); }
-.gb.manga .inp::placeholder { color: var(--text-3); }
+/* Anime: a manga volume. White paper, black ink, a red second ink; every surface and every word is set here,
+   so nothing dark from the app's own theme is left under black text */
+.gb.manga {
+  color-scheme: light;
+  --app: #f4f1ea; --panel: #ece8df; --panel-2: #e2ddd2; --raised: #fffdf8; --hover: rgba(22, 20, 27, 0.07);
+  --line: rgba(22, 20, 27, 0.16); --line-2: rgba(22, 20, 27, 0.32);
+  --text: #16141b; --text-2: #3f3b46; --text-3: #5f5a66;
+  --ink: #16141b; --paper: #fffdf8; --red: #d42a43; --red-dim: rgba(212, 42, 67, 0.12);
+  --blue: #d42a43; --blue-hi: #e8455c; --blue-dim: rgba(212, 42, 67, 0.12);
+  --ok: #1f8a4c; --danger: #c3182f; --warn: #b7791f;
+  background: var(--app); color: var(--text);
+}
+.gb.manga ::selection { background: var(--red); color: #fff; }
+.gb.manga ::-webkit-scrollbar-thumb { background: rgba(22, 20, 27, 0.3); border-color: var(--app); }
+.gb.manga ::-webkit-scrollbar-thumb:hover { background: rgba(22, 20, 27, 0.5); }
+/* screentone on the bars, solid ink frames */
+.gb.manga .gb-top, .gb.manga .gb-side { background: radial-gradient(circle, rgba(22, 20, 27, 0.08) 0.9px, transparent 1.3px) 0 0 / 6px 6px, var(--panel); }
+.gb.manga .gb-top { border-bottom: 2px solid var(--ink); }
+.gb.manga .gb-side { border-left: 2px solid var(--ink); }
+.gb.manga .gb-bar, .gb.manga .gb-chips { border-bottom-color: var(--line); }
+/* controls on paper */
+.gb.manga .btn { background: var(--raised); border: 1.5px solid var(--ink); color: var(--ink); font-weight: 600; }
+.gb.manga .btn:hover { background: #fff; box-shadow: 2px 2px 0 var(--ink); }
+.gb.manga .btn:active { background: var(--panel-2); box-shadow: none; transform: translate(1px, 1px); }
+.gb.manga .btn.primary, .gb.manga .gb-go { background: var(--red); border: 1.5px solid var(--ink); color: #fff; box-shadow: 3px 3px 0 var(--ink); }
+.gb.manga .btn.primary:hover, .gb.manga .gb-go:hover { background: var(--blue-hi); box-shadow: 4px 4px 0 var(--ink); }
+.gb.manga .btn.primary:active, .gb.manga .gb-go:active { box-shadow: 1px 1px 0 var(--ink); transform: translate(2px, 2px); }
+.gb.manga .btn:disabled, .gb.manga .gb-dl[disabled] { opacity: 0.5; box-shadow: none; }
+.gb.manga .inp, .gb.manga .sel, .gb.manga textarea { background-color: var(--raised); border: 1.5px solid var(--line-2); color: var(--ink); }
+.gb.manga .inp::placeholder, .gb.manga textarea::placeholder { color: var(--text-3); }
+.gb.manga .inp:focus, .gb.manga .sel:focus, .gb.manga textarea:focus { border-color: var(--ink); box-shadow: 2px 2px 0 var(--red); }
+.gb.manga .sel:hover { border-color: var(--ink); }
+.gb.manga .sel option, .gb.manga .sel optgroup { background: var(--raised); color: var(--ink); }
+.gb.manga .gb-q, .gb.manga .gb-links { height: 36px; padding: 0 12px; border: 2px solid var(--ink); border-radius: 4px; font-size: 14px; }
+.gb.manga .gb-links { height: auto; padding: 8px 10px; font-size: 12px; }
+.gb.manga .gb-go { height: 36px; padding: 0 18px; border-radius: 4px; font-weight: 700; }
+.gb.manga .chk, .gb.manga input[type="checkbox"], .gb.manga input[type="radio"] { accent-color: var(--red); }
 .gb.manga .ibtn { color: var(--text-2); }
-.gb.manga .ibtn:hover { background: var(--hover); color: var(--text); }
-.gb.manga .gb-mode { color: var(--text-2); font-weight: 500; }
+.gb.manga .ibtn:hover { background: var(--hover); color: var(--ink); }
+.gb.manga .ibtn:active { background: var(--panel-2); }
+.gb.manga .ibtn.on { color: var(--red); background: var(--red-dim); }
+.gb.manga .ibtn.off { color: var(--text-3); }
+.gb.manga .flabel, .gb.manga .gb-n, .gb.manga .gb-dir, .gb.manga .gb-keys summary { color: var(--text-2); }
+.gb.manga .gb-qhead, .gb.manga .gb-status, .gb.manga .gb-fail, .gb.manga .gb-tag small { color: var(--text-3); }
+/* tabs, chips and the switch */
+.gb.manga .gb-mode { border: 1.5px solid transparent; border-radius: 4px; color: var(--text-2); font-weight: 600; }
+.gb.manga .gb-mode:hover { background: var(--raised); border-color: var(--line-2); color: var(--ink); }
 .gb.manga .gb-mode.on { background: var(--ink); border-color: var(--ink); color: var(--paper); }
-.gb.manga .gb-mode.on .ic { color: color-mix(in srgb, var(--blue) 55%, #fff); }
-.gb.manga .gb-seg { border-color: var(--ink); }
-.gb.manga .gb-seg button { background: var(--raised); color: var(--text-2); }
-.gb.manga .gb-seg button.on { background: var(--ink); color: var(--paper); }
-.gb.manga .gb-tag, .gb.manga .gb-chip { background: var(--raised); border-color: var(--line-2); color: var(--text-2); }
+.gb.manga .gb-mode.on .ic { color: #ff6b7f; }
+.gb.manga .gb-tag, .gb.manga .gb-chip { background: var(--raised); border: 1.5px solid var(--line-2); color: var(--ink); }
+.gb.manga .gb-tag:hover, .gb.manga .gb-chip:hover { border-color: var(--ink); }
 .gb.manga .gb-chip.on { background: var(--ink); border-color: var(--ink); color: var(--paper); }
-.gb.manga .gb-sugg:not(:empty) { background: var(--raised); border: 1.5px solid var(--ink); box-shadow: 4px 4px 0 var(--ink); }
-.gb.manga .gb-grid:not(.rows) { gap: 14px; }
-.gb.manga .gb-grid:not(.rows) .gb-card { border: 1.5px solid var(--ink); border-radius: 2px; background: var(--raised); box-shadow: 4px 4px 0 var(--ink); transition: transform 0.15s, box-shadow 0.15s; }
+.gb.manga .gb-chip.on small { color: #d9d4ca; }
+.gb.manga .gb-seg { border: 1.5px solid var(--ink); border-radius: 4px; overflow: hidden; }
+.gb.manga .gb-seg button { background: var(--raised); color: var(--text-2); font-weight: 600; }
+.gb.manga .gb-seg button:hover { color: var(--ink); }
+.gb.manga .gb-seg button.on { background: var(--ink); color: var(--paper); }
+.gb.manga .gb-sugg { top: 40px; }
+.gb.manga .gb-sugg:not(:empty) { background: var(--raised); border: 2px solid var(--ink); border-radius: 4px; box-shadow: 4px 4px 0 var(--ink); }
+/* the side panel: headings in ink with a red mark */
+.gb.manga .gb-side .vt-sec { border-bottom: 1.5px dashed var(--line-2); }
+.gb.manga .gb-side .vt-sec h3 { color: var(--ink); font-weight: 800; letter-spacing: 0.08em; }
+.gb.manga .gb-side .vt-sec h3::before { content: ""; flex: none; width: 8px; height: 8px; background: var(--red); transform: rotate(45deg); }
+.gb.manga .gb-job:hover { background: var(--raised); }
+.gb.manga .gb-job-m b { color: var(--ink); }
+.gb.manga .gb-job.running .gb-job-ic, .gb.manga .gb-status.busy::before { color: var(--red); border-color: var(--red); border-right-color: transparent; }
+.gb.manga .gb-prog { background: var(--panel-2); border: 1px solid var(--line-2); }
+.gb.manga .gb-prog i { background: var(--red); }
+.gb.manga .gb-facts { background: var(--raised); border: 1.5px solid var(--line-2); color: var(--ink); }
+/* the empty page */
+.gb.manga .gb-empty { color: var(--text-2); }
+.gb.manga .gb-empty .ic { color: var(--red); }
+/* cards: comic panels with a hard ink shadow */
+.gb.manga .gb-grid:not(.rows) { gap: 18px 16px; }
+.gb.manga .gb-grid:not(.rows) .gb-card { border: 2px solid var(--ink); border-radius: 3px; background: var(--raised); box-shadow: 4px 4px 0 var(--ink); transition: transform 0.15s, box-shadow 0.15s; }
 .gb.manga .gb-grid:not(.rows) .gb-card:hover { transform: translate(-2px, -2px); background: var(--raised); box-shadow: 6px 6px 0 var(--ink); }
-.gb.manga .gb-grid:not(.rows) .gb-card.on { border-color: var(--mg-v); box-shadow: 4px 4px 0 var(--mg-v); }
-.gb.manga .gb-grid:not(.rows) .gb-thumb { border-bottom: 1.5px solid var(--ink); background: var(--panel-2); }
-.gb.manga .gb-info b { color: var(--ink); font-weight: 650; }
-.gb.manga .gb-card.on .gb-check { background: var(--mg-v); border-color: var(--mg-v); }
-.gb.manga .gb-grid.rows .gb-card { background: none; border-color: transparent; }
-.gb.manga .gb-grid.rows .gb-card:hover { background: var(--hover); }
-.gb.manga .gb-grid.rows .gb-card.on { background: color-mix(in srgb, var(--blue) 14%, transparent); }
-.gb.manga .gb-acts { background: var(--raised); border: 1px solid var(--ink); }
+.gb.manga .gb-grid:not(.rows) .gb-card.on { border-color: var(--red); box-shadow: 4px 4px 0 var(--red); }
+.gb.manga .gb-grid:not(.rows) .gb-thumb { border-bottom: 2px solid var(--ink); }
+.gb.manga .gb-thumb, .gb.manga .gb-hover { background: var(--panel-2); color: var(--text-3); }
+.gb.manga .gb-info b { color: var(--ink); font-weight: 700; }
+.gb.manga .gb-info small { color: var(--text-2); }
+.gb.manga .gb-card.got .gb-info b { color: var(--text-3); }
+.gb.manga .gb-badge, .gb.manga .gb-dur, .gb.manga .gb-src { background: var(--ink); color: var(--paper); }
+.gb.manga .gb-check { border-radius: 2px; background: var(--paper); border: 1.5px solid var(--ink); color: var(--ink); }
+.gb.manga .gb-card.on .gb-check { background: var(--red); border-color: var(--ink); color: #fff; }
+.gb.manga .gb-acts { background: var(--paper); border: 1.5px solid var(--ink); border-radius: 3px; }
 .gb.manga .gb-acts .ibtn { color: var(--ink); }
-.gb.manga .gb-job.running .gb-job-ic, .gb.manga .gb-status.busy::before { color: var(--mg-v); border-color: var(--mg-v); border-right-color: transparent; }
-.gb.manga .gb-view { background: rgba(245, 243, 238, 0.97); }
-.gb.manga .gb-vbar { background: var(--panel); border-bottom: 1.5px solid var(--ink); }
+.gb.manga .gb-acts .ibtn:hover { background: var(--red); color: #fff; }
+.gb.manga .gb-grid.rows .gb-card { background: none; border: 1.5px solid transparent; border-radius: 3px; }
+.gb.manga .gb-grid.rows .gb-card:hover { background: var(--raised); border-color: var(--line-2); }
+.gb.manga .gb-grid.rows .gb-card.on { background: var(--red-dim); border-color: var(--red); }
+/* the full view: the picture on paper, framed in ink */
+.gb.manga .gb-view { background: rgba(244, 241, 234, 0.98); color: var(--ink); }
+.gb.manga .gb-vbar { background: var(--panel); border-bottom: 2px solid var(--ink); }
+.gb.manga .gb-vtitle b { color: var(--ink); }
+.gb.manga .gb-vtitle small, .gb.manga .gb-vn, .gb.manga .gb-vstage { color: var(--text-2); }
 .gb.manga .gb-vnav { color: var(--ink); }
-.gb.manga .gb-vmedia:not(iframe) { border: 1.5px solid var(--ink); box-shadow: 6px 6px 0 var(--ink); }
+.gb.manga .gb-vnav:hover { background: var(--hover); }
+.gb.manga .gb-vmedia:not(iframe), .gb.manga .gb-vaudio img { border: 2px solid var(--ink); box-shadow: 6px 6px 0 var(--ink); background: var(--raised); }
 @media (prefers-reduced-motion: reduce) {
-  .gb.anime, .gb.anime .gb-card, .gb.anime .gb-thumb::after, .gb.manga .gb-card { animation: none; transition: none; }
+  .gb.anime, .gb.anime .gb-card, .gb.anime .gb-thumb::after, .gb.manga .gb-card, .gb.manga .btn { animation: none; transition: none; }
 }
