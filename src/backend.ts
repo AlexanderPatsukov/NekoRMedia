@@ -238,6 +238,7 @@ export const api = {
   clipboardMark: (text: string) => invoke<number>("clipboard_mark", { text }),
   clipboardSeq: () => invoke<number>("clipboard_seq"),
   /** raw RGBA as the IPC body */
+  clipboardWriteFiles: (paths: string[]) => invoke<number>("clipboard_write_files", { paths }),
   clipboardWriteImage: (rgba: Uint8Array, width: number, height: number) =>
     invoke<number>("clipboard_write_image", rgba, { headers: { "x-size": `${width}x${height}` } }),
   writeText: (path: string, contents: string) => invoke<void>("write_text_file", { path, contents }),

@@ -24,7 +24,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2483,18 +2483,193 @@ fn game_size(own: Option<(u32, u32)>, canvas: (u32, u32)) -> (u32, u32) {
     (((w as f64 * k) as u32).max(16) & !1, ((h as f64 * k) as u32).max(16) & !1)
 }
 
-/// The ffmpeg that grabs a game's window (`hwnd`) by Windows Graphics Capture: frames of `f`'s size (the game's
-/// own scaled to fit, its shape kept) as raw yuv420p on its output, as often as the game draws them, up to `f.fps`.
-fn game_args(hwnd: isize, f: &Feed, cursor: bool) -> Vec<String> {
-    let spec = format!(
-        "gfxcapture=hwnd={}:max_framerate={}:width={}:height={}:resize_mode=scale_aspect:capture_cursor={}",
-        hwnd as u64,
-        f.fps,
-        f.width,
-        f.height,
-        cursor as u8
-    );
-    ["-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", &spec, "-vf", &format!("hwdownload,format=bgra,scale={TO_709},format=yuv420p"), "-f", "rawvideo", "pipe:1"].iter().map(|x| x.to_string()).collect()
+/// The ffmpeg that grabs a window or a game (`hwnd`) by Windows Graphics Capture: frames of `f`'s size (its own scaled
+/// to fit, its shape kept, in the middle) as raw BGRA on its output, as often as it draws them, up to `f.fps`. Without
+/// the cursor: Windows draws it into the window's picture only when the window draws a new one (a window that is not
+/// drawing, one covered by others, showed it stuck, then jumping there seconds later), so `feed_game` draws it itself
+/// on every frame it sends, as OBS does.
+fn game_args(hwnd: isize, f: &Feed) -> Vec<String> {
+    let spec = format!("gfxcapture=hwnd={}:max_framerate={}:width={}:height={}:resize_mode=scale_aspect:capture_cursor=0", hwnd as u64, f.fps, f.width, f.height);
+    ["-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", &spec, "-vf", "hwdownload,format=bgra", "-f", "rawvideo", "pipe:1"].iter().map(|x| x.to_string()).collect()
+}
+
+/// Where a window's inside (`cw`×`ch`) is in a frame (`fw`×`fh`) that shows it scaled to fit, its shape kept, in the
+/// middle: its left, its top, and its scale.
+fn fit_in(cw: u32, ch: u32, fw: u32, fh: u32) -> (f64, f64, f64) {
+    let k = (fw as f64 / cw.max(1) as f64).min(fh as f64 / ch.max(1) as f64);
+    ((fw as f64 - cw as f64 * k) / 2.0, (fh as f64 - ch as f64 * k) / 2.0, k)
+}
+
+/// A window's BGRA frame (`fw`×`fh`, see `game_args`) as I420 into `out`, with the pointer drawn over it where the
+/// pointer is over the window's inside (`client`: its left, top, width and height on the screen; the pointer's place
+/// is on the screen too).
+fn window_i420(bgra: &[u8], fw: usize, fh: usize, client: Option<[i32; 4]>, pointer: Option<&crate::dda::Pointer>, out: &mut [u8]) {
+    if bgra.len() < fw * fh * 4 {
+        return;
+    }
+    let px = |i: usize, j: usize| {
+        let k = (j * fw + i) * 4;
+        [bgra[k + 2], bgra[k + 1], bgra[k]]
+    };
+    let (Some([cx, cy, cw, ch]), Some(p)) = (client, pointer.filter(|p| p.visible)) else {
+        return crate::dda::to_i420(px, fw, fh, out);
+    };
+    if cw <= 0 || ch <= 0 {
+        return crate::dda::to_i420(px, fw, fh, out);
+    }
+    // the pointer from the window's inside's top-left corner (it may be left of or above it)
+    let (ox, oy, k) = fit_in(cw as u32, ch as u32, fw as u32, fh as u32);
+    let at0 = crate::dda::Pointer { x: 0, y: 0, ..p.clone() };
+    let (px0, py0) = ((p.x - cx) as f64, (p.y - cy) as f64);
+    // the frame's pixels it can be over (the rest are only converted)
+    let x0 = (ox + px0 * k).floor().max(0.0) as usize;
+    let y0 = (oy + py0 * k).floor().max(0.0) as usize;
+    let x1 = (ox + (px0 + p.width as f64) * k).ceil().max(0.0) as usize;
+    let y1 = (oy + (py0 + (p.height as f64)) * k).ceil().max(0.0) as usize;
+    crate::dda::to_i420(
+        |i, j| {
+            let c = px(i, j);
+            if i < x0 || i >= x1 || j < y0 || j >= y1 {
+                return c;
+            }
+            let (sx, sy) = (((i as f64 + 0.5 - ox) / k).floor(), ((j as f64 + 0.5 - oy) / k).floor());
+            if sx < 0.0 || sy < 0.0 || sx >= cw as f64 || sy >= ch as f64 {
+                return c;
+            }
+            let (dx, dy) = (sx - px0, sy - py0);
+            if dx < 0.0 || dy < 0.0 {
+                return c;
+            }
+            at0.blend(dx as usize, dy as usize, c)
+        },
+        fw,
+        fh,
+        out,
+    )
+}
+
+/// The pointer's shape (`Pointer`, kind 2 or 4, at 0, 0) from a cursor's bitmaps as 32-bit BGRA rows (width, height):
+/// its colour one, if it has one, and its mask (one pixel white where the screen shows through; without colour, the
+/// AND mask over the XOR mask, twice as high).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cursor_shape(color: Option<(Vec<u8>, u32, u32)>, mask: Option<(Vec<u8>, u32, u32)>) -> Option<crate::dda::Pointer> {
+    let lit = |m: &[u8], i: usize| m.get(i * 4).map(|&b| b != 0).unwrap_or(false);
+    let (kind, w, h, shape) = match (color, mask) {
+        (Some((c, w, h)), mask) => {
+            if c.chunks_exact(4).any(|p| p[3] != 0) {
+                (2, w, h, c)
+            } else {
+                // no alpha: the mask says where the screen shows through (XOR with the colour)
+                let mut s = c;
+                for i in 0..(w * h) as usize {
+                    s[i * 4 + 3] = if mask.as_ref().map(|m| lit(&m.0, i)).unwrap_or(false) { 0xFF } else { 0 };
+                }
+                (4, w, h, s)
+            }
+        }
+        (None, Some((m, w, h2))) => {
+            let h = h2 / 2;
+            let mut s = vec![0u8; (w * h * 4) as usize];
+            for i in 0..(w * h) as usize {
+                let (and, xor) = (lit(&m, i), lit(&m, i + (w * h) as usize));
+                let v = if xor { 0xFF } else { 0 };
+                s[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, if and { 0xFF } else { 0 }]);
+            }
+            (4, w, h, s)
+        }
+        (None, None) => return None,
+    };
+    (w > 0 && h > 0).then(|| crate::dda::Pointer { visible: true, x: 0, y: 0, kind, width: w, height: h, pitch: w * 4, shape })
+}
+
+/// The pointer now (where its shape's top-left corner is on the screen) and its cursor's handle, its shape read again
+/// only when the cursor changes (`cache`). None: hidden.
+#[cfg(windows)]
+fn pointer_now(cache: &mut Option<(isize, crate::dda::Pointer, i32, i32)>) -> Option<(crate::dda::Pointer, isize)> {
+    use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO};
+    unsafe fn bits(bm: HBITMAP) -> Option<(Vec<u8>, u32, u32)> {
+        if bm.is_null() {
+            return None;
+        }
+        let mut b: BITMAP = std::mem::zeroed();
+        if GetObjectW(bm, std::mem::size_of::<BITMAP>() as i32, &mut b as *mut BITMAP as *mut _) == 0 || b.bmWidth <= 0 || b.bmHeight <= 0 || b.bmWidth > 512 || b.bmHeight > 1024 {
+            return None;
+        }
+        let (w, h) = (b.bmWidth, b.bmHeight);
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        let dc = GetDC(std::ptr::null_mut());
+        let n = GetDIBits(dc, bm, 0, h as u32, out.as_mut_ptr().cast(), &mut bi, DIB_RGB_COLORS);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        (n > 0).then_some((out, w as u32, h as u32))
+    }
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 || ci.hCursor.is_null() {
+            return None;
+        }
+        let h = ci.hCursor as isize;
+        if cache.as_ref().map(|c| c.0) != Some(h) {
+            let mut ii: ICONINFO = std::mem::zeroed();
+            *cache = None;
+            if GetIconInfo(ci.hCursor, &mut ii) != 0 {
+                let (color, mask) = (bits(ii.hbmColor), bits(ii.hbmMask));
+                if !ii.hbmColor.is_null() {
+                    DeleteObject(ii.hbmColor);
+                }
+                if !ii.hbmMask.is_null() {
+                    DeleteObject(ii.hbmMask);
+                }
+                *cache = cursor_shape(color, mask).map(|p| (h, p, ii.xHotspot as i32, ii.yHotspot as i32));
+            }
+        }
+        let (_, p, hx, hy) = cache.as_ref()?;
+        let mut p = p.clone();
+        p.x = ci.ptScreenPos.x - hx;
+        p.y = ci.ptScreenPos.y - hy;
+        Some((p, h))
+    }
+}
+
+#[cfg(not(windows))]
+fn pointer_now(_: &mut Option<(isize, crate::dda::Pointer, i32, i32)>) -> Option<(crate::dda::Pointer, isize)> {
+    None
+}
+
+/// A window's inside on the screen (left, top, width, height); none while it is minimized or gone.
+#[cfg(windows)]
+fn client_on_screen(hwnd: isize) -> Option<[i32; 4]> {
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic};
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        if IsIconic(h) != 0 {
+            return None;
+        }
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut p = POINT { x: 0, y: 0 };
+        if GetClientRect(h, &mut r) == 0 || ClientToScreen(h, &mut p) == 0 {
+            return None;
+        }
+        Some([p.x, p.y, r.right - r.left, r.bottom - r.top])
+    }
+}
+
+#[cfg(not(windows))]
+fn client_on_screen(_: isize) -> Option<[i32; 4]> {
+    None
 }
 
 /// The ffmpeg that grabs a display (`index`) by Desktop Duplication: all of it or the part `rect` (x, y, width,
@@ -2509,17 +2684,111 @@ fn display_args(index: u32, rect: Option<[i32; 4]>, f: &Feed, cursor: bool) -> V
     ["-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", &spec, "-vf", &vf, "-f", "rawvideo", "pipe:1"].iter().map(|x| x.to_string()).collect()
 }
 
-/// A game's frames for the run: its window found again each time its ffmpeg starts (see `relay`), so a game started
-/// later, or one that made a new window, shows up by itself.
+/// A window's or a game's frames for the run: its window found again each time its ffmpeg starts (see `relay`), so a
+/// game started later, or one that made a new window, shows up by itself. Its newest picture is sent on our own clock,
+/// `f.fps` a second, with the pointer drawn where it is now (when `win.cursor`): the window may not draw for seconds.
 fn feed_game(l: std::net::TcpListener, bin: std::path::PathBuf, win: WindowSrc, f: Feed, stop: Arc<AtomicBool>) {
-    let f2 = f.clone();
+    let (fw, fh) = (f.width as usize, f.height as usize);
+    let period = Duration::from_secs_f64(1.0 / f.fps.max(1) as f64);
     let keep = format!("game {} {}x{}", win.exe.as_deref().unwrap_or(&win.title), f.width, f.height);
-    relay(l, bin, f, stop, Some(keep), move || {
-        let open = open_windows();
-        let infos: Vec<WindowInfo> = open.iter().map(|(x, _)| x.clone()).collect();
-        let i = find_game_at(&win, &infos)?;
-        Some(game_args(open[i].1, &f2, win.cursor))
-    })
+    let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let c2 = child.clone();
+    let debug = std::env::var_os("NV_CAPTURE_DEBUG").is_some();
+    let blank = black_i420(fw, fh);
+    let f2 = f.clone();
+    relay_frames(
+        l,
+        f,
+        stop,
+        Some(keep),
+        blank,
+        move |latest, stop| {
+            // the window's newest picture (BGRA) and how many came, and its handle, from an ffmpeg started again
+            // whenever it ends (the window closed or made again)
+            let raw: Arc<Mutex<(Vec<u8>, u64)>> = Arc::new(Mutex::new((Vec::new(), 0)));
+            let hwnd = Arc::new(AtomicIsize::new(0));
+            let reader = {
+                let (raw, hwnd, stop, child, win) = (raw.clone(), hwnd.clone(), stop.clone(), c2, win.clone());
+                std::thread::Builder::new().name("capture-window".into()).spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let open = open_windows();
+                        let infos: Vec<WindowInfo> = open.iter().map(|(x, _)| x.clone()).collect();
+                        let Some(i) = find_game_at(&win, &infos) else {
+                            hwnd.store(0, Ordering::Relaxed);
+                            std::thread::sleep(Duration::from_millis(1000));
+                            continue;
+                        };
+                        hwnd.store(open[i].1, Ordering::Relaxed);
+                        let mut cmd = ffmpeg::command(&bin);
+                        cmd.args(game_args(open[i].1, &f2)).stdout(Stdio::piped()).stderr(if debug { Stdio::inherit() } else { Stdio::null() });
+                        let Ok(mut c) = cmd.spawn() else {
+                            std::thread::sleep(Duration::from_millis(1000));
+                            continue;
+                        };
+                        let Some(mut out) = c.stdout.take() else { continue };
+                        *child.lock().unwrap() = Some(c);
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut buf = vec![0u8; fw * fh * 4];
+                        while out.read_exact(&mut buf).is_ok() {
+                            let mut g = raw.lock().unwrap();
+                            std::mem::swap(&mut g.0, &mut buf);
+                            g.1 += 1;
+                            if buf.len() != fw * fh * 4 {
+                                buf = vec![0u8; fw * fh * 4];
+                            }
+                        }
+                        if let Some(mut c) = child.lock().unwrap().take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                })
+            };
+            let (mut pic, mut out) = (Vec::new(), vec![0u8; fw * fh * 3 / 2]);
+            let (mut seen, mut cache, mut drawn) = (0u64, None, None);
+            let mut next = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                let newer = {
+                    let g = raw.lock().unwrap();
+                    let n = g.1 != seen && g.0.len() == fw * fh * 4;
+                    if n {
+                        pic.clear();
+                        pic.extend_from_slice(&g.0);
+                        seen = g.1;
+                    }
+                    n
+                };
+                let pointer = if win.cursor { pointer_now(&mut cache) } else { None };
+                let client = client_on_screen(hwnd.load(Ordering::Relaxed));
+                // only what changed is converted again (the relay sends the last frame meanwhile)
+                let now = (pointer.as_ref().map(|(p, h)| (p.x, p.y, *h)), client);
+                if !pic.is_empty() && (newer || drawn != Some(now)) {
+                    window_i420(&pic, fw, fh, client, pointer.as_ref().map(|(p, _)| p), &mut out);
+                    publish(&latest, &out);
+                    drawn = Some(now);
+                }
+                next += period;
+                let t = Instant::now();
+                if next > t {
+                    std::thread::sleep(next - t);
+                } else {
+                    next = t;
+                }
+            }
+            if let Ok(r) = reader {
+                let _ = r.join();
+            }
+        },
+        move || {
+            if let Some(mut c) = child.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        },
+    )
 }
 
 /// Frames for the run (which connects to `l`), about `f.fps` times a second until `stop`: each one an ffmpeg of its
@@ -3147,6 +3416,44 @@ mod tests {
         WindowSrc { title: title.into(), exe: exe.map(Into::into), cursor, game: false, gdi: true, feed: None, test: false, missing: false }
     }
 
+    /// The pointer drawn over a window's frame where it is over the window's inside, at the frame's scale.
+    #[test]
+    fn pointer_over_a_window() {
+        assert_eq!(fit_in(800, 600, 800, 600), (0.0, 0.0, 1.0));
+        assert_eq!(fit_in(1600, 600, 800, 600), (0.0, 150.0, 0.5));
+        // a white 2×2 square pointer, its corner at (110, 205) on the screen; the window's inside at (100, 200), 8×4,
+        // shown at its size in an 8×4 grey frame
+        let p = cursor_shape(Some((vec![255; 2 * 2 * 4], 2, 2)), None).unwrap();
+        assert_eq!(p.kind, 2);
+        let p = crate::dda::Pointer { x: 104, y: 201, ..p };
+        let grey = vec![128u8; 8 * 4 * 4];
+        let y = |out: &[u8], i: usize, j: usize| out[j * 8 + i];
+        let mut out = vec![0u8; 8 * 4 * 3 / 2];
+        window_i420(&grey, 8, 4, Some([100, 200, 8, 4]), Some(&p), &mut out);
+        assert_eq!(y(&out, 0, 0), 126, "grey stays");
+        assert_eq!((y(&out, 4, 1), y(&out, 5, 2)), (235, 235), "white where the pointer is");
+        assert_eq!((y(&out, 3, 1), y(&out, 6, 1), y(&out, 4, 3)), (126, 126, 126), "grey around it");
+        // a window shown at half its size: the pointer at half its size too
+        let mut out = vec![0u8; 8 * 4 * 3 / 2];
+        window_i420(&grey, 8, 4, Some([100, 200, 16, 8]), Some(&crate::dda::Pointer { x: 108, y: 202, ..p.clone() }), &mut out);
+        assert_eq!((y(&out, 4, 1), y(&out, 5, 1), y(&out, 4, 2)), (235, 126, 126));
+        // off the window's inside: not drawn; no pointer or no window: only converted
+        for (client, ptr) in [(Some([0, 0, 8, 4]), Some(&p)), (None, Some(&p)), (Some([100, 200, 8, 4]), None)] {
+            let mut out = vec![0u8; 8 * 4 * 3 / 2];
+            window_i420(&grey, 8, 4, client, ptr, &mut out);
+            assert!(out[..32].iter().all(|&v| v == 126), "{client:?}");
+        }
+        // shapes: colour without alpha takes the mask (white in it: the screen shows through); monochrome: AND over XOR
+        let mask = |v: [u8; 4]| v.iter().flat_map(|&b| [b, b, b, 0]).collect::<Vec<u8>>();
+        let c = cursor_shape(Some((vec![0, 0, 255, 0, 0, 0, 255, 0], 2, 1)), Some((mask([0, 255, 0, 0]), 2, 1))).unwrap();
+        assert_eq!((c.kind, c.shape[3], c.shape[7]), (4, 0, 0xFF));
+        assert_eq!((c.blend(0, 0, [9, 9, 9]), c.blend(1, 0, [9, 9, 9])), ([255, 0, 0], [9 ^ 255, 9, 9]));
+        let m = cursor_shape(None, Some((mask([0, 255, 255, 0]), 2, 2))).unwrap();
+        assert_eq!((m.kind, m.width, m.height), (4, 2, 1));
+        assert_eq!((m.blend(0, 0, [9, 9, 9]), m.blend(1, 0, [9, 9, 9])), ([255, 255, 255], [9, 9, 9]), "white; the screen");
+        assert!(cursor_shape(None, None).is_none());
+    }
+
     /// A window that is not a game is grabbed by Windows Graphics Capture too, unless GDI is asked for: covered or
     /// minimized, it never shows the screen where it is (GDI did), and the cursor moves with Windows' own picture.
     #[test]
@@ -3180,8 +3487,8 @@ mod tests {
         assert_eq!(game_size(None, (1920, 1080)), (1920, 1080));
         // its ffmpeg: Windows Graphics Capture of that window, nothing else
         let f = Feed { port: 5000, width: 1280, height: 720, fps: 60 };
-        let a = game_args(0x1234, &f, false).join(" ");
-        assert!(a.contains("-i gfxcapture=hwnd=4660:max_framerate=60:width=1280:height=720:resize_mode=scale_aspect:capture_cursor=0 ") && a.ends_with("-vf hwdownload,format=bgra,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p -f rawvideo pipe:1"), "{a}");
+        let a = game_args(0x1234, &f).join(" ");
+        assert!(a.contains("-i gfxcapture=hwnd=4660:max_framerate=60:width=1280:height=720:resize_mode=scale_aspect:capture_cursor=0 ") && a.ends_with("-vf hwdownload,format=bgra -f rawvideo pipe:1"), "{a}");
         // the run reads it from the feed's socket, laid out like a window
         let mut c = cfg();
         let Source::Window(mut w) = s else { unreachable!() };

@@ -320,6 +320,12 @@ async fn find_files(root: String, names: Vec<String>) -> std::collections::HashM
     tauri::async_runtime::spawn_blocking(move || files::find(&root, &names, 400_000)).await.unwrap_or_default()
 }
 
+/// Files to the system clipboard (pasted as files elsewhere).
+#[tauri::command]
+fn clipboard_write_files(paths: Vec<String>) -> Result<u32, String> {
+    clipboard::write_files(&paths).map_err(err)
+}
+
 /// Image to the system clipboard: the body is raw RGBA, the size in the `x-size` header ("WxH").
 #[tauri::command]
 fn clipboard_write_image(request: tauri::ipc::Request) -> Result<u32, String> {
@@ -818,6 +824,7 @@ pub fn run() {
             clipboard_mark,
             clipboard_seq,
             clipboard_write_image,
+            clipboard_write_files,
             write_text_file,
             read_text_file,
             list_files,

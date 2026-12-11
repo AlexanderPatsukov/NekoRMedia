@@ -3598,6 +3598,12 @@ function accentVars(el: HTMLElement) {
   el.style.setProperty("--mg-mix", `${inkMix()}%`);
 }
 
+/** The Player's look ("yt", "anime", "manga", "compact"), for the Downloader when it follows the Player. */
+export const playerLook = (): string => S.look;
+
+/** The Player's colour on another element (the Downloader in the Player's look). */
+export const playerColours = (el: HTMLElement) => accentVars(el);
+
 /** How much of the accent goes into the Anime look's ink-mixed colour (the light amber and green take less). */
 const inkMix = () => (S.accent === "amber" || S.accent === "green" ? 55 : 72);
 
@@ -3617,6 +3623,8 @@ function applyLook() {
   fxSync();
   // the Anime look has a side panel of its own
   renderSide();
+  // the Downloader follows it, when set to
+  window.dispatchEvent(new Event("nv-player-look"));
 }
 
 function lookMenu(e: MouseEvent) {

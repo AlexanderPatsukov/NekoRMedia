@@ -12,7 +12,8 @@ import { api, isTauri } from "../backend";
 import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, select, showMenu, toast, type IconName } from "../ui";
 import { Q, cancelJob, chooseYtdlp, clearFinished, downloadedIds, enqueue, ensureYtdlp, getRate, getTools, hitSpec, moveJob, onJobEnd, onJobs, pauseJob, removeJob, resumeJob, retryJob, setLimit, setRate, toolsNow, updateYtdlp, wasDownloaded, writeArchive } from "./jobs";
-import { canCopyPicture, copyPicture } from "./copyimg";
+import { canCopyFile, canCopyPicture, copyFile, copyPicture } from "./copyimg";
+import { playerColours, playerLook } from "../music/panel";
 import { addToProject, placeOnTimeline } from "./toproject";
 import {
   DANBOORU_FREE_TAGS,
@@ -73,7 +74,12 @@ type Mode = "all" | "youtube" | "gif" | "booru" | "files" | "link";
 type GifSrc = "commons" | "gelbooru" | "safebooru" | "danbooru" | "openverse" | "giphy";
 type FileSrc = "openverse" | "web" | "archive" | "commons" | "page";
 
+/** The Downloader's look: the Player's ("player"), one of its looks, or the plain one of the other tabs. */
+type GrabLook = "player" | "yt" | "anime" | "manga" | "classic";
+
 interface Saved {
+  /** its look (see GrabLook) */
+  look: GrabLook;
   mode: Mode;
   /** where downloads go ("" = Downloads\NekoVideo) */
   dir: string;
@@ -108,6 +114,66 @@ const KEY = "nv.grab";
  *  requests with none. */
 const refOf = (x: Hit) => (hitOrigin(x) === "danbooru" ? "strict-origin-when-cross-origin" : "no-referrer");
 
+/** A result's file onto the clipboard, to paste as a file (a chat, Explorer, an editor), without downloading it to a
+ *  folder. */
+async function copyHitFile(x: Hit) {
+  if (!canCopyFile(x) || copying) return;
+  copying = true;
+  const slow = window.setTimeout(() => toast(tt("gb.copyingFile")), 400);
+  try {
+    await copyFile(x);
+    toast(tt("gb.copiedFile"));
+  } catch (err) {
+    toast(`${tt("gb.copyFileFail")}: ${errText(err)}`, "error");
+  } finally {
+    clearTimeout(slow);
+    copying = false;
+  }
+}
+
+/** What can be copied of a result, for a menu: the picture, the file, the link. */
+const copyItems = (x: Hit) => [
+  { label: tt("gb.copyPic"), disabled: !canCopyPicture(x), run: () => void copyHit(x) },
+  { label: tt("gb.copyFile"), disabled: !canCopyFile(x), run: () => void copyHitFile(x) },
+  { label: tt("gb.copyLink"), run: () => void navigator.clipboard.writeText(x.url).catch(() => {}) },
+];
+
+// ------------------------------------------------------------ the look
+
+/** The look shown now: the Player's when it follows the Player (its compact list is the plain look here). */
+function lookNow(): Exclude<GrabLook, "player"> {
+  const l = S.look === "player" ? playerLook() : S.look;
+  return l === "yt" || l === "anime" || l === "manga" ? l : "classic";
+}
+
+function applyLook() {
+  if (!root) return;
+  const l = lookNow();
+  root.classList.toggle("yt", l !== "classic");
+  root.classList.toggle("anime", l === "anime");
+  root.classList.toggle("manga", l === "manga");
+  // the Player's colour in its looks; the plain look keeps the app's
+  if (l === "classic") for (const v of ["--blue", "--blue-hi", "--blue-dim", "--mg-mix"]) root.style.removeProperty(v);
+  else playerColours(root);
+}
+
+function lookMenu(e: MouseEvent) {
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  const set = (l: GrabLook) => () => {
+    S.look = l;
+    save();
+    applyLook();
+  };
+  showMenu(r.right - 260, r.bottom + 4, [
+    { label: tt("gb.lookPlayer"), checked: S.look === "player", run: set("player") },
+    { sep: true },
+    { label: tt("gb.lookYt"), checked: S.look === "yt", run: set("yt") },
+    { label: tt("gb.lookAnime"), checked: S.look === "anime", run: set("anime") },
+    { label: tt("gb.lookManga"), checked: S.look === "manga", run: set("manga") },
+    { label: tt("gb.lookClassic"), checked: S.look === "classic", run: set("classic") },
+  ]);
+}
+
 /** A picture onto the clipboard, to paste anywhere, without downloading it to a folder. */
 let copying = false;
 async function copyHit(x: Hit) {
@@ -127,6 +193,7 @@ async function copyHit(x: Hit) {
 
 function load(): Saved {
   const d: Saved = {
+    look: "player",
     mode: "youtube",
     dir: "",
     perSearch: true,
@@ -151,6 +218,7 @@ function load(): Saved {
   };
   try {
     const s = { ...d, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") } as Saved;
+    if (!["player", "yt", "anime", "manga", "classic"].includes(s.look)) s.look = d.look;
     if (s.rating === "all" && !s.adult) s.rating = "safe";
     // the web search for GIFs found pages, not GIFs: Openverse took its place
     if ((s.gifSrc as string) === "web") s.gifSrc = "openverse";
@@ -972,6 +1040,12 @@ function card(x: Hit): HTMLElement {
   // a click opens the full view; with Ctrl or Shift it picks
   el.addEventListener("click", (e) => (e.ctrlKey || e.metaKey || e.shiftKey ? toggle() : openView(x)));
   el.addEventListener("keydown", (e) => {
+    if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && canCopyFile(x)) {
+      e.preventDefault();
+      e.stopPropagation();
+      void copyHitFile(x);
+      return;
+    }
     if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && canCopyPicture(x)) {
       e.preventDefault();
       e.stopPropagation();
@@ -990,9 +1064,10 @@ function card(x: Hit): HTMLElement {
     showMenu(e.clientX, e.clientY, [
       { label: tt("gb.view"), run: () => openView(x) },
       { label: tt("gb.download"), run: () => void download([x]) },
-      { label: tt("gb.copyPic"), disabled: !canCopyPicture(x), run: () => void copyHit(x) },
       { label: picked.has(x.id) ? tt("gb.unpick") : tt("gb.pick"), run: toggle },
-      { label: tt("gb.copyLink"), run: () => void navigator.clipboard.writeText(x.url).catch(() => {}) },
+      { sep: true },
+      ...copyItems(x),
+      { sep: true },
       { label: tt("gb.openPage"), disabled: !x.page, run: () => openPage(x) },
     ]);
   });
@@ -1049,6 +1124,8 @@ function openView(x: Hit) {
   const pickBtn = h("button", { class: "btn btn-sm", onclick: () => togglePick() }) as HTMLButtonElement;
   const pageBtn = iconButton("external", tt("gb.openPage"), () => openPage(list[i]));
   const copyBtn = h("button", { class: "btn btn-sm", title: tt("gb.copyPicTip"), onclick: () => void copyHit(list[i]) }, icon("copy", 13), tt("gb.copy")) as HTMLButtonElement;
+  // the file itself (a video, a GIF, a sound, a picture as it is), to paste as a file
+  const fileBtn = h("button", { class: "btn btn-sm", title: tt("gb.copyFileTip"), onclick: () => void copyHitFile(list[i]) }, icon("copy", 13), tt("gb.copyFileBtn")) as HTMLButtonElement;
   // a yt-dlp result straight from its file address (when the site's player does not show, or for other sites)
   const streamBtn = h("button", { class: "btn btn-sm", title: tt("gb.streamTip"), onclick: () => void stream() }, icon("play", 13), tt("gb.stream")) as HTMLButtonElement;
   const stream = async () => {
@@ -1098,6 +1175,7 @@ function openView(x: Hit) {
     pickBtn.textContent = picked.has(y.id) ? tt("gb.unpick") : tt("gb.pick");
     pageBtn.disabled = !y.page;
     copyBtn.hidden = !canCopyPicture(y);
+    fileBtn.hidden = !canCopyFile(y);
     streamBtn.hidden = !y.viaYtdlp || !!y.entries || !isTauri() || y.id === "yt:list";
     // the list goes on: its next page comes before the last result is reached
     if (i >= list.length - 3 && pager.next && !busy && !autoStop && list.length === shownHits().length)
@@ -1132,6 +1210,7 @@ function openView(x: Hit) {
       streamBtn,
       pickBtn,
       copyBtn,
+      fileBtn,
       h("button", { class: "btn primary btn-sm", onclick: () => void download([list[i]]) }, icon("download", 13), tt("gb.download")),
       pageBtn,
       iconButton("x", tt("gb.close"), closeView),
@@ -1144,13 +1223,25 @@ function openView(x: Hit) {
     else if (e.key === "ArrowRight") go(1);
     else if (e.key === " " && !(e.target instanceof HTMLButtonElement)) togglePick();
     else if (e.key === "Enter" && !(e.target instanceof HTMLButtonElement)) void download([list[i]]);
-    else if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !getSelection()?.toString()) void copyHit(list[i]);
+    else if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey) void copyHitFile(list[i]);
+    else if (e.code === "KeyC" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && !getSelection()?.toString()) {
+      // a picture as pixels; anything else as its file
+      if (canCopyPicture(list[i])) void copyHit(list[i]);
+      else void copyHitFile(list[i]);
+    }
     else return;
     e.preventDefault();
     e.stopPropagation();
   });
   stage.addEventListener("click", (e) => {
     if (e.target === stage) closeView();
+  });
+  // what is open: copied or downloaded from its own menu
+  stage.addEventListener("contextmenu", (e) => {
+    if (e.target instanceof HTMLIFrameElement) return;
+    e.preventDefault();
+    const y = list[i];
+    showMenu(e.clientX, e.clientY, [...copyItems(y), { sep: true }, { label: tt("gb.download"), run: () => void download([y]) }, { label: tt("gb.openPage"), disabled: !y.page, run: () => openPage(y) }]);
   });
   root!.append(viewEl);
   viewEl.focus();
@@ -1372,6 +1463,7 @@ export function buildGrab(): HTMLElement {
     statusEl,
     h("span", { class: "grow" }),
     filterIn,
+    iconButton("palette", tt("gb.lookTip"), (e) => lookMenu(e)),
     h(
       "button",
       {
@@ -1488,6 +1580,10 @@ export function buildGrab(): HTMLElement {
     h("section", { class: "vt-sec" }, h("h3", {}, tt("gb.tools")), toolsEl, keysSection()),
   );
   root = h("section", { class: "gb", hidden: true, "aria-label": tt("ws.grab") }, main, side);
+  applyLook();
+  window.addEventListener("nv-player-look", () => {
+    if (S.look === "player") applyLook();
+  });
   onJobs(() => {
     if (shown) renderQueue();
   });
