@@ -1,0 +1,996 @@
+//! The canvas built on the graphics card (the "Build the frame on the graphics card" setting): Direct3D 11 draws the
+//! windows (Windows Graphics Capture, straight into textures), the VTuber avatar and the HUD pictures onto the canvas,
+//! turns it into NV12 (BT.709, limited range) there too, and only that finished frame is read back once and handed to
+//! ffmpeg, which just encodes it and scales the preview.
+//!
+//! The other way (ffmpeg's filter graph on the processor) took every window's picture off the card, turned it into
+//! YUV on all the cores, sent it through a socket and laid it over a canvas of its own with the avatar and the HUD
+//! pictures, each frame converted and blended on the processor: a 1440p canvas at 120 frames a second ran at 30, the
+//! avatar's frames came through in bunches, and the processor was busy even with nothing recorded.
+//!
+//! What goes where (each slot's place, crop and the window or avatar fitted into its frame) is plain arithmetic, the
+//! same as the filter graph's, tested everywhere; the drawing only builds on Windows. Cameras and screens are not drawn
+//! here yet: a scene with one runs the other way (see `CaptureConfig::compose_fits`).
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use super::{even, Ctl, Place, SlotPlace, WindowSrc};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+/// The user's crop of a slot (left, top, right, bottom, fractions of the picture) as the part kept: left, top, width,
+/// height, fractions, at least 2% kept (as `cut_exprs`).
+pub(super) fn cut(c: [f32; 4]) -> [f64; 4] {
+    let f = |v: f32| v.clamp(0.0, 0.98) as f64;
+    let (l, t, r, b) = (f(c[0]), f(c[1]), f(c[2]), f(c[3]));
+    let w = (1.0 - l - r).max(0.02);
+    let h = (1.0 - t - b).max(0.02);
+    [l.min(1.0 - w), t.min(1.0 - h), w, h]
+}
+
+/// Where a slot's picture goes on the canvas, as the filter graph puts it there: its source's frame (`frame`, the size
+/// the run gave it) with the picture itself (`content`) fitted in the middle, its shape kept, then the user's crop of
+/// that frame stretched over the slot's rectangle. The slot's rectangle (x, y, width, height: what shows) and where the
+/// whole picture lands (left, top, right, bottom, in canvas pixels; it may reach past the rectangle, which cuts it); none
+/// when the slot is hidden.
+pub(super) fn slot_dst(p: &SlotPlace, frame: (u32, u32), content: (u32, u32)) -> Option<([i32; 4], [f64; 4])> {
+    if !p.visible {
+        return None;
+    }
+    let [x, y, w, h] = p.rect;
+    let rect = [x, y, even(w), even(h)];
+    let (fw, fh) = (frame.0.max(1) as f64, frame.1.max(1) as f64);
+    let [l, t, cw, ch] = cut(p.crop);
+    let (cx, cy, cwp, chp) = (l * fw, t * fh, cw * fw, ch * fh);
+    let (sx, sy) = (rect[2] as f64 / cwp, rect[3] as f64 / chp);
+    let (ox, oy, k) = super::fit_in(content.0.max(1), content.1.max(1), frame.0.max(1), frame.1.max(1));
+    let (px1, py1) = (ox + content.0.max(1) as f64 * k, oy + content.1.max(1) as f64 * k);
+    let dst = [rect[0] as f64 + (ox - cx) * sx, rect[1] as f64 + (oy - cy) * sy, rect[0] as f64 + (px1 - cx) * sx, rect[1] as f64 + (py1 - cy) * sy];
+    Some((rect, dst))
+}
+
+/// Where the pointer's shape goes on the canvas: the window's picture shows its inside (`client`: left, top, width,
+/// height on the screen) at `dst` (see `slot_dst`); the shape's top-left corner is at `at` on the screen, `size` big.
+pub(super) fn cursor_dst(dst: [f64; 4], client: [i32; 4], at: (i32, i32), size: (u32, u32)) -> [f64; 4] {
+    let kx = (dst[2] - dst[0]) / client[2].max(1) as f64;
+    let ky = (dst[3] - dst[1]) / client[3].max(1) as f64;
+    let x0 = dst[0] + (at.0 - client[0]) as f64 * kx;
+    let y0 = dst[1] + (at.1 - client[1]) as f64 * ky;
+    [x0, y0, x0 + size.0 as f64 * kx, y0 + size.1 as f64 * ky]
+}
+
+/// Two rectangles' overlap (x, y, width, height; none: they do not touch).
+pub(super) fn overlap(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
+    let (x0, y0) = (a[0].max(b[0]), a[1].max(b[1]));
+    let (x1, y1) = ((a[0] + a[2]).min(b[0] + b[2]), (a[1] + a[3]).min(b[1] + b[3]));
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// The pixels a rectangle in canvas pixels (left, top, right, bottom) covers, as x, y, width, height.
+pub(super) fn covered(r: [f64; 4]) -> [i32; 4] {
+    let (x0, y0) = (r[0].min(r[2]).floor() as i32, r[1].min(r[3]).floor() as i32);
+    let (x1, y1) = (r[0].max(r[2]).ceil() as i32, r[1].max(r[3]).ceil() as i32);
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+/// One thing drawn onto the canvas, bottom first.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub(super) enum Step {
+    /// HUD picture `i` (of all of them: set 0's, then set 1's)
+    Plane(usize),
+    /// slot `k`
+    Slot(usize),
+}
+
+/// What goes onto the canvas and in which order (as the filter graph lays it): each slot over the HUD picture under
+/// it, the top one last, those of the set shown (`set`) only.
+pub(super) fn steps(slots: usize, planes: usize, set: usize) -> Vec<Step> {
+    let mut out = Vec::new();
+    let base = set.min(1) * planes;
+    for k in 0..slots {
+        if planes > 0 {
+            out.push(Step::Plane(base + k));
+        }
+        out.push(Step::Slot(k));
+    }
+    if planes > 0 {
+        out.push(Step::Plane(base + slots));
+    }
+    out
+}
+
+/// A scene change seen `elapsed` seconds in, each half of it `half` seconds long (none: a cut): how far to black it
+/// is (0 … 1), whether the new scene shows yet (from the middle on), and whether it is over.
+pub(super) fn fade_at(elapsed: f64, half: Option<f64>) -> (f64, bool, bool) {
+    match half {
+        None => (0.0, true, true),
+        Some(h) => {
+            let h = h.max(0.001);
+            if elapsed < h {
+                (elapsed / h, false, false)
+            } else {
+                ((1.0 - (elapsed - h) / h).clamp(0.0, 1.0), true, elapsed >= 2.0 * h)
+            }
+        }
+    }
+}
+
+/// "#rrggbb" as red, green and blue from 0 to 1 (anything else: black).
+pub(super) fn rgb_of(c: &str) -> [f32; 3] {
+    let h = c.trim().trim_start_matches('#');
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return [0.0; 3];
+    }
+    let v = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0) as f32 / 255.0;
+    [v(0), v(2), v(4)]
+}
+
+/// The pointer's shape as two BGRA pictures: what is drawn over the picture (straight alpha), and what inverts it
+/// (white where the screen is turned over; none when nothing is), its width and height.
+pub(super) fn cursor_images(p: &crate::dda::Pointer) -> Option<(u32, u32, Vec<u8>, Option<Vec<u8>>)> {
+    let w = p.width as usize;
+    let h = if p.kind == 1 { p.height / 2 } else { p.height } as usize;
+    if w == 0 || h == 0 || p.shape.is_empty() {
+        return None;
+    }
+    let pitch = p.pitch as usize;
+    let mut over = vec![0u8; w * h * 4];
+    let mut xor = vec![0u8; w * h * 4];
+    let mut any_xor = false;
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4;
+            match p.kind {
+                1 => {
+                    let bit = |row: usize| p.shape.get(row * pitch + x / 8).map(|b| b & (0x80 >> (x % 8)) != 0).unwrap_or(false);
+                    let (and, x2) = (bit(y), bit(y + h));
+                    match (and, x2) {
+                        (false, v) => {
+                            let c = if v { 0xFF } else { 0 };
+                            over[o..o + 4].copy_from_slice(&[c, c, c, 0xFF]);
+                        }
+                        (true, true) => {
+                            xor[o..o + 4].copy_from_slice(&[0xFF; 4]);
+                            any_xor = true;
+                        }
+                        (true, false) => {}
+                    }
+                }
+                2 | 4 => {
+                    let i = y * pitch + x * 4;
+                    let Some(s) = p.shape.get(i..i + 4) else { continue };
+                    if p.kind == 2 {
+                        over[o..o + 4].copy_from_slice(s);
+                    } else if s[3] == 0 {
+                        over[o..o + 4].copy_from_slice(&[s[0], s[1], s[2], 0xFF]);
+                    } else if s[0] | s[1] | s[2] != 0 {
+                        xor[o..o + 4].copy_from_slice(&[s[0], s[1], s[2], 0xFF]);
+                        any_xor = true;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some((w as u32, h as u32, over, any_xor.then_some(xor)))
+}
+
+/// One source a slot shows (on the graphics card or the processor: see `cpu`).
+#[derive(Clone)]
+pub(super) enum Src {
+    /// a window (found by `spec`, again whenever it is gone), shown in a frame of `frame`'s size
+    Window { spec: WindowSrc, frame: (u32, u32) },
+    /// the VTuber avatar in a frame of `frame`'s size
+    Avatar { frame: (u32, u32) },
+}
+
+/// What the canvas is made of.
+#[derive(Clone)]
+pub(super) struct Scene {
+    pub background: String,
+    /// the sources, by the run's source index (none: not shown)
+    pub srcs: Vec<Option<Src>>,
+    /// the source each slot shows (bottom first)
+    pub slots: Vec<usize>,
+    /// HUD pictures in each set (0: none)
+    pub planes: usize,
+}
+
+/// Keeps what the canvas shows in line with what the panel wants (`Ctl`, as the filter graph's control thread does):
+/// the slots' places, and a scene change, faded through black when asked.
+pub(super) struct Director {
+    pub place: Place,
+    /// a scene change under way: where to, its half's length (none: a cut), since when, and whether it shows yet
+    change: Option<(Place, Option<f64>, Instant, bool)>,
+}
+
+impl Director {
+    pub fn new(ctl: &Ctl) -> Director {
+        Director { place: ctl.want.lock().unwrap().place.clone(), change: None }
+    }
+    /// What to show now: how far to black (0 … 1); none: time to stop.
+    pub fn tick(&mut self, ctl: &Ctl) -> Option<f64> {
+        {
+            let mut w = ctl.want.lock().unwrap();
+            if w.stop {
+                return None;
+            }
+            if self.change.is_none() {
+                if let Some((to, tr)) = w.switch.take() {
+                    ctl.busy.store(true, Ordering::Relaxed);
+                    let half = (tr.kind == "fade" && tr.ms >= 40).then(|| (tr.ms as f64 / 2000.0).max(0.02));
+                    self.change = Some((to, half, Instant::now(), false));
+                } else if self.place != w.place {
+                    self.place = w.place.clone();
+                }
+            }
+        }
+        let mut fade = 0.0;
+        if let Some((to, half, since, applied)) = &mut self.change {
+            let (k, mid, done) = fade_at(since.elapsed().as_secs_f64(), *half);
+            fade = k;
+            if mid && !*applied {
+                self.place = to.clone();
+                ctl.want.lock().unwrap().place = to.clone();
+                *applied = true;
+            }
+            if done {
+                self.change = None;
+                ctl.busy.store(false, Ordering::Relaxed);
+            }
+        }
+        Some(fade)
+    }
+}
+
+#[cfg(windows)]
+pub(super) use win::start;
+
+#[cfg(windows)]
+mod win {
+    use super::super::{client_on_screen, find_game_at, open_windows, pointer_now, publish_with, relay_frames, Ctl, Feed, HudStore, WindowInfo, WindowSrc, AVATAR};
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicIsize};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use windows::core::{Interface, PCSTR};
+    use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+    use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+    use windows::Graphics::DirectX::DirectXPixelFormat;
+    use windows::Graphics::SizeInt32;
+    use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+    use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+    type R<T> = windows::core::Result<T>;
+
+    const SHADERS: &str = r#"
+cbuffer Q : register(b0) { float4 dst; float4 uv; float4 color; float4 mode; };
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+V vs(uint id : SV_VertexID) {
+    float2 t = float2(id & 1, id >> 1);
+    V o;
+    o.pos = float4(lerp(dst.x, dst.z, t.x), lerp(dst.y, dst.w, t.y), 0, 1);
+    o.uv = float2(lerp(uv.x, uv.z, t.x), lerp(uv.y, uv.w, t.y));
+    return o;
+}
+Texture2D tex : register(t0);
+SamplerState smp : register(s0);
+float4 ps(V i) : SV_Target {
+    if (mode.x == 1) return float4(color.rgb, 1);
+    float4 c = tex.Sample(smp, i.uv);
+    if (mode.x == 0) return float4(c.rgb, 1);
+    if (mode.x == 3) {
+        float3 p = c.rgb * color.x;
+        return dot(p, float3(0.18259, 0.61423, 0.06201)) + 16.0 / 255.0;
+    }
+    if (mode.x == 4) {
+        float3 p = c.rgb * color.x;
+        return float4(dot(p, float3(-0.10064, -0.33857, 0.43922)) + 128.0 / 255.0, dot(p, float3(0.43922, -0.39894, -0.04027)) + 128.0 / 255.0, 0, 1);
+    }
+    return c;
+}
+"#;
+
+    /// The constants of one draw: where (left, top, right, bottom in clip space), which part of the texture, a
+    /// colour or a factor, and the kind (0 opaque picture, 1 solid colour, 2 picture with alpha, 3 luma, 4 chroma).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Consts {
+        dst: [f32; 4],
+        uv: [f32; 4],
+        color: [f32; 4],
+        mode: [f32; 4],
+    }
+
+    struct Tex {
+        tex: ID3D11Texture2D,
+        srv: ID3D11ShaderResourceView,
+        w: u32,
+        h: u32,
+    }
+
+    struct Gpu {
+        device: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+        wdev: IDirect3DDevice,
+        vs: ID3D11VertexShader,
+        ps: ID3D11PixelShader,
+        cb: ID3D11Buffer,
+        linear: ID3D11SamplerState,
+        point: ID3D11SamplerState,
+        raster: ID3D11RasterizerState,
+        alpha: ID3D11BlendState,
+        invert: ID3D11BlendState,
+        canvas: (ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView),
+        luma: (ID3D11Texture2D, ID3D11RenderTargetView),
+        chroma: (ID3D11Texture2D, ID3D11RenderTargetView),
+        /// where the frames are read back from, a few frames behind (the card is never waited on)
+        ring: Vec<(ID3D11Texture2D, ID3D11Texture2D)>,
+        size: (u32, u32),
+    }
+
+    fn some<T>(v: Option<T>) -> R<T> {
+        v.ok_or_else(windows::core::Error::empty)
+    }
+
+    unsafe fn compile(entry: &[u8], target: &[u8]) -> R<ID3DBlob> {
+        let mut code = None;
+        let mut err = None;
+        let r = D3DCompile(SHADERS.as_ptr().cast(), SHADERS.len(), PCSTR::null(), None, None, PCSTR(entry.as_ptr()), PCSTR(target.as_ptr()), D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut code, Some(&mut err));
+        if let Err(e) = r {
+            let msg = err.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).into_owned()).unwrap_or_default();
+            return Err(windows::core::Error::new(e.code(), format!("shader: {msg}")));
+        }
+        some(code)
+    }
+
+    unsafe fn bytes(b: &ID3DBlob) -> &[u8] {
+        std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())
+    }
+
+    fn desc(w: u32, h: u32, format: DXGI_FORMAT, bind: D3D11_BIND_FLAG) -> D3D11_TEXTURE2D_DESC {
+        D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        }
+    }
+
+    impl Gpu {
+        unsafe fn new(size: (u32, u32)) -> R<Gpu> {
+            let mut device = None;
+            let mut ctx = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )?;
+            let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (some(device)?, some(ctx)?);
+            // Windows Graphics Capture uses the device from threads of its own
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            let wdev: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
+            let (vsb, psb) = (compile(b"vs\0", b"vs_5_0\0")?, compile(b"ps\0", b"ps_5_0\0")?);
+            let mut vs = None;
+            device.CreateVertexShader(bytes(&vsb), None, Some(&mut vs))?;
+            let mut ps = None;
+            device.CreatePixelShader(bytes(&psb), None, Some(&mut ps))?;
+            let mut cb = None;
+            let bd = D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of::<Consts>() as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+            device.CreateBuffer(&bd, None, Some(&mut cb))?;
+            let sampler = |filter: D3D11_FILTER| -> R<ID3D11SamplerState> {
+                let d = D3D11_SAMPLER_DESC {
+                    Filter: filter,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                };
+                let mut s = None;
+                device.CreateSamplerState(&d, Some(&mut s))?;
+                some(s)
+            };
+            let (linear, point) = (sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?, sampler(D3D11_FILTER_MIN_MAG_MIP_POINT)?);
+            let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ScissorEnable: true.into(), DepthClipEnable: true.into(), ..Default::default() };
+            let mut raster = None;
+            device.CreateRasterizerState(&rd, Some(&mut raster))?;
+            let blend = |src: D3D11_BLEND, dst: D3D11_BLEND| -> R<ID3D11BlendState> {
+                let mut d = D3D11_BLEND_DESC::default();
+                d.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    SrcBlend: src,
+                    DestBlend: dst,
+                    BlendOp: D3D11_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D11_BLEND_ZERO,
+                    DestBlendAlpha: D3D11_BLEND_ONE,
+                    BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                    RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                };
+                let mut b = None;
+                device.CreateBlendState(&d, Some(&mut b))?;
+                some(b)
+            };
+            let alpha = blend(D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA)?;
+            // the pointer's inverting part: out = s·(1 − d) + d·(1 − s), the screen turned over where s is white
+            let invert = blend(D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_INV_SRC_COLOR)?;
+            let (w, h) = size;
+            let target = |w: u32, h: u32, f: DXGI_FORMAT, srv: bool| -> R<(ID3D11Texture2D, ID3D11RenderTargetView, Option<ID3D11ShaderResourceView>)> {
+                let bind = if srv { D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE } else { D3D11_BIND_RENDER_TARGET };
+                let mut t = None;
+                device.CreateTexture2D(&desc(w, h, f, bind), None, Some(&mut t))?;
+                let t = some(t)?;
+                let mut rtv = None;
+                device.CreateRenderTargetView(&t, None, Some(&mut rtv))?;
+                let mut s = None;
+                if srv {
+                    device.CreateShaderResourceView(&t, None, Some(&mut s))?;
+                }
+                Ok((t, some(rtv)?, s))
+            };
+            let c = target(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, true)?;
+            let canvas = (c.0, c.1, some(c.2)?);
+            let l = target(w, h, DXGI_FORMAT_R8_UNORM, false)?;
+            let u = target(w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, false)?;
+            let staging = |w: u32, h: u32, f: DXGI_FORMAT| -> R<ID3D11Texture2D> {
+                let mut d = desc(w, h, f, D3D11_BIND_FLAG(0));
+                d.Usage = D3D11_USAGE_STAGING;
+                d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                let mut t = None;
+                device.CreateTexture2D(&d, None, Some(&mut t))?;
+                some(t)
+            };
+            let mut ring = Vec::new();
+            for _ in 0..RING {
+                ring.push((staging(w, h, DXGI_FORMAT_R8_UNORM)?, staging(w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM)?));
+            }
+            Ok(Gpu {
+                device,
+                ctx,
+                wdev,
+                vs: some(vs)?,
+                ps: some(ps)?,
+                cb: some(cb)?,
+                linear,
+                point,
+                raster: some(raster)?,
+                alpha,
+                invert,
+                canvas,
+                luma: (l.0, l.1),
+                chroma: (u.0, u.1),
+                ring,
+                size,
+            })
+        }
+
+        /// A texture for pictures of `w`×`h` in `format` (`was` again when it already fits).
+        unsafe fn texture(&self, was: Option<Tex>, w: u32, h: u32, format: DXGI_FORMAT) -> R<Tex> {
+            if let Some(t) = was.filter(|t| t.w == w && t.h == h) {
+                return Ok(t);
+            }
+            let mut t = None;
+            self.device.CreateTexture2D(&desc(w, h, format, D3D11_BIND_SHADER_RESOURCE), None, Some(&mut t))?;
+            let tex = some(t)?;
+            let mut srv = None;
+            self.device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+            Ok(Tex { tex, srv: some(srv)?, w, h })
+        }
+
+        /// `px` (rows of `w`·4 bytes) into a texture of its size.
+        unsafe fn upload(&self, was: Option<Tex>, w: u32, h: u32, format: DXGI_FORMAT, px: &[u8]) -> Option<Tex> {
+            if w == 0 || h == 0 || px.len() < (w * h * 4) as usize {
+                return None;
+            }
+            let t = self.texture(was, w, h, format).ok()?;
+            self.ctx.UpdateSubresource(&t.tex, 0, None, px.as_ptr().cast(), w * 4, 0);
+            Some(t)
+        }
+
+        /// Draws `uv` (left, top, right, bottom, 0…1) of `srv` (or a solid colour) at `dst` (canvas pixels), only
+        /// inside `clip` (x, y, width, height).
+        unsafe fn quad(&self, target: (u32, u32), clip: [i32; 4], dst: [f64; 4], uv: [f32; 4], srv: Option<&ID3D11ShaderResourceView>, mode: f32, color: [f32; 4], blend: Option<&ID3D11BlendState>) {
+            let Some([x, y, w, h]) = overlap(clip, [0, 0, target.0 as i32, target.1 as i32]) else { return };
+            let (tw, th) = (target.0 as f64, target.1 as f64);
+            let nx = |v: f64| (v / tw * 2.0 - 1.0) as f32;
+            let ny = |v: f64| (1.0 - v / th * 2.0) as f32;
+            let c = Consts { dst: [nx(dst[0]), ny(dst[1]), nx(dst[2]), ny(dst[3])], uv, color, mode: [mode, 0.0, 0.0, 0.0] };
+            self.ctx.UpdateSubresource(&self.cb, 0, None, (&c as *const Consts).cast(), 0, 0);
+            self.ctx.RSSetScissorRects(Some(&[RECT { left: x, top: y, right: x + w, bottom: y + h }]));
+            self.ctx.PSSetShaderResources(0, Some(&[srv.cloned()]));
+            self.ctx.OMSetBlendState(blend, None, 0xFFFF_FFFF);
+            self.ctx.Draw(4, 0);
+        }
+
+        unsafe fn target(&self, rtv: &ID3D11RenderTargetView, w: u32, h: u32) {
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+            self.ctx.RSSetViewports(Some(&[vp]));
+        }
+
+        unsafe fn begin(&self, background: [f32; 3]) {
+            let ctx = &self.ctx;
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.IASetInputLayout(None);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.linear.clone())]));
+            ctx.RSSetState(&self.raster);
+            self.target(&self.canvas.1, self.size.0, self.size.1);
+            ctx.ClearRenderTargetView(&self.canvas.1, &[background[0], background[1], background[2], 1.0]);
+        }
+
+        /// The canvas as NV12 into the ring's slot `n` (each `fade` of the way to black).
+        unsafe fn convert(&self, fade: f64, n: usize) {
+            let (w, h) = self.size;
+            let all = [0, 0, w as i32, h as i32];
+            let full = [0.0, 0.0, w as f64, h as f64];
+            let k = [(1.0 - fade.clamp(0.0, 1.0)) as f32, 0.0, 0.0, 0.0];
+            self.target(&self.luma.1, w, h);
+            self.ctx.PSSetSamplers(0, Some(&[Some(self.point.clone())]));
+            self.quad((w, h), all, full, [0.0, 0.0, 1.0, 1.0], Some(&self.canvas.2), 3.0, k, None);
+            // chroma: each pixel the middle of four of the canvas's, which the linear sampler averages
+            self.target(&self.chroma.1, w / 2, h / 2);
+            self.ctx.PSSetSamplers(0, Some(&[Some(self.linear.clone())]));
+            let half = [0, 0, (w / 2) as i32, (h / 2) as i32];
+            self.quad((w / 2, h / 2), half, [0.0, 0.0, (w / 2) as f64, (h / 2) as f64], [0.0, 0.0, 1.0, 1.0], Some(&self.canvas.2), 4.0, k, None);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+            let (sy, suv) = &self.ring[n % RING];
+            self.ctx.CopyResource(sy, &self.luma.0);
+            self.ctx.CopyResource(suv, &self.chroma.0);
+        }
+
+        /// The ring's slot `n` as one NV12 frame (`out`, w·h·3/2 bytes).
+        unsafe fn read(&self, n: usize, out: &mut [u8]) -> bool {
+            let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+            if out.len() < w * h * 3 / 2 {
+                return false;
+            }
+            let (sy, suv) = &self.ring[n % RING];
+            let (y, uv) = out.split_at_mut(w * h);
+            let copy = |t: &ID3D11Texture2D, rows: usize, row: usize, to: &mut [u8]| -> bool {
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                if self.ctx.Map(t, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_err() || m.pData.is_null() {
+                    return false;
+                }
+                let src = m.pData as *const u8;
+                for r in 0..rows {
+                    std::ptr::copy_nonoverlapping(src.add(r * m.RowPitch as usize), to.as_mut_ptr().add(r * row), row);
+                }
+                self.ctx.Unmap(t, 0);
+                true
+            };
+            copy(sy, h, w, y) && copy(suv, h / 2, w, uv)
+        }
+    }
+
+    /// Frames read back this many frames after they are drawn.
+    const RING: usize = 3;
+
+    /// One window's capture.
+    struct Cap {
+        hwnd: isize,
+        _item: GraphicsCaptureItem,
+        pool: Direct3D11CaptureFramePool,
+        session: GraphicsCaptureSession,
+        size: SizeInt32,
+    }
+
+    impl Drop for Cap {
+        fn drop(&mut self) {
+            let _ = self.session.Close();
+            let _ = self.pool.Close();
+        }
+    }
+
+    impl Cap {
+        unsafe fn open(g: &Gpu, hwnd: isize) -> R<Cap> {
+            let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            let item: GraphicsCaptureItem = interop.CreateForWindow(HWND(hwnd as *mut _))?;
+            let size = item.Size()?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&g.wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+            let session = pool.CreateCaptureSession(&item)?;
+            // the pointer is drawn by us on every frame (Windows draws it only when the window draws); no yellow border
+            let _ = session.SetIsCursorCaptureEnabled(false);
+            let _ = session.SetIsBorderRequired(false);
+            session.StartCapture()?;
+            Ok(Cap { hwnd, _item: item, pool, session, size })
+        }
+
+        /// The newest picture, its inside (without the frame) copied into `into`; none when nothing new came.
+        unsafe fn take(&mut self, g: &Gpu, mut into: Option<Tex>) -> (Option<Tex>, bool) {
+            let mut last = None;
+            while let Ok(f) = self.pool.TryGetNextFrame() {
+                if let Some(old) = last.replace(f) {
+                    let _ = old.Close();
+                }
+            }
+            let Some(f) = last else { return (into, false) };
+            let done = (|| -> R<Tex> {
+                let size = f.ContentSize()?;
+                if size.Width != self.size.Width || size.Height != self.size.Height {
+                    self.size = size;
+                    self.pool.Recreate(&g.wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+                }
+                let tex: ID3D11Texture2D = f.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut d);
+                let (cw, ch) = ((size.Width.max(1) as u32).min(d.Width), (size.Height.max(1) as u32).min(d.Height));
+                let [x, y, w, h] = inside(self.hwnd, cw, ch);
+                let t = g.texture(into.take(), w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                let b = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+                g.ctx.CopySubresourceRegion(&t.tex, 0, 0, 0, 0, &tex, 0, Some(&b));
+                Ok(t)
+            })();
+            let _ = f.Close();
+            match done {
+                Ok(t) => (Some(t), true),
+                Err(_) => (into, false),
+            }
+        }
+    }
+
+    /// The part of a window's picture (`cw`×`ch`, its visible frame as Windows Graphics Capture gives it) that is its
+    /// inside: x, y, width, height (all of it when that cannot be told).
+    fn inside(hwnd: isize, cw: u32, ch: u32) -> [u32; 4] {
+        use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+        let all = [0, 0, cw, ch];
+        let Some([x, y, w, h]) = client_on_screen(hwnd) else { return all };
+        let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let ok = unsafe { DwmGetWindowAttribute(hwnd as _, DWMWA_EXTENDED_FRAME_BOUNDS as u32, (&mut r as *mut windows_sys::Win32::Foundation::RECT).cast(), std::mem::size_of::<windows_sys::Win32::Foundation::RECT>() as u32) } == 0;
+        if !ok || w <= 0 || h <= 0 {
+            return all;
+        }
+        let (dx, dy) = ((x - r.left).max(0) as u32, (y - r.top).max(0) as u32);
+        if dx >= cw || dy >= ch {
+            return all;
+        }
+        [dx, dy, (w as u32).min(cw - dx).max(1), (h as u32).min(ch - dy).max(1)]
+    }
+
+    /// Looks for a window (`spec`) once a second while it is not there (not open yet, closed, made again), its handle
+    /// into `hwnd` (0: none), until `stop`.
+    fn finder(spec: WindowSrc, hwnd: Arc<AtomicIsize>, stop: Arc<AtomicBool>) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        while !stop.load(Ordering::Relaxed) {
+            let h = hwnd.load(Ordering::Relaxed);
+            if h == 0 || unsafe { IsWindow(h as _) } == 0 {
+                let open = open_windows();
+                let infos: Vec<WindowInfo> = open.iter().map(|(x, _)| x.clone()).collect();
+                hwnd.store(find_game_at(&spec, &infos).map(|i| open[i].1).unwrap_or(0), Ordering::Relaxed);
+            }
+            for _ in 0..10 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// What one source has on the card now.
+    #[derive(Default)]
+    struct Shown {
+        cap: Option<Cap>,
+        pic: Option<Tex>,
+        hwnd: Option<Arc<AtomicIsize>>,
+        cursor: bool,
+        frame: (u32, u32),
+    }
+
+    /// Starts the canvas on the graphics card: frames `f.fps` a second, `f`'s size (the canvas's), NV12, to the run
+    /// that connects to `l`, until `stop` (or `ctl` says so). The scene's changes come through `ctl` (as the filter
+    /// graph's do). Returns once the card is set up (an error: it could not be, and nothing runs).
+    pub fn start(l: std::net::TcpListener, f: Feed, scene: Scene, store: Arc<HudStore>, ctl: Arc<Ctl>, stop: Arc<AtomicBool>) -> anyhow::Result<std::thread::JoinHandle<()>> {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (w, h, fps) = (f.width, f.height, f.fps.max(1));
+        let blank = super::super::black_i420(w as usize, h as usize);
+        let stop2 = stop.clone();
+        let t = std::thread::Builder::new().name("capture-gpu".into()).spawn(move || {
+            relay_frames(
+                l,
+                f,
+                stop2,
+                None,
+                blank,
+                move |latest, stop| {
+                    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+                    let g = match unsafe { Gpu::new((w, h)) } {
+                        Ok(g) => {
+                            let _ = tx.send(Ok(()));
+                            g
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                            stop.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    };
+                    run(g, scene, store, ctl, fps, &latest, &stop);
+                },
+                || {},
+            )
+        })?;
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => Ok(t),
+            Ok(Err(e)) => {
+                let _ = t.join();
+                anyhow::bail!("{e}")
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                anyhow::bail!("the graphics card did not answer")
+            }
+        }
+    }
+
+    fn run(g: Gpu, scene: Scene, store: Arc<HudStore>, ctl: Arc<Ctl>, fps: u32, latest: &super::super::Latest, stop: &Arc<AtomicBool>) {
+        let debug = std::env::var_os("NV_CAPTURE_DEBUG").is_some();
+        let (cw, ch) = g.size;
+        let background = rgb_of(&scene.background);
+        let mut shown: Vec<Shown> = Vec::new();
+        for s in &scene.srcs {
+            let mut x = Shown::default();
+            match s {
+                Some(Src::Window { spec, frame }) => {
+                    let hwnd = Arc::new(AtomicIsize::new(0));
+                    let (sp, hw, st) = (spec.clone(), hwnd.clone(), stop.clone());
+                    let _ = std::thread::Builder::new().name("capture-gpu-find".into()).spawn(move || finder(sp, hw, st));
+                    x.hwnd = Some(hwnd);
+                    x.cursor = spec.cursor;
+                    x.frame = *frame;
+                }
+                Some(Src::Avatar { frame }) => x.frame = *frame,
+                None => {}
+            }
+            shown.push(x);
+        }
+        let mut avatar_seen = 0u64;
+        // HUD pictures on the card and the picture number each one is
+        let mut planes: Vec<(Option<Tex>, u64)> = (0..scene.planes * 2).map(|_| (None, 0)).collect();
+        // the pointer: its shape (by its cursor's handle) on the card, the inverting part too
+        let mut pcache = None;
+        let mut pshape: Option<(isize, Tex, Option<Tex>)> = None;
+        let mut dir = Director::new(&ctl);
+        let period = Duration::from_secs_f64(1.0 / fps as f64);
+        let size = cw as usize * ch as usize * 3 / 2;
+        let mut n = 0usize;
+        let mut next = Instant::now();
+        while !stop.load(Ordering::Relaxed) {
+            let Some(fade) = dir.tick(&ctl) else { break };
+            let place = &dir.place;
+            unsafe {
+                // the pictures that changed onto the card
+                for x in shown.iter_mut() {
+                    let Some(hw) = &x.hwnd else { continue };
+                    let h = hw.load(Ordering::Relaxed);
+                    if x.cap.as_ref().map(|c| c.hwnd) != Some(h).filter(|&h| h != 0) {
+                        x.cap = None;
+                        if h != 0 {
+                            match Cap::open(&g, h) {
+                                Ok(c) => x.cap = Some(c),
+                                Err(e) => {
+                                    if debug {
+                                        eprintln!("gpu: window capture: {e}");
+                                    }
+                                    // tried again when the finder looks again
+                                    hw.store(0, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(c) = &mut x.cap {
+                        let (pic, _) = c.take(&g, x.pic.take());
+                        x.pic = pic;
+                    }
+                }
+                if shown.iter().any(|x| x.hwnd.is_none() && x.frame != (0, 0)) {
+                    let a = AVATAR.lock().unwrap();
+                    match a.as_ref() {
+                        Some(fr) if fr.seq != avatar_seen => {
+                            avatar_seen = fr.seq;
+                            for (x, s) in shown.iter_mut().zip(&scene.srcs) {
+                                if matches!(s, Some(Src::Avatar { .. })) {
+                                    x.pic = g.upload(x.pic.take(), fr.w, fr.h, DXGI_FORMAT_R8G8B8A8_UNORM, &fr.px);
+                                }
+                            }
+                        }
+                        None if avatar_seen != 0 => {
+                            avatar_seen = 0;
+                            for (x, s) in shown.iter_mut().zip(&scene.srcs) {
+                                if matches!(s, Some(Src::Avatar { .. })) {
+                                    x.pic = None;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (i, pl) in planes.iter_mut().enumerate() {
+                    let (pic, gen) = store.rgba(i);
+                    if gen != pl.1 {
+                        pl.1 = gen;
+                        pl.0 = match pic {
+                            Some((px, (pw, ph), _)) if (pw, ph) == (cw, ch) => g.upload(pl.0.take(), pw, ph, DXGI_FORMAT_R8G8B8A8_UNORM, &px),
+                            _ => None,
+                        };
+                    }
+                }
+                let pointer = if shown.iter().any(|x| x.cursor) { pointer_now(&mut pcache) } else { None };
+                if let Some((p, handle)) = &pointer {
+                    if pshape.as_ref().map(|s| s.0) != Some(*handle) {
+                        pshape = cursor_images(p).and_then(|(w, h, over, xor)| {
+                            let o = g.upload(None, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, &over)?;
+                            let x = xor.and_then(|x| g.upload(None, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, &x));
+                            Some((*handle, o, x))
+                        });
+                    }
+                }
+
+                // the canvas
+                g.begin(background);
+                let full = [0, 0, cw as i32, ch as i32];
+                let all = [0.0, 0.0, cw as f64, ch as f64];
+                for step in steps(scene.slots.len(), scene.planes, place.set) {
+                    match step {
+                        Step::Plane(i) => {
+                            if let Some((Some(t), _)) = planes.get(i) {
+                                g.quad((cw, ch), full, all, [0.0, 0.0, 1.0, 1.0], Some(&t.srv), 2.0, [0.0; 4], Some(&g.alpha));
+                            }
+                        }
+                        Step::Slot(k) => {
+                            let si = scene.slots[k];
+                            let (Some(x), Some(Some(src))) = (shown.get(si), scene.srcs.get(si)) else { continue };
+                            let p = place.slots.get(k).cloned().unwrap_or_default();
+                            let window = matches!(src, Src::Window { .. });
+                            let content = x.pic.as_ref().map(|t| (t.w, t.h)).unwrap_or(x.frame);
+                            let Some((clip, dst)) = slot_dst(&p, x.frame, content) else { continue };
+                            if window {
+                                // what the window does not cover is black (as its frame was)
+                                g.quad((cw, ch), clip, [clip[0] as f64, clip[1] as f64, (clip[0] + clip[2]) as f64, (clip[1] + clip[3]) as f64], [0.0; 4], None, 1.0, [0.0, 0.0, 0.0, 1.0], None);
+                            }
+                            let Some(t) = &x.pic else { continue };
+                            g.quad((cw, ch), clip, dst, [0.0, 0.0, 1.0, 1.0], Some(&t.srv), if window { 0.0 } else { 2.0 }, [0.0; 4], if window { None } else { Some(&g.alpha) });
+                            // the pointer over the window's inside
+                            if let (true, Some((pt, _)), Some((_, over, xor)), Some(hw)) = (x.cursor, &pointer, &pshape, &x.hwnd) {
+                                if let Some(client) = client_on_screen(hw.load(Ordering::Relaxed)) {
+                                    let cd = cursor_dst(dst, client, (pt.x, pt.y), (over.w, over.h));
+                                    if let Some(c) = overlap(clip, covered(dst)) {
+                                        g.quad((cw, ch), c, cd, [0.0, 0.0, 1.0, 1.0], Some(&over.srv), 2.0, [0.0; 4], Some(&g.alpha));
+                                        if let Some(xr) = xor {
+                                            g.quad((cw, ch), c, cd, [0.0, 0.0, 1.0, 1.0], Some(&xr.srv), 2.0, [0.0; 4], Some(&g.invert));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                g.convert(fade, n);
+                // the frame drawn RING − 1 frames ago (long done by now) to the run
+                if n + 1 >= RING {
+                    let back = n + 1 - RING;
+                    publish_with(latest, size, |buf| g.read(back, buf));
+                }
+                g.ctx.Flush();
+            }
+            n += 1;
+            next += period;
+            let now = Instant::now();
+            if next <= now {
+                next = now + period;
+            }
+            std::thread::sleep(next - now);
+        }
+        ctl.busy.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place(rect: [i32; 4], crop: [f32; 4]) -> SlotPlace {
+        SlotPlace { visible: true, rect, crop, ..Default::default() }
+    }
+
+    #[test]
+    fn slots_land_where_the_graph_put_them() {
+        // a window filling its frame, shown at its own size
+        let (r, d) = slot_dst(&place([0, 0, 1920, 1080], [0.0; 4]), (1920, 1080), (1920, 1080)).unwrap();
+        assert_eq!(r, [0, 0, 1920, 1080]);
+        assert_eq!(d, [0.0, 0.0, 1920.0, 1080.0]);
+        // narrower than its frame: in the middle, bars at the sides
+        let (_, d) = slot_dst(&place([0, 0, 1920, 1080], [0.0; 4]), (1920, 1080), (960, 1080)).unwrap();
+        assert_eq!(d, [480.0, 0.0, 1440.0, 1080.0]);
+        // half the size, somewhere else
+        let (_, d) = slot_dst(&place([100, 50, 960, 540], [0.0; 4]), (1920, 1080), (3840, 2160)).unwrap();
+        assert_eq!(d, [100.0, 50.0, 1060.0, 590.0]);
+        // the left half cut off: the right half stretched over the slot, the left past its edge
+        let (r, d) = slot_dst(&place([0, 0, 1000, 500], [0.5, 0.0, 0.0, 0.0]), (1000, 500), (1000, 500)).unwrap();
+        assert_eq!(r, [0, 0, 1000, 500]);
+        assert_eq!(d, [-1000.0, 0.0, 1000.0, 500.0]);
+        // odd sizes made even, as the graph's
+        let (r, _) = slot_dst(&place([0, 0, 101, 51], [0.0; 4]), (100, 50), (100, 50)).unwrap();
+        assert_eq!(r, [0, 0, 100, 50]);
+        assert!(slot_dst(&SlotPlace { visible: false, ..place([0, 0, 10, 10], [0.0; 4]) }, (10, 10), (10, 10)).is_none());
+    }
+
+    #[test]
+    fn crop_keeps_some() {
+        assert_eq!(cut([0.0; 4]), [0.0, 0.0, 1.0, 1.0]);
+        let c = cut([0.6, 0.0, 0.6, 0.0]);
+        assert!((c[2] - 0.02).abs() < 1e-9 && c[0] <= 0.98);
+    }
+
+    #[test]
+    fn pointer_follows_the_window() {
+        // the window's inside at 100, 100 (800×600) shown twice as large at 0, 0
+        let d = cursor_dst([0.0, 0.0, 1600.0, 1200.0], [100, 100, 800, 600], (150, 120), (32, 32));
+        assert_eq!(d, [100.0, 40.0, 164.0, 104.0]);
+        assert_eq!(covered([0.5, 0.5, 10.2, 3.0]), [0, 0, 11, 3]);
+        assert_eq!(overlap([0, 0, 10, 10], [5, 5, 10, 10]), Some([5, 5, 5, 5]));
+        assert_eq!(overlap([0, 0, 10, 10], [10, 0, 5, 5]), None);
+    }
+
+    #[test]
+    fn hud_pictures_around_the_slots() {
+        assert_eq!(steps(2, 0, 0), vec![Step::Slot(0), Step::Slot(1)]);
+        assert_eq!(steps(2, 3, 0), vec![Step::Plane(0), Step::Slot(0), Step::Plane(1), Step::Slot(1), Step::Plane(2)]);
+        assert_eq!(steps(1, 2, 1), vec![Step::Plane(2), Step::Slot(0), Step::Plane(3)]);
+        assert_eq!(steps(0, 1, 0), vec![Step::Plane(0)]);
+    }
+
+    #[test]
+    fn scene_changes_fade_through_black() {
+        assert_eq!(fade_at(0.0, None), (0.0, true, true));
+        let (k, mid, done) = fade_at(0.1, Some(0.2));
+        assert!((k - 0.5).abs() < 1e-9 && !mid && !done);
+        let (k, mid, done) = fade_at(0.3, Some(0.2));
+        assert!((k - 0.5).abs() < 1e-9 && mid && !done);
+        assert_eq!(fade_at(0.5, Some(0.2)), (0.0, true, true));
+    }
+
+    #[test]
+    fn colours_and_pointers() {
+        assert_eq!(rgb_of("#ff0000"), [1.0, 0.0, 0.0]);
+        assert_eq!(rgb_of("nope"), [0.0; 3]);
+        // a masked cursor: a black outline (drawn), a part that inverts the screen, a part that leaves it
+        let shape = vec![0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 255];
+        let p = crate::dda::Pointer { visible: true, x: 0, y: 0, kind: 4, width: 3, height: 1, pitch: 12, shape };
+        let (w, h, over, xor) = cursor_images(&p).unwrap();
+        assert_eq!((w, h), (3, 1));
+        assert_eq!(&over[0..4], &[0, 0, 0, 255]);
+        assert_eq!(over[7], 0);
+        assert_eq!(&xor.unwrap()[4..8], &[255, 255, 255, 255]);
+        // a colour cursor keeps its alpha and inverts nothing
+        let p = crate::dda::Pointer { visible: true, x: 0, y: 0, kind: 2, width: 1, height: 1, pitch: 4, shape: vec![1, 2, 3, 128] };
+        let (_, _, over, xor) = cursor_images(&p).unwrap();
+        assert_eq!(over, vec![1, 2, 3, 128]);
+        assert!(xor.is_none());
+    }
+}

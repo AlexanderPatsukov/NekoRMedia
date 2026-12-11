@@ -2249,6 +2249,8 @@ function updateLive(p: CapPoll) {
     if (st && run?.cfg.sources.some((x) => x.kind === "avatar")) {
       right.push(h("span", { title: t("cap.avatarFpsTip") }, t("cap.avatarFps", { n: Math.round(st.avatarFps ?? 0) })));
     }
+    // where the frame is built (the graphics card, or ffmpeg on the processor)
+    if (st && run) right.push(h("span", { title: t("cap.composeTip") }, t(st.gpu ? "cap.composeGpu" : st.ownCanvas ? "cap.composeCpu" : "cap.composeFfmpeg")));
     if (run && lastFrame && performance.now() - previewRate.since < 2000) {
       right.push(h("span", { title: t("cap.previewFpsTip") }, t("cap.previewFps", { n: Math.round(previewRate.fps) })));
     }
@@ -2538,6 +2540,7 @@ function pageOf(page: Page, s: CapSettings, keys: Map<DestId, string>, redraw: (
     ];
   }
   return [
+    sec(t("cap.gpuCompose"), check(t("cap.gpuCompose"), s.gpuCompose, (v) => (s.gpuCompose = v)), h("div", { class: "cap-hint" }, t("cap.gpuComposeNote"))),
     sec(t("cap.ownCapture"), check(t("cap.ownCapture"), s.ownCapture, (v) => (s.ownCapture = v)), h("div", { class: "cap-hint" }, t("cap.ownCaptureNote"))),
     sec(t("cap.smoothPreview"), check(t("cap.smoothPreview"), s.smoothPreview, (v) => (s.smoothPreview = v)), h("div", { class: "cap-hint" }, t("cap.smoothPreviewNote"))),
     sec(t("cap.fast"), check(t("cap.fast"), s.fast, (v) => (s.fast = v)), h("div", { class: "cap-hint" }, t("cap.fastNote"))),
