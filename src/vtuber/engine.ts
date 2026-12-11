@@ -504,7 +504,7 @@ export class Engine {
       this.raf = this.timer = 0;
       if (!this.users.size) return;
       const tab = this.users.has("tab");
-      const gap = 1000 / Math.max(1, Math.min(60, this.users.has("record") ? this.recordFps : 30));
+      const gap = 1000 / Math.max(1, Math.min(360, this.users.has("record") ? this.recordFps : 30));
       const now = performance.now();
       // the VTuber tab: every screen refresh. The Record tab alone: its own rate, kept on average (a 144 Hz screen's
       // refreshes do not divide 60 a second evenly). It used to be a 30-a-second timer, so the avatar was choppy.
@@ -628,6 +628,12 @@ export class Engine {
     this.cam.far = dist * 20 + 10;
     this.cam.lookAt(target);
     this.cam.updateProjectionMatrix();
+  }
+
+  /** Whether the picture is a 3D one that `readStart` can read back. */
+  get canRead() {
+    const r = this.renderer;
+    return !!this.avatar && !!r && "fenceSync" in (r.getContext() as WebGL2RenderingContext);
   }
 
   /** Whether as many 3D pictures are being read back as can be (`readStart` would start none). */
