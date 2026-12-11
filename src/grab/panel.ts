@@ -13,7 +13,6 @@ import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, select, showMenu, toast, type IconName } from "../ui";
 import { Q, cancelJob, chooseYtdlp, clearFinished, downloadedIds, enqueue, ensureYtdlp, getRate, getTools, hitSpec, moveJob, onJobEnd, onJobs, pauseJob, removeJob, resumeJob, retryJob, setLimit, setRate, toolsNow, updateYtdlp, wasDownloaded, writeArchive } from "./jobs";
 import { canCopyFile, canCopyPicture, copyFile, copyPicture } from "./copyimg";
-import { playerColours, playerLook } from "../music/panel";
 import { addToProject, placeOnTimeline } from "./toproject";
 import {
   DANBOORU_FREE_TAGS,
@@ -74,8 +73,8 @@ type Mode = "all" | "youtube" | "gif" | "booru" | "files" | "link";
 type GifSrc = "commons" | "gelbooru" | "safebooru" | "danbooru" | "openverse" | "giphy";
 type FileSrc = "openverse" | "web" | "archive" | "commons" | "page";
 
-/** The Downloader's look: the Player's ("player"), one of its looks, or the plain one of the other tabs. */
-type GrabLook = "player" | "yt" | "anime" | "manga" | "classic";
+/** The Downloader's own look, apart from the Player's: the plain one of the other tabs, YouTube, BetterTube or Anime (manga). */
+type GrabLook = "classic" | "yt" | "anime" | "manga";
 
 interface Saved {
   /** its look (see GrabLook) */
@@ -140,21 +139,13 @@ const copyItems = (x: Hit) => [
 
 // ------------------------------------------------------------ the look
 
-/** The look shown now: the Player's when it follows the Player (its compact list is the plain look here). */
-function lookNow(): Exclude<GrabLook, "player"> {
-  const l = S.look === "player" ? playerLook() : S.look;
-  return l === "yt" || l === "anime" || l === "manga" ? l : "classic";
-}
-
 function applyLook() {
   if (!root) return;
-  const l = lookNow();
-  root.classList.toggle("yt", l !== "classic");
+  const l = S.look;
+  // BetterTube is the YouTube layout in its own colours; Anime is a look of its own, on paper
+  root.classList.toggle("yt", l === "yt" || l === "anime");
   root.classList.toggle("anime", l === "anime");
   root.classList.toggle("manga", l === "manga");
-  // the Player's colour in its looks; the plain look keeps the app's
-  if (l === "classic") for (const v of ["--blue", "--blue-hi", "--blue-dim", "--mg-mix"]) root.style.removeProperty(v);
-  else playerColours(root);
 }
 
 function lookMenu(e: MouseEvent) {
@@ -165,12 +156,11 @@ function lookMenu(e: MouseEvent) {
     applyLook();
   };
   showMenu(r.right - 260, r.bottom + 4, [
-    { label: tt("gb.lookPlayer"), checked: S.look === "player", run: set("player") },
+    { label: tt("gb.lookClassic"), checked: S.look === "classic", run: set("classic") },
     { sep: true },
     { label: tt("gb.lookYt"), checked: S.look === "yt", run: set("yt") },
     { label: tt("gb.lookAnime"), checked: S.look === "anime", run: set("anime") },
     { label: tt("gb.lookManga"), checked: S.look === "manga", run: set("manga") },
-    { label: tt("gb.lookClassic"), checked: S.look === "classic", run: set("classic") },
   ]);
 }
 
@@ -193,7 +183,7 @@ async function copyHit(x: Hit) {
 
 function load(): Saved {
   const d: Saved = {
-    look: "player",
+    look: "classic",
     mode: "youtube",
     dir: "",
     perSearch: true,
@@ -218,7 +208,7 @@ function load(): Saved {
   };
   try {
     const s = { ...d, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") } as Saved;
-    if (!["player", "yt", "anime", "manga", "classic"].includes(s.look)) s.look = d.look;
+    if (!["yt", "anime", "manga", "classic"].includes(s.look)) s.look = d.look;
     if (s.rating === "all" && !s.adult) s.rating = "safe";
     // the web search for GIFs found pages, not GIFs: Openverse took its place
     if ((s.gifSrc as string) === "web") s.gifSrc = "openverse";
@@ -1463,7 +1453,8 @@ export function buildGrab(): HTMLElement {
     statusEl,
     h("span", { class: "grow" }),
     filterIn,
-    iconButton("palette", tt("gb.lookTip"), (e) => lookMenu(e)),
+    // the Downloader's own look, apart from the Player's
+    h("button", { class: "btn btn-sm gb-look", title: tt("gb.lookTip"), onclick: (e: MouseEvent) => lookMenu(e) }, icon("palette", 14), tt("gb.lookBtn")),
     h(
       "button",
       {
@@ -1581,9 +1572,6 @@ export function buildGrab(): HTMLElement {
   );
   root = h("section", { class: "gb", hidden: true, "aria-label": tt("ws.grab") }, main, side);
   applyLook();
-  window.addEventListener("nv-player-look", () => {
-    if (S.look === "player") applyLook();
-  });
   onJobs(() => {
     if (shown) renderQueue();
   });
