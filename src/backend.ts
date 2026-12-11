@@ -113,7 +113,7 @@ export type CapSource =
   | { kind: "camera"; name: string; size: string | null; fps: number | null; mjpeg: boolean }
   | { kind: "window"; title: string; exe: string | null; cursor: boolean; game: boolean; gdi: boolean }
   /** the VTuber tab's picture: RGBA frames sent by `captureAvatar` while the run goes */
-  | { kind: "avatar"; width: number; height: number };
+  | { kind: "avatar"; width: number; height: number; fps: number };
 /** How a slot shows its source (canvas pixels; a round camera is square, `rect`'s width both ways). */
 export interface CapSlotPlace {
   visible: boolean;

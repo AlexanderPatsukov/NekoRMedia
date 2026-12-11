@@ -118,6 +118,8 @@ export interface Source {
   /** window: a game, grabbed as the part of its display it covers (Desktop Duplication: works fullscreen, and
    *  nothing goes into the game's process, which an anti-cheat would flag) */
   game: boolean;
+  /** avatar: its frames a second (the run's at most) */
+  fps: number;
 }
 
 export interface Scene {
@@ -233,7 +235,7 @@ export function newLayer(kind: LayerKind, over: Partial<Layer> = {}): Layer {
 }
 
 export function newSource(kind: SourceKind, over: Partial<Source> = {}): Source {
-  return { id: newId("s"), kind, name: "", index: 0, cursor: true, region: null, gdi: false, device: "", mode: "", title: "", exe: "", game: false, ...over };
+  return { id: newId("s"), kind, name: "", index: 0, cursor: true, region: null, gdi: false, device: "", mode: "", title: "", exe: "", game: false, fps: 60, ...over };
 }
 
 export function newScene(name = "", layers: Layer[] = []): Scene {
@@ -305,7 +307,7 @@ export function normalizeSettings(v: any): CapSettings {
     ...base,
     background: str(v.background, base.background),
     canvas: str(v.canvas, base.canvas),
-    fps: num(v.fps, base.fps),
+    fps: fpsOf(v.fps, base.fps),
     folder: str(v.folder, base.folder),
     noSpaces: !!v.noSpaces,
     format: v.format === "mkv" ? "mkv" : "mp4",
@@ -334,7 +336,7 @@ export function normalizeSettings(v: any): CapSettings {
       .filter((x: Source) => x && (x.kind === "screen" || x.kind === "camera" || x.kind === "avatar" || (x.kind === "window" && typeof x.title === "string" && !!x.title)))
       .map((x: Source) => {
         const d = newSource(x.kind);
-        return { ...d, ...x, id: typeof x.id === "string" && x.id ? x.id : d.id, index: num(x.index, 0), name: str(x.name, ""), device: str(x.device, ""), mode: str(x.mode, ""), title: str(x.title, ""), exe: str(x.exe, ""), game: x.kind === "window" && x.game === true, gdi: x.gdi === true };
+        return { ...d, ...x, id: typeof x.id === "string" && x.id ? x.id : d.id, index: num(x.index, 0), name: str(x.name, ""), device: str(x.device, ""), mode: str(x.mode, ""), title: str(x.title, ""), exe: str(x.exe, ""), game: x.kind === "window" && x.game === true, gdi: x.gdi === true, fps: fpsOf(x.fps, 60) };
       });
     const known = new Map(s.sources.map((x) => [x.id, x.kind]));
     for (const sc of v.scenes) {
@@ -663,6 +665,12 @@ export function recordPath(folder: string, d: Date, noSpaces = false): string {
   return `${folder.replace(/[\\/]+$/, "")}\\${name}`;
 }
 
+/** Frames a second as typed (1…360, whole; else `d`). */
+export function fpsOf(v: unknown, d: number): number {
+  const x = typeof v === "number" ? v : typeof v === "string" ? parseFloat(v) : NaN;
+  return Number.isFinite(x) && x >= 1 ? Math.min(360, Math.round(x)) : d;
+}
+
 /** An avatar source's picture size (its `mode`, "1280x720"; 16…4096, even). */
 export function avatarSize(src: Source): [number, number] {
   const m = /^(\d+)x(\d+)$/.exec(src.mode);
@@ -689,7 +697,7 @@ function capSource(src: Source, devices: CapDevices | null): CapSource {
   if (src.kind === "window") return { kind: "window", title: src.title, exe: src.exe || null, cursor: src.cursor, game: src.game, gdi: src.gdi && !src.game };
   if (src.kind === "avatar") {
     const [w, hh] = avatarSize(src);
-    return { kind: "avatar", width: w, height: hh };
+    return { kind: "avatar", width: w, height: hh, fps: src.fps };
   }
   const m = /^(\d+)x(\d+)@([\d.]+)(:mjpeg)?$/.exec(src.mode);
   return { kind: "camera", name: src.device, size: m ? `${m[1]}x${m[2]}` : null, fps: m ? parseFloat(m[3]) : null, mjpeg: !!m?.[4] };
