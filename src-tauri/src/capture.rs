@@ -28,6 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// The preview goes no faster than this by itself (a recording at 120 or 144 is shown at 60: screens rarely show more,
+/// and each preview picture is a JPEG made and drawn).
+pub const PREVIEW_MAX_FPS: u32 = 60;
 /// How often each HUD picture is sent to ffmpeg when it has not changed (a change is sent at once).
 pub const HUD_FPS: u32 = 5;
 /// The size of a round camera's picture before it is scaled to its place (the round mask's size).
@@ -99,8 +102,11 @@ pub struct CameraSrc {
     pub test: bool,
 }
 
-/// One program's window (GDI: `gdigrab -i title=…`, its inside without the frame). Found by its title when the run
-/// starts, else by its program (a title that changed since: a browser's page, a document's name).
+/// One program's window, its inside without the frame. Grabbed by Windows Graphics Capture (as OBS's window capture:
+/// only the window's own picture, also while covered, the cursor drawn by Windows; minimized, its last frame stays),
+/// or, when `gdi`, by `gdigrab -i title=…` (the old way: whatever is on the screen where the window is, covered or
+/// minimized too). Found by its title when the run starts, else by its program (a title that changed since: a
+/// browser's page, a document's name).
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowSrc {
@@ -115,6 +121,9 @@ pub struct WindowSrc {
     /// whose frames reach the run at a steady rate (see `feed_game`)
     #[serde(default)]
     pub game: bool,
+    /// grabbed by GDI (`gdigrab`), not Windows Graphics Capture
+    #[serde(default)]
+    pub gdi: bool,
     /// a game's frames: where the run reads them (set when the run starts)
     #[serde(skip)]
     pub feed: Option<Feed>,
@@ -124,6 +133,13 @@ pub struct WindowSrc {
     /// not found when the run started: an input that ends at once stands in for it (the run goes on without it)
     #[serde(skip)]
     pub missing: bool,
+}
+
+impl WindowSrc {
+    /// Grabbed by Windows Graphics Capture through a feed of its own (see `feed_game`): every window but a GDI one.
+    pub fn wgc(&self) -> bool {
+        self.game || !self.gdi
+    }
 }
 
 /// Where the run reads frames that an ffmpeg of their own grabs (a game, a display; see `relay`): raw yuv420p of this
@@ -177,7 +193,7 @@ struct AvatarFrame {
 static AVATAR: Mutex<Option<AvatarFrame>> = Mutex::new(None);
 
 /// The avatar's frames go no faster than this (the webview draws them; more would only load the IPC).
-pub const AVATAR_FPS: u32 = 30;
+pub const AVATAR_FPS: u32 = 60;
 
 /// Takes the avatar's latest frame (RGBA, `w`×`h`; refused when the size and the bytes disagree).
 pub fn set_avatar_frame(w: u32, h: u32, px: Vec<u8>) -> anyhow::Result<()> {
@@ -236,38 +252,32 @@ fn avatar_into(out: &mut Vec<u8>, w: u32, h: u32, seen: &mut u64) -> bool {
     true
 }
 
-/// The avatar's frames for the run (which connects to `l`), `f.fps` times a second until `stop`: raw RGBA of `f`'s
-/// size, the latest one the webview gave (transparent before the first).
+/// The avatar's frames for the run (which connects to `l`) until `stop`: raw RGBA of `f`'s size, each one the webview
+/// gives sent as it comes (through `relay_frames`, so at the run's pace: about `f.fps` a second, the last one again
+/// meanwhile), transparent before the first. It used to send the latest one on a clock of its own at 30 a second, which
+/// beat against the webview's own clock: some frames twice, others never, the avatar choppy.
 fn feed_avatar(l: std::net::TcpListener, f: Feed, stop: Arc<AtomicBool>) {
-    let _ = l.set_nonblocking(true);
-    let until = Instant::now() + Duration::from_secs(30);
-    let s = loop {
-        match l.accept() {
-            Ok((s, _)) => break Some(s),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !stop.load(Ordering::Relaxed) && Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break None,
-        }
-    };
-    let Some(mut s) = s else { return };
-    let _ = s.set_nonblocking(false);
-    let _ = s.set_nodelay(true);
-    let period = Duration::from_secs_f64(1.0 / f.fps.max(1) as f64);
-    let mut next = Instant::now();
-    let mut frame = Vec::new();
-    let mut seen = u64::MAX;
-    while !stop.load(Ordering::Relaxed) {
-        avatar_into(&mut frame, f.width, f.height, &mut seen);
-        if s.write_all(&frame).is_err() {
-            break;
-        }
-        next += period;
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
-        } else if now - next > period * 4 {
-            next = now;
-        }
-    }
+    let (w, h) = (f.width, f.height);
+    let blank = vec![0u8; w as usize * h as usize * 4];
+    relay_frames(
+        l,
+        f,
+        stop,
+        None,
+        blank,
+        move |latest, stop| {
+            let mut frame = Vec::new();
+            let mut seen = u64::MAX;
+            while !stop.load(Ordering::Relaxed) {
+                if avatar_into(&mut frame, w, h, &mut seen) {
+                    publish(&latest, &frame);
+                }
+                // a new frame is looked for every 2 ms (with the session's 1 ms timer)
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        },
+        || {},
+    )
 }
 
 /// How a slot shows its source: where (x, y, width, height on the canvas), whether at all, round (a camera; then
@@ -433,7 +443,7 @@ impl CaptureConfig {
     fn rgb_source(&self, si: usize) -> bool {
         match self.sources.get(si) {
             Some(Source::Screen(s)) => s.gdi && !s.test,
-            Some(Source::Window(w)) => !w.test && !w.missing && !(w.game && w.feed.is_some()),
+            Some(Source::Window(w)) => !w.test && !w.missing && !(w.wgc() && w.feed.is_some()),
             Some(Source::Avatar(_)) => true,
             _ => false,
         }
@@ -511,10 +521,11 @@ impl CaptureConfig {
         let n = self.sources.len();
         self.slots.retain(|&s| s < n);
     }
-    /// The preview's frames a second (see `preview_fps`), never more than the canvas's.
+    /// The preview's frames a second (see `preview_fps`; none: the canvas's, but no more than `PREVIEW_MAX_FPS`), never
+    /// more than the canvas's.
     pub fn preview_rate(&self) -> u32 {
         let fps = self.fps.max(1);
-        self.preview_fps.unwrap_or(fps).clamp(1, fps)
+        self.preview_fps.unwrap_or(fps.min(PREVIEW_MAX_FPS)).clamp(1, fps)
     }
     /// One display filling the canvas, nothing else, to a graphics-card encoder: the frames stay on the card.
     fn fast_path(&self) -> bool {
@@ -770,7 +781,7 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
                 }
             }
             Source::Window(win) => {
-                if let (true, Some(f)) = (win.game, &win.feed) {
+                if let (true, Some(f)) = (win.wgc(), &win.feed) {
                     beat = Some(f.fps);
                     a.extend(feed_input(f));
                 } else if win.test {
@@ -1936,13 +1947,13 @@ impl Session {
         let timer = FineTimer::new();
         let bin = ffmpeg::ffmpeg_path().ok_or_else(|| anyhow::anyhow!("ffmpeg not found"))?;
         let mut missing = Vec::new();
-        // windows by the title they have now (gdigrab gives up on the whole run when one is not there)
+        // GDI windows by the title they have now (gdigrab gives up on the whole run when one is not there)
         let inputs = cfg.inputs();
-        if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if !w.test && !w.game)) {
+        if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if !w.test && !w.wgc())) {
             let open = list_windows();
             for (si, s) in cfg.sources.iter_mut().enumerate() {
                 if let Source::Window(w) = s {
-                    if w.test || w.game || !inputs.iter().any(|g| g.contains(&si)) {
+                    if w.test || w.wgc() || !inputs.iter().any(|g| g.contains(&si)) {
                         continue;
                     }
                     match find_window(w, &open) {
@@ -1981,19 +1992,21 @@ impl Session {
                 threads.push(std::thread::Builder::new().name(format!("capture-hud{i}")).spawn(move || feed_hud(l, st, i, size, bl, stop))?);
             }
         }
-        // games: each from an ffmpeg of its own, through a socket at a steady pace (never missing: one that is not
-        // running yet shows black until it starts)
+        // windows and games (but GDI windows): each from an ffmpeg of its own (Windows Graphics Capture), through a
+        // socket at a steady pace (never missing: one that is not open yet shows black until it opens; one minimized
+        // keeps its last frame, never the screen under it)
         let feed_fps = if cfg.live() { cfg.fps.max(1) } else { cfg.preview_rate() };
         let canvas_now = cfg.canvas();
-        if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if w.game && !w.test)) {
+        if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if w.wgc() && !w.test)) {
             let open = open_windows();
             let infos: Vec<WindowInfo> = open.iter().map(|(w, _)| w.clone()).collect();
             for (si, s) in cfg.sources.iter_mut().enumerate() {
                 let Source::Window(w) = s else { continue };
-                if !w.game || w.test || !inputs.iter().any(|g| g.contains(&si)) {
+                if !w.wgc() || w.test || !inputs.iter().any(|g| g.contains(&si)) {
                     continue;
                 }
-                let own = find_game_at(w, &infos).map(|i| &infos[i]).filter(|x| !x.minimized).map(|x| (x.width, x.height));
+                // a game minimized (fullscreen, somewhere else) fills the canvas; a window keeps the size it comes back at
+                let own = find_game_at(w, &infos).map(|i| &infos[i]).filter(|x| !x.minimized || !w.game).map(|x| (x.width, x.height));
                 let (gw, gh) = game_size(own, canvas_now);
                 let l = std::net::TcpListener::bind("127.0.0.1:0")?;
                 let f = Feed { port: l.local_addr()?.port(), width: gw, height: gh, fps: feed_fps };
@@ -2348,7 +2361,7 @@ pub struct WindowInfo {
     pub title: String,
     /// the program's file name ("chrome.exe"; empty when it cannot be read)
     pub exe: String,
-    /// the inside of the window (what is grabbed), in pixels
+    /// the inside of the window (what is grabbed), in pixels; minimized, the inside it has when shown again
     pub width: u32,
     pub height: u32,
     /// minimized (it cannot be grabbed until it is shown again)
@@ -2368,7 +2381,7 @@ fn open_windows() -> Vec<(WindowInfo, isize)> {
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetClientRect, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+        AdjustWindowRectEx, EnumWindows, GetClassNameW, GetClientRect, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
     };
     unsafe fn exe_of(h: HWND) -> String {
         let mut pid = 0u32;
@@ -2414,7 +2427,19 @@ fn open_windows() -> Vec<(WindowInfo, isize)> {
         let minimized = IsIconic(h) != 0;
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetClientRect(h, &mut r);
-        let (w, ht) = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+        let (mut w, mut ht) = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+        if minimized {
+            // its size when shown again: where it goes back to, less its frame
+            let mut p: WINDOWPLACEMENT = std::mem::zeroed();
+            p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(h, &mut p) != 0 {
+                let n = p.rcNormalPosition;
+                let mut fr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                AdjustWindowRectEx(&mut fr, GetWindowLongW(h, GWL_STYLE) as u32, 0, GetWindowLongW(h, GWL_EXSTYLE) as u32);
+                w = ((n.right - n.left) - (fr.right - fr.left)).max(0) as u32;
+                ht = ((n.bottom - n.top) - (fr.bottom - fr.top)).max(0) as u32;
+            }
+        }
         if !minimized && (w < 2 || ht < 2) {
             return 1;
         }
@@ -2581,7 +2606,6 @@ fn feed_display(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop
 type Latest = Arc<(Mutex<(Vec<u8>, u64)>, Condvar)>;
 
 /// A new frame for a relay's sender.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn publish(latest: &Latest, frame: &[u8]) {
     let mut g = latest.0.lock().unwrap();
     if g.0.len() == frame.len() {
@@ -2596,13 +2620,21 @@ fn publish(latest: &Latest, frame: &[u8]) {
 /// The heart of `relay`: `grab` (on a thread of its own, until `stop`) puts each frame it has into the latest one;
 /// they go to the run at a steady pace; `halt` wakes a `grab` that waits on something when it is time to stop.
 fn relay_with(l: std::net::TcpListener, f: Feed, stop: Arc<AtomicBool>, keep: Option<String>, grab: impl FnOnce(Latest, Arc<AtomicBool>) + Send + 'static, halt: impl FnOnce()) {
-    let (w, h) = (f.width as usize, f.height as usize);
-    let size = w * h * 3 / 2;
-    let first = keep.as_deref().and_then(|k| last_frame(k, size)).unwrap_or_else(|| {
-        let mut black = vec![16u8; w * h];
-        black.resize(size, 128);
-        black
-    });
+    let black = black_i420(f.width as usize, f.height as usize);
+    relay_frames(l, f, stop, keep, black, grab, halt)
+}
+
+/// A black yuv420p frame.
+fn black_i420(w: usize, h: usize) -> Vec<u8> {
+    let mut black = vec![16u8; w * h];
+    black.resize(w * h * 3 / 2, 128);
+    black
+}
+
+/// `relay_with` for frames of any kind: `blank` (its size the frames') is sent until the first one (or the kept one).
+fn relay_frames(l: std::net::TcpListener, f: Feed, stop: Arc<AtomicBool>, keep: Option<String>, blank: Vec<u8>, grab: impl FnOnce(Latest, Arc<AtomicBool>) + Send + 'static, halt: impl FnOnce()) {
+    let size = blank.len();
+    let first = keep.as_deref().and_then(|k| last_frame(k, size)).unwrap_or(blank);
     let latest: Latest = Arc::new((Mutex::new((first, 0u64)), Condvar::new()));
     let grab = {
         let (latest, stop) = (latest.clone(), stop.clone());
@@ -3112,7 +3144,29 @@ mod tests {
     }
 
     fn window(title: &str, exe: Option<&str>, cursor: bool) -> WindowSrc {
-        WindowSrc { title: title.into(), exe: exe.map(Into::into), cursor, game: false, feed: None, test: false, missing: false }
+        WindowSrc { title: title.into(), exe: exe.map(Into::into), cursor, game: false, gdi: true, feed: None, test: false, missing: false }
+    }
+
+    /// A window that is not a game is grabbed by Windows Graphics Capture too, unless GDI is asked for: covered or
+    /// minimized, it never shows the screen where it is (GDI did), and the cursor moves with Windows' own picture.
+    #[test]
+    fn a_window_through_its_own_feed() {
+        let s: Source = serde_json::from_str(r#"{"kind":"window","title":"Telegram","exe":"Telegram.exe"}"#).unwrap();
+        let Source::Window(mut w) = s else { unreachable!() };
+        assert!(w.wgc() && !w.game && w.cursor);
+        let gdi: Source = serde_json::from_str(r#"{"kind":"window","title":"Telegram","gdi":true}"#).unwrap();
+        assert!(matches!(&gdi, Source::Window(g) if !g.wgc()));
+        let game: Source = serde_json::from_str(r#"{"kind":"window","title":"Game","game":true,"gdi":true}"#).unwrap();
+        assert!(matches!(&game, Source::Window(g) if g.wgc()), "a game is always Windows Graphics Capture");
+        w.feed = Some(Feed { port: 5001, width: 800, height: 600, fps: 120 });
+        let mut c = cfg();
+        c.sources.push(Source::Window(w));
+        c.slots = vec![0, 1];
+        c.place.slots = vec![at([0, 0, 2560, 1440]), at([100, 50, 800, 600])];
+        assert!(!c.rgb_source(1));
+        let a = joined(&build_args(&c, &[], 0, None, &[], Some(1), &[]));
+        assert!(a.contains("-f rawvideo -pix_fmt yuv420p -video_size 800x600 -framerate 120 -i tcp://127.0.0.1:5001"), "{a}");
+        assert!(!a.contains("gdigrab"), "{a}");
     }
 
     #[test]
@@ -3146,7 +3200,7 @@ mod tests {
     fn game_feed_of_a_real_window() {
         let open = open_windows();
         let (info, _) = open.iter().find(|(w, _)| !w.minimized).expect("a window");
-        let win = WindowSrc { title: info.title.clone(), exe: Some(info.exe.clone()), cursor: false, game: true, feed: None, test: false, missing: false };
+        let win = WindowSrc { title: info.title.clone(), exe: Some(info.exe.clone()), cursor: false, game: true, gdi: false, feed: None, test: false, missing: false };
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let f = Feed { port: l.local_addr().unwrap().port(), width: 640, height: 360, fps: 30 };
         let stop = Arc::new(AtomicBool::new(false));
@@ -3342,8 +3396,8 @@ mod tests {
     #[test]
     fn window_source_args() {
         // as the panel sends it
-        let s: Source = serde_json::from_str(r#"{"kind":"window","title":"Notes — a [b]: c","exe":"notes.exe","cursor":false}"#).unwrap();
-        assert!(matches!(&s, Source::Window(w) if w.title == "Notes — a [b]: c" && w.exe.as_deref() == Some("notes.exe") && !w.cursor && !w.missing));
+        let s: Source = serde_json::from_str(r#"{"kind":"window","title":"Notes — a [b]: c","exe":"notes.exe","cursor":false,"gdi":true}"#).unwrap();
+        assert!(matches!(&s, Source::Window(w) if w.title == "Notes — a [b]: c" && w.exe.as_deref() == Some("notes.exe") && !w.cursor && !w.missing && !w.wgc()));
         // a display under a window: the window is input 1, grabbed by its title, laid out like a display (no camera cut)
         let mut c = cfg();
         c.sources.push(s);
@@ -3600,9 +3654,50 @@ mod tests {
         assert!(a2.contains("-pix_fmt rgba -video_size 720x960 -framerate 30 -i tcp://127.0.0.1:5555"), "{a2}");
     }
 
+    /// The avatar's frame is one for the whole program: its tests take turns (one clearing it under another was flaky).
+    static AVATAR_TESTS: Mutex<()> = Mutex::new(());
+
+    /// Each frame the webview gives reaches the run as it comes, whatever the two clocks do (it used to be sent on a
+    /// 30-a-second clock of its own: frames twice and others never).
+    #[test]
+    fn avatar_frames_come_as_drawn() {
+        let _one = AVATAR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        clear_avatar_frame();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let f = Feed { port: l.local_addr().unwrap().port(), width: 4, height: 2, fps: 60 };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (f2, s2) = (f.clone(), stop.clone());
+        let t = std::thread::spawn(move || feed_avatar(l, f2, s2));
+        let mut s = TcpStream::connect(("127.0.0.1", f.port)).unwrap();
+        let mut buf = vec![0u8; 4 * 2 * 4];
+        s.read_exact(&mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0), "transparent before the first");
+        // the "webview" draws 60 a second; the run reads them: each value is to come through
+        let drawer = std::thread::spawn(|| {
+            for v in 1..=30u8 {
+                set_avatar_frame(4, 2, vec![v; 32]).unwrap();
+                std::thread::sleep(Duration::from_micros(16_667));
+            }
+        });
+        let mut got = std::collections::BTreeSet::new();
+        let until = Instant::now() + Duration::from_secs(3);
+        while got.len() < 30 && Instant::now() < until {
+            s.read_exact(&mut buf).unwrap();
+            got.insert(buf[0]);
+        }
+        drawer.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(s);
+        t.join().unwrap();
+        clear_avatar_frame();
+        got.remove(&0);
+        assert!(got.len() >= 27, "nearly every frame drawn reaches the run: {} of 30 ({got:?})", got.len());
+    }
+
     /// The avatar's frames: kept at their size, fitted in the middle at another, transparent before the first.
     #[test]
     fn avatar_frames_fit() {
+        let _one = AVATAR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         clear_avatar_frame();
         let mut out = Vec::new();
         let mut seen = u64::MAX;
@@ -3628,6 +3723,7 @@ mod tests {
     /// canvas shows through. Needs ffmpeg.
     #[test]
     fn avatar_shows_in_recording() {
+        let _one = AVATAR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         if ffmpeg::ffmpeg_path().is_none() {
             eprintln!("no ffmpeg: skipped");
             return;
@@ -3828,6 +3924,13 @@ mod tests {
         assert_eq!(c.preview_rate(), 15);
         c.preview_fps = Some(240);
         assert_eq!(c.preview_rate(), 60);
+        // a recording at 144: the preview at 60 unless asked for more
+        c.fps = 144;
+        c.preview_fps = None;
+        assert_eq!(c.preview_rate(), 60);
+        c.preview_fps = Some(144);
+        assert_eq!(c.preview_rate(), 144);
+        c.fps = 60;
         // only previewing: the whole run at the preview's rate
         c.record = None;
         c.streams.clear();

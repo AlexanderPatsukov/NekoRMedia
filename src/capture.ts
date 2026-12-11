@@ -283,33 +283,40 @@ async function startRun(cfg: CaptureConfig) {
   lostIds = new Set();
 }
 
+/** The frame rates a recording or stream can have (OBS's common ones and high-refresh screens'). */
+const FPS_CHOICES = ["24", "25", "30", "48", "50", "60", "72", "90", "100", "120", "144", "165", "240"];
+
 let avatarPushing = false;
-/** Sends the VTuber tab's picture while the run has the avatar (about 30 a second; one at a time, never queued). */
+/**
+ * Sends the VTuber tab's picture while the run has the avatar: each one as soon as it is drawn, at the run's rate (at
+ * most 60 a second; one at a time, never queued). It used to send the latest one on a timer of its own at 30 a second,
+ * which beat against the drawing's timer: some pictures twice, others never, the avatar at about 15 a second.
+ */
 function pushAvatar() {
   if (avatarPushing || !isTauri()) return;
   avatarPushing = true;
   ensureVtuber();
   const e = vtEngine();
-  e.use("record", true);
   let busy = false;
-  const tick = () => {
+  e.onFrame = () => {
     if (!run || !run.cfg.sources.some((x) => x.kind === "avatar")) {
       avatarPushing = false;
+      e.onFrame = null;
       e.use("record", false);
       void api.captureAvatar(new Uint8Array(0), 0, 0).catch(() => {});
       return;
     }
-    if (!busy) {
-      busy = true;
-      const f = e.avatarFrame();
-      void api
-        .captureAvatar(f.rgba, f.w, f.h)
-        .catch(() => {})
-        .finally(() => (busy = false));
-    }
-    window.setTimeout(tick, 1000 / 30);
+    e.recordFps = Math.min(60, run.cfg.fps);
+    if (busy) return;
+    busy = true;
+    const f = e.avatarFrame();
+    void api
+      .captureAvatar(f.rgba, f.w, f.h)
+      .catch(() => {})
+      .finally(() => (busy = false));
   };
-  tick();
+  if (run) e.recordFps = Math.min(60, run.cfg.fps);
+  e.use("record", true);
 }
 
 async function startPreview() {
@@ -438,7 +445,7 @@ const windowLabel = (w: CapWindow) => `${w.exe ? `[${w.exe}] ` : ""}${w.title}${
 /** The open window a source shows now: by its title, else (the title changed) one of its program's (as the backend finds it). */
 const windowOf = (src: Source) =>
   windows.find((w) => w.title === src.title) ??
-  (src.exe ? (windows.find((w) => !w.minimized && w.exe.toLowerCase() === src.exe.toLowerCase()) ?? (src.game ? windows.find((w) => w.exe.toLowerCase() === src.exe.toLowerCase()) : undefined)) : undefined) ??
+  (src.exe ? (windows.find((w) => !w.minimized && w.exe.toLowerCase() === src.exe.toLowerCase()) ?? (src.game || !src.gdi ? windows.find((w) => w.exe.toLowerCase() === src.exe.toLowerCase()) : undefined)) : undefined) ??
   null;
 
 /** What the run says it lost (a window closed): warned about once each; while only previewing, a lost window that is
@@ -1570,6 +1577,8 @@ function windowProps(l: Layer, src: Source) {
       ),
       src.game && (!cur || cur.minimized)
         ? h("div", { class: "cap-hint" }, t(cur ? "cap.gameMin" : "cap.gameWait"))
+        : !src.gdi && (!cur || cur.minimized)
+        ? h("div", { class: "cap-hint" }, t(cur ? "cap.windowMinKeep" : "cap.windowWait"))
         : !cur
         ? h("div", { class: "cap-err" }, t("cap.windowGone"))
         : cur.minimized
@@ -1582,6 +1591,8 @@ function windowProps(l: Layer, src: Source) {
       check(t("cap.cursor"), src.cursor, (v) => ((src.cursor = v), sourceChanged()), fixedSrc),
       check(t("cap.game"), src.game, (v) => ((src.game = v), sourceChanged(), renderProps()), fixedSrc),
       h("div", { class: "cap-hint" }, fixedSrc ? t("cap.srcFixedLive") : src.game ? t("cap.gameHint") : t("cap.windowHint")),
+      src.game ? null : check(t("cap.windowGdi"), src.gdi, (v) => ((src.gdi = v), sourceChanged(), renderProps()), fixedSrc),
+      src.game || !src.gdi ? null : h("div", { class: "cap-hint" }, t("cap.windowGdiHint")),
     ),
     sec(
       t("cap.inScene"),
@@ -2423,7 +2434,8 @@ function pageOf(page: Page, s: CapSettings, keys: Map<DestId, string>, redraw: (
           t("cap.resolution"),
           select([["source", t("cap.asSource")], ["2160", "2160p"], ["1440", "1440p"], ["1080", "1080p"], ["720", "720p"]], s.canvas, (v) => (s.canvas = v)),
         ),
-        row(t("cap.rate"), select(["24", "25", "30", "48", "50", "60"].map((v) => [v, v] as [string, string]), String(s.fps), (v) => (s.fps = parseInt(v, 10)))),
+        row(t("cap.rate"), select(FPS_CHOICES.map((v) => [v, v] as [string, string]), String(s.fps), (v) => (s.fps = parseInt(v, 10)))),
+        h("div", { class: "cap-hint" }, t("cap.rateNote")),
         row(t("cap.background"), color(s.background, (v) => (s.background = v), t("cap.background"))),
       ),
     ];
