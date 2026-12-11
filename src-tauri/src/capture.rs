@@ -15,6 +15,13 @@
 //! Lining up sound and picture: both are stamped with the wall clock. The first video frame takes its time from
 //! ffmpeg's clock when it passes `setpts` (RTCTIME, then frame times from the grabber); the sound's first sample has
 //! a known time from the mixer, which becomes the zero of the run (`t0`).
+//!
+//! Where the scene allows (windows grabbed by Windows Graphics Capture and the avatar), the canvas is built here
+//! instead: on the graphics card (`gpu`, the default on Windows) or on all the processor's cores (`cpu`); then ffmpeg
+//! gets the finished frame and only encodes it.
+
+mod cpu;
+mod gpu;
 
 use crate::capaudio::{now_us, AudioEngine, AudioLink};
 use crate::ffmpeg;
@@ -412,6 +419,14 @@ pub struct CaptureConfig {
     /// windows looked choppy; the settings' light preview asks for 15); while only previewing, everything runs at it
     #[serde(default)]
     pub preview_fps: Option<u32>,
+    /// the canvas built on the graphics card (see `gpu`) when the scene allows it (`compose_fits`); off: on the
+    /// processor (see `cpu`)
+    #[serde(default = "yes")]
+    pub gpu: bool,
+    /// where the run reads the canvas built here, and whether it comes from the graphics card (NV12; else yuv420p);
+    /// set when the run starts (none: ffmpeg builds it)
+    #[serde(skip)]
+    pub canvas_feed: Option<(Feed, bool)>,
 }
 
 fn q23() -> u32 {
@@ -558,6 +573,18 @@ impl CaptureConfig {
         let one_screen = matches!(self.sources.as_slice(), [Source::Screen(s)] if !s.gdi && !s.test && (s.width.max(2) & !1) == w && (s.height.max(2) & !1) == h);
         let p = self.place_of(0);
         self.fast && !self.own_capture && self.live() && !self.hud && self.slots == [0] && one_screen && p.visible && p.rect == [0, 0, w as i32, h as i32] && p.crop == [0.0; 4] && d3d11_encoder(&self.encoder)
+    }
+    /// Whether the canvas can be built here (on the graphics card or the processor) rather than by ffmpeg: every slot
+    /// shows a window grabbed by Windows Graphics Capture or the avatar (cameras, displays and GDI grabs are not drawn
+    /// here yet).
+    fn compose_fits(&self) -> bool {
+        self.has_video()
+            && !self.fast_path()
+            && self.slots.iter().all(|&si| match self.sources.get(si) {
+                Some(Source::Window(w)) => w.wgc() && !w.test,
+                Some(Source::Avatar(_)) => true,
+                _ => false,
+            })
     }
     /// Whether the run takes changes while it goes on (everything but the fast path).
     pub fn live_edit(&self) -> bool {
@@ -754,7 +781,14 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
     // (input, grabbed by Desktop Duplication, frames a second of a grabber here or of a feed)
     let mut src_in: Vec<Option<(usize, bool, Option<u32>)>> = vec![None; c.sources.len()];
     let (groups, _, cuts) = c.input_plan();
-    for group in &groups {
+    // the canvas built here: one finished frame (NV12 from the graphics card, else yuv420p; BT.709) instead of all
+    // the sources
+    let gpu = c.canvas_feed.as_ref();
+    if let Some((gf, nv12)) = gpu {
+        a.extend(feed_input_as(gf, if *nv12 { "nv12" } else { "yuv420p" }));
+        n_in += 1;
+    }
+    for group in groups.iter().filter(|_| gpu.is_none()) {
         let si = group[0];
         let s = &c.sources[si];
         // one display grabbed for several sources: the cursor if any wants it; all of it when they cut it differently
@@ -849,13 +883,13 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
     // by default -re lets half a second through at once, which would put the canvas ahead of the HUD pictures and
     // hold everything up waiting for them)
     let mut color_in = None;
-    if has_video && !fast {
+    if has_video && !fast && gpu.is_none() {
         push(&mut a, &["-re", "-readrate_initial_burst", "0", "-f", "lavfi", "-i", &format!("color=c={}:s={w}x{h}:r={fps}", ff_color(&c.background))]);
         color_in = Some(n_in);
         n_in += 1;
     }
     let mut hud_in = Vec::new();
-    if !fast {
+    if !fast && gpu.is_none() {
         for port in hud_ports.iter().take(c.huds()) {
             // a picture now and then (QOI, the canvas's size: the empty parts cost next to nothing), stamped with the
             // time it arrives (to the millisecond); as little probing as ffmpeg allows and one decoding thread
@@ -879,7 +913,22 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
     let two = live && c.two_encodings(streaming);
     if has_video {
         let anc = anchor(t0);
-        if fast {
+        if let Some((gf, _)) = gpu {
+            // everything is drawn already: on the run's clock, at an even beat, then to the encoder and the preview
+            g.push(format!("[0:v]{},setsar=1[b]", anchor_steady(t0, gf.fps)));
+            if live {
+                if two {
+                    g.push(format!("[b]fps={fps},split=3[r0][q0][p0]"));
+                    g.push(format!("[q0]format=nv12,{TAG_709}[q]"));
+                } else {
+                    g.push(format!("[b]fps={fps},split[r0][p0]"));
+                }
+                g.push(format!("[r0]format=nv12,{TAG_709}[r]"));
+                g.push(format!("[p0]fps={pfps},scale={}:-2,format=yuvj420p[p]", c.preview_width));
+            } else {
+                g.push(format!("[b]fps={pfps},scale={}:-2,format=yuvj420p[p]", c.preview_width));
+            }
+        } else if fast {
             // the frames never leave the graphics card on their way to the encoder; only the preview is downloaded
             let (i, _, _) = src_in[c.slots[0]].unwrap_or((0, true, None));
             g.push(format!("[{i}:v]{anc},fps={fps},split[r][p0]"));
@@ -1095,6 +1144,10 @@ pub struct Stats {
     pub retrying: Vec<usize>,
     /// the avatar's frames a second as they come from the webview (0: none)
     pub avatar_fps: f64,
+    /// the canvas is built on the graphics card (else on the processor: here or by ffmpeg)
+    pub gpu: bool,
+    /// the canvas is built here (on the graphics card or the processor), not by ffmpeg
+    pub own_canvas: bool,
     /// the sources (by their index in the run) whose picture stopped (a window closed, a camera unplugged) or that
     /// were not there when it started; the run goes on without them
     pub lost: Vec<usize>,
@@ -1290,6 +1343,8 @@ fn blank_qoi(w: u32, h: u32) -> Vec<u8> {
 #[derive(Clone)]
 struct HudPic {
     qoi: Arc<Vec<u8>>,
+    /// the same picture as RGBA (for the canvas built on the graphics card)
+    rgba: Arc<Vec<u8>>,
     size: (u32, u32),
     /// the part drawn on (none: nothing)
     part: Option<[i32; 4]>,
@@ -1331,7 +1386,7 @@ impl HudStore {
             }
             let (w, h, px) = png_rgba(&png)?;
             let part = drawn(w, h, &px);
-            Some(HudPic { qoi: Arc::new(qoi(w, h, &px)), size: (w, h), part })
+            Some(HudPic { qoi: Arc::new(qoi(w, h, &px)), rgba: Arc::new(px), size: (w, h), part })
         };
         let mut p = self.pics.lock().unwrap();
         if p.list.len() <= i {
@@ -1350,6 +1405,12 @@ impl HudStore {
     }
     fn get(&self, i: usize) -> (Option<Arc<Vec<u8>>>, u64) {
         self.pics.lock().unwrap().list.get(i).map(|p| (p.data.as_ref().map(|d| d.qoi.clone()), p.gen)).unwrap_or((None, 0))
+    }
+    /// Picture `i` as RGBA, its size and the part drawn on (none: nothing there), and its number (it changes with every
+    /// new one).
+    #[allow(clippy::type_complexity)]
+    fn rgba(&self, i: usize) -> (Option<(Arc<Vec<u8>>, (u32, u32), Option<[i32; 4]>)>, u64) {
+        self.pics.lock().unwrap().list.get(i).map(|p| (p.data.as_ref().map(|d| (d.rgba.clone(), d.size, d.part)), p.gen)).unwrap_or((None, 0))
     }
     #[cfg(test)]
     fn has(&self, i: usize) -> bool {
@@ -1811,6 +1872,8 @@ pub struct Session {
     audio: Option<AudioLink>,
     /// the HUD feeders (they stop with this)
     hud_stop: Arc<AtomicBool>,
+    /// the canvas on the graphics card (it stops with this)
+    gpu_stop: Arc<AtomicBool>,
     /// changes while it runs (none on the fast path)
     ctl: Option<Arc<Ctl>>,
     /// the recording goes through the tee (it is its first slave)
@@ -1926,6 +1989,59 @@ fn parse_progress(line: &str, st: &mut Stats) {
     }
 }
 
+/// Starts the canvas built here for `cfg` (frames `fps` a second): on the graphics card when asked for and it can be
+/// set up (else why not goes into `notes`), on the processor otherwise. Where the run reads it goes into
+/// `cfg.canvas_feed`; its thread and what changes the scene while it runs.
+fn start_canvas(cfg: &mut CaptureConfig, fps: u32, store: &Arc<HudStore>, stop: &Arc<AtomicBool>, bin: &std::path::Path, notes: &mut Vec<String>) -> anyhow::Result<(std::thread::JoinHandle<()>, Arc<Ctl>)> {
+    let canvas = cfg.canvas();
+    let inputs = cfg.inputs();
+    let infos: Vec<WindowInfo> = if cfg.sources.iter().any(|s| matches!(s, Source::Window(_))) { open_windows().into_iter().map(|(w, _)| w).collect() } else { Vec::new() };
+    let srcs = cfg
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(si, s)| {
+            if !inputs.iter().any(|g| g.contains(&si)) {
+                return None;
+            }
+            match s {
+                Source::Window(w) => {
+                    // as ffmpeg's way sizes its frame (see `Session::start`)
+                    let own = find_game_at(w, &infos).map(|i| &infos[i]).filter(|x| !x.minimized || !w.game).map(|x| (x.width, x.height));
+                    Some(gpu::Src::Window { spec: w.clone(), frame: game_size(own, canvas) })
+                }
+                Source::Avatar(av) => Some(gpu::Src::Avatar { frame: av.size() }),
+                _ => None,
+            }
+        })
+        .collect();
+    let ctl = Arc::new(Ctl::default());
+    ctl.want.lock().unwrap().place = cfg.place.clone();
+    let scene = gpu::Scene { background: cfg.background.clone(), srcs, slots: cfg.slots.clone(), planes: cfg.planes() };
+    let feed = || -> std::io::Result<(std::net::TcpListener, Feed)> {
+        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let f = Feed { port: l.local_addr()?.port(), width: canvas.0, height: canvas.1, fps };
+        Ok((l, f))
+    };
+    #[cfg(windows)]
+    if cfg.gpu {
+        let (l, f) = feed()?;
+        match gpu::start(l, f.clone(), scene.clone(), store.clone(), ctl.clone(), stop.clone()) {
+            Ok(t) => {
+                cfg.canvas_feed = Some((f, true));
+                return Ok((t, ctl));
+            }
+            Err(e) => notes.push(format!("graphics card: {e}; the canvas is built on the processor")),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = &notes;
+    let (l, f) = feed()?;
+    let t = cpu::start(l, f.clone(), bin.to_path_buf(), scene, store.clone(), ctl.clone(), stop.clone())?;
+    cfg.canvas_feed = Some((f, false));
+    Ok((t, ctl))
+}
+
 /// Splits concatenated JPEGs (each from FF D8 to FF D9) and keeps the latest.
 fn read_frames(mut out: impl Read, frame: Arc<Mutex<(u64, Vec<u8>)>>) {
     let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
@@ -2009,11 +2125,28 @@ impl Session {
         }
         let store = hud.unwrap_or_default();
         let edit = cfg.live_edit();
-        // a socket for each HUD picture, fed from its own thread
         let hud_stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
+        let feed_fps = if cfg.live() { cfg.fps.max(1) } else { cfg.preview_rate() };
+        // the canvas built here when the scene allows it, on the graphics card or the processor (else ffmpeg builds it
+        // from the sources below)
+        let gpu_stop = Arc::new(AtomicBool::new(false));
+        let mut gpu_ctl = None;
+        let mut notes: Vec<String> = Vec::new();
+        if cfg.compose_fits() {
+            match start_canvas(&mut cfg, feed_fps, &store, &gpu_stop, &bin, &mut notes) {
+                Ok((t, c)) => {
+                    threads.push(t);
+                    gpu_ctl = Some(c);
+                }
+                Err(e) => notes.push(format!("canvas: {e}; ffmpeg builds it")),
+            }
+        }
+        let on_gpu = cfg.canvas_feed.is_some();
+        let card = matches!(cfg.canvas_feed, Some((_, true)));
+        // a socket for each HUD picture, fed from its own thread
         let mut hud_ports = Vec::new();
-        if edit && cfg.huds() > 0 {
+        if edit && cfg.huds() > 0 && !on_gpu {
             let size = cfg.canvas();
             let blank = Arc::new(blank_qoi(size.0, size.1));
             for i in 0..cfg.huds() {
@@ -2026,9 +2159,8 @@ impl Session {
         // windows and games (but GDI windows): each from an ffmpeg of its own (Windows Graphics Capture), through a
         // socket at a steady pace (never missing: one that is not open yet shows black until it opens; one minimized
         // keeps its last frame, never the screen under it)
-        let feed_fps = if cfg.live() { cfg.fps.max(1) } else { cfg.preview_rate() };
         let canvas_now = cfg.canvas();
-        if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if w.wgc() && !w.test)) {
+        if !on_gpu && cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if w.wgc() && !w.test)) {
             let open = open_windows();
             let infos: Vec<WindowInfo> = open.iter().map(|(w, _)| w.clone()).collect();
             for (si, s) in cfg.sources.iter_mut().enumerate() {
@@ -2050,7 +2182,7 @@ impl Session {
         // the avatar: the webview's latest frame, sent at a steady pace
         for (si, s) in cfg.sources.iter_mut().enumerate() {
             let Source::Avatar(av) = s else { continue };
-            if !inputs.iter().any(|g| g.contains(&si)) {
+            if on_gpu || !inputs.iter().any(|g| g.contains(&si)) {
                 continue;
             }
             let (aw, ah) = av.size();
@@ -2062,7 +2194,7 @@ impl Session {
         }
         // displays (but the fast path's, whose frames never leave the graphics card) likewise: losing one to a
         // fullscreen game or the sign-in screen only holds its picture while its ffmpeg starts again
-        if !cfg.fast_path() {
+        if !cfg.fast_path() && !on_gpu {
             for group in &inputs {
                 let Some(Source::Screen(s)) = cfg.sources.get(group[0]) else { continue };
                 if s.test || s.gdi {
@@ -2081,7 +2213,7 @@ impl Session {
                 }
             }
         }
-        let zmq = if edit { Some(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port()) } else { None };
+        let zmq = if edit && !on_gpu { Some(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port()) } else { None };
         let planes = cfg.planes();
         let canvas = cfg.canvas();
         let planes_on: Vec<Option<[i32; 4]>> =
@@ -2096,13 +2228,14 @@ impl Session {
             Ok(c) => c,
             Err(e) => {
                 hud_stop.store(true, Ordering::Relaxed);
+                gpu_stop.store(true, Ordering::Relaxed);
                 return Err(e.into());
             }
         };
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
-        let stats = Arc::new(Mutex::new(Stats::default()));
+        let stats = Arc::new(Mutex::new(Stats { gpu: card, own_canvas: on_gpu, messages: notes, ..Default::default() }));
         let frame = Arc::new(Mutex::new((0u64, Vec::new())));
         let f2 = frame.clone();
         threads.push(std::thread::Builder::new().name("capture-preview".into()).spawn(move || read_frames(stdout, f2))?);
@@ -2115,7 +2248,7 @@ impl Session {
             }
             s2.lock().unwrap().ended = true;
         })?);
-        let mut ctl = None;
+        let mut ctl = gpu_ctl;
         if let Some(zp) = zmq {
             let c = Arc::new(Ctl::default());
             c.want.lock().unwrap().place = cfg.place.clone();
@@ -2134,7 +2267,7 @@ impl Session {
             }
         }
         let rec_in_tee = cfg.record.is_some() && !cfg.two_encodings(!urls.is_empty());
-        Ok(Session { child, stdin, stats, frame, threads, audio: link, hud_stop, ctl, rec_in_tee, inputs, missing, cfg, started: Instant::now(), t0, _timer: timer })
+        Ok(Session { child, stdin, stats, frame, threads, audio: link, hud_stop, gpu_stop, ctl, rec_in_tee, inputs, missing, cfg, started: Instant::now(), t0, _timer: timer })
     }
 
     pub fn running(&mut self) -> bool {
@@ -2183,6 +2316,7 @@ impl Session {
             c.cv.notify_all();
         }
         self.hud_stop.store(true, Ordering::Relaxed);
+        self.gpu_stop.store(true, Ordering::Relaxed);
     }
 
     /// Asks ffmpeg to finish (it closes the file properly) and waits; ends it by force after `grace`.
@@ -2716,6 +2850,68 @@ fn display_args(index: u32, rect: Option<[i32; 4]>, f: &Feed, cursor: bool) -> V
     ["-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", &spec, "-vf", &vf, "-f", "rawvideo", "pipe:1"].iter().map(|x| x.to_string()).collect()
 }
 
+/// The newest picture of a window or a game (`win`; BGRA, `f`'s size: its own scaled to fit, see `game_args`) and how
+/// many came, and its handle (0: not open), from an ffmpeg (Windows Graphics Capture) started again whenever it ends
+/// (the window closed or made again), found again each time, until `stop`. The ffmpeg's process goes into `child` (to
+/// be ended when it is time to stop: its reader waits on it).
+#[allow(clippy::type_complexity)]
+fn window_grab(bin: std::path::PathBuf, win: WindowSrc, f: Feed, stop: Arc<AtomicBool>, child: Arc<Mutex<Option<Child>>>) -> (Arc<Mutex<(Vec<u8>, u64)>>, Arc<AtomicIsize>, std::io::Result<std::thread::JoinHandle<()>>) {
+    let (fw, fh) = (f.width as usize, f.height as usize);
+    let debug = std::env::var_os("NV_CAPTURE_DEBUG").is_some();
+    let raw: Arc<Mutex<(Vec<u8>, u64)>> = Arc::new(Mutex::new((Vec::new(), 0)));
+    let hwnd = Arc::new(AtomicIsize::new(0));
+    let reader = {
+        let (raw, hwnd) = (raw.clone(), hwnd.clone());
+        std::thread::Builder::new().name("capture-window".into()).spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let open = open_windows();
+                let infos: Vec<WindowInfo> = open.iter().map(|(x, _)| x.clone()).collect();
+                let Some(i) = find_game_at(&win, &infos) else {
+                    hwnd.store(0, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(1000));
+                    continue;
+                };
+                hwnd.store(open[i].1, Ordering::Relaxed);
+                let mut cmd = ffmpeg::command(&bin);
+                cmd.args(game_args(open[i].1, &f)).stdout(Stdio::piped()).stderr(if debug { Stdio::inherit() } else { Stdio::null() });
+                let Ok(mut c) = cmd.spawn() else {
+                    std::thread::sleep(Duration::from_millis(1000));
+                    continue;
+                };
+                let Some(mut out) = c.stdout.take() else { continue };
+                *child.lock().unwrap() = Some(c);
+                if stop.load(Ordering::Relaxed) {
+                    end_child(&child);
+                    break;
+                }
+                let mut buf = vec![0u8; fw * fh * 4];
+                while out.read_exact(&mut buf).is_ok() {
+                    let mut g = raw.lock().unwrap();
+                    std::mem::swap(&mut g.0, &mut buf);
+                    g.1 += 1;
+                    if buf.len() != fw * fh * 4 {
+                        buf = vec![0u8; fw * fh * 4];
+                    }
+                }
+                if let Some(mut c) = child.lock().unwrap().take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })
+    };
+    (raw, hwnd, reader)
+}
+
+/// Ends a window's grabbing ffmpeg (see `window_grab`).
+fn end_child(child: &Mutex<Option<Child>>) {
+    if let Some(mut c) = child.lock().unwrap().take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
 /// A window's or a game's frames for the run: its window found again each time its ffmpeg starts (see `relay`), so a
 /// game started later, or one that made a new window, shows up by itself. Its newest picture is sent on our own clock,
 /// `f.fps` a second, with the pointer drawn where it is now (when `win.cursor`): the window may not draw for seconds.
@@ -2725,7 +2921,6 @@ fn feed_game(l: std::net::TcpListener, bin: std::path::PathBuf, win: WindowSrc, 
     let keep = format!("game {} {}x{}", win.exe.as_deref().unwrap_or(&win.title), f.width, f.height);
     let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let c2 = child.clone();
-    let debug = std::env::var_os("NV_CAPTURE_DEBUG").is_some();
     let blank = black_i420(fw, fh);
     let f2 = f.clone();
     relay_frames(
@@ -2735,50 +2930,7 @@ fn feed_game(l: std::net::TcpListener, bin: std::path::PathBuf, win: WindowSrc, 
         Some(keep),
         blank,
         move |latest, stop| {
-            // the window's newest picture (BGRA) and how many came, and its handle, from an ffmpeg started again
-            // whenever it ends (the window closed or made again)
-            let raw: Arc<Mutex<(Vec<u8>, u64)>> = Arc::new(Mutex::new((Vec::new(), 0)));
-            let hwnd = Arc::new(AtomicIsize::new(0));
-            let reader = {
-                let (raw, hwnd, stop, child, win) = (raw.clone(), hwnd.clone(), stop.clone(), c2, win.clone());
-                std::thread::Builder::new().name("capture-window".into()).spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        let open = open_windows();
-                        let infos: Vec<WindowInfo> = open.iter().map(|(x, _)| x.clone()).collect();
-                        let Some(i) = find_game_at(&win, &infos) else {
-                            hwnd.store(0, Ordering::Relaxed);
-                            std::thread::sleep(Duration::from_millis(1000));
-                            continue;
-                        };
-                        hwnd.store(open[i].1, Ordering::Relaxed);
-                        let mut cmd = ffmpeg::command(&bin);
-                        cmd.args(game_args(open[i].1, &f2)).stdout(Stdio::piped()).stderr(if debug { Stdio::inherit() } else { Stdio::null() });
-                        let Ok(mut c) = cmd.spawn() else {
-                            std::thread::sleep(Duration::from_millis(1000));
-                            continue;
-                        };
-                        let Some(mut out) = c.stdout.take() else { continue };
-                        *child.lock().unwrap() = Some(c);
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let mut buf = vec![0u8; fw * fh * 4];
-                        while out.read_exact(&mut buf).is_ok() {
-                            let mut g = raw.lock().unwrap();
-                            std::mem::swap(&mut g.0, &mut buf);
-                            g.1 += 1;
-                            if buf.len() != fw * fh * 4 {
-                                buf = vec![0u8; fw * fh * 4];
-                            }
-                        }
-                        if let Some(mut c) = child.lock().unwrap().take() {
-                            let _ = c.kill();
-                            let _ = c.wait();
-                        }
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                })
-            };
+            let (raw, hwnd, reader) = window_grab(bin, win.clone(), f2, stop.clone(), c2);
             let (mut pic, mut out) = (Vec::new(), vec![0u8; fw * fh * 3 / 2]);
             let (mut seen, mut cache, mut drawn) = (0u64, None, None);
             let mut next = Instant::now();
@@ -2814,12 +2966,7 @@ fn feed_game(l: std::net::TcpListener, bin: std::path::PathBuf, win: WindowSrc, 
                 let _ = r.join();
             }
         },
-        move || {
-            if let Some(mut c) = child.lock().unwrap().take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        },
+        move || end_child(&child),
     )
 }
 
@@ -2916,6 +3063,19 @@ fn publish(latest: &Latest, frame: &[u8]) {
     }
     g.1 += 1;
     latest.1.notify_one();
+}
+
+/// A new frame for a relay's sender, `len` bytes that `fill` writes straight into its buffer (false: none this time).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn publish_with(latest: &Latest, len: usize, fill: impl FnOnce(&mut [u8]) -> bool) {
+    let mut g = latest.0.lock().unwrap();
+    if g.0.len() != len {
+        g.0.resize(len, 0);
+    }
+    if fill(&mut g.0) {
+        g.1 += 1;
+        latest.1.notify_one();
+    }
 }
 
 /// The heart of `relay`: `grab` (on a thread of its own, until `stop`) puts each frame it has into the latest one;
@@ -3144,6 +3304,8 @@ mod tests {
             fast: false,
             own_capture: false,
             preview_fps: None,
+            gpu: false,
+            canvas_feed: None,
         }
     }
 
@@ -3309,6 +3471,46 @@ mod tests {
         assert!(joined(&build_args(&c, &[], 0, None, &[], Some(1), &[])).contains("offset_x=100"));
         // an input lost: every source reading it
         assert_eq!(lost_sources(&[], &[0], &c.inputs()), vec![0, 2]);
+    }
+
+    #[test]
+    fn canvas_from_the_graphics_card() {
+        let mut c = cfg();
+        c.sources = vec![Source::Window(WindowSrc { gdi: false, ..window("Game", None, true) }), avatar(1280, 720)];
+        c.slots = vec![0, 1];
+        c.place.slots = vec![at([0, 0, 2560, 1440]), at([0, 0, 640, 360])];
+        c.hud = true;
+        assert!(c.compose_fits());
+        c.canvas_feed = Some((Feed { port: 5000, width: 2560, height: 1440, fps: 120 }, true));
+        c.fps = 120;
+        let a = build_args(&c, &[], 0, Some(4000), &[1, 2, 3, 4, 5, 6], Some(9), &[]);
+        let j = joined(&a);
+        assert!(j.contains("-pix_fmt nv12 -video_size 2560x1440 -framerate 120 -i tcp://127.0.0.1:5000"), "{j}");
+        // no canvas, sources or HUD pictures of ffmpeg's own: the frame comes finished
+        assert!(!j.contains("color=c=") && !j.contains("qoi_pipe") && !j.contains("zmq"), "{j}");
+        assert!(j.contains("-map 1:a"), "{j}");
+        let g = graph(&a);
+        assert!(!g.contains("overlay") && !g.contains("[1:v]"), "{g}");
+        in_order(&g, &["[0:v]", "fps=120", "format=nv12", "fps=60,scale=640:-2,format=yuvj420p[p]"]);
+        assert!(j.contains("-colorspace bt709"));
+        // only previewing: the preview alone
+        c.record = None;
+        let g = graph(&build_args(&c, &[], 0, None, &[], None, &[]));
+        assert!(!g.contains("format=nv12") && g.contains("scale=640:-2"), "{g}");
+        // a camera, a display or a GDI window keeps the processor's way
+        // from the processor: the same, but yuv420p
+        c.canvas_feed = Some((Feed { port: 5000, width: 2560, height: 1440, fps: 120 }, false));
+        let j = joined(&build_args(&c, &[], 0, Some(4000), &[], None, &[]));
+        assert!(j.contains("-pix_fmt yuv420p -video_size 2560x1440 -framerate 120 -i tcp://127.0.0.1:5000"), "{j}");
+        c.canvas_feed = None;
+        c.sources.push(Source::Camera(CameraSrc { name: "Cam".into(), size: None, fps: None, mjpeg: false, test: false }));
+        c.slots.push(2);
+        assert!(!c.compose_fits());
+        c.slots.pop();
+        c.sources[0] = Source::Window(window("Old", None, true));
+        assert!(!c.compose_fits());
+        c.sources[0] = screen(2560, 1440, false);
+        assert!(!c.compose_fits());
     }
 
     #[test]
@@ -4105,6 +4307,8 @@ mod tests {
         let st = sess.stop(Duration::from_secs(10));
         clear_avatar_frame();
         assert!(st.frame >= 30, "frames recorded: {st:?}");
+        // drawn here, on the processor (the scene allows it), not by ffmpeg
+        assert!(st.own_canvas && !st.gpu, "{st:?}");
         let red = |p: &[u8; 3]| p[0] > 180 && p[1] < 70 && p[2] < 70;
         let blue = |p: &[u8; 3]| p[2] > 180 && p[0] < 60 && p[1] < 70;
         let opaque = patch(&rec, 184, 100);

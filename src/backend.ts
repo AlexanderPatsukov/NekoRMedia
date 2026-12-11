@@ -162,6 +162,8 @@ export interface CaptureConfig {
   fast: boolean;
   /** displays grabbed by the app's own Desktop Duplication (Rust) instead of an ffmpeg each; turns the fast path off */
   ownCapture: boolean;
+  /** where the scene allows it, the canvas built on the graphics card (else on the processor's cores) */
+  gpu: boolean;
   /** the preview's frames a second; null: the canvas's */
   previewFps: number | null;
 }
@@ -181,6 +183,10 @@ export interface CapStats {
   retrying: number[];
   /** the VTuber avatar's frames a second as they reach the run (0: none) */
   avatarFps: number;
+  /** the canvas is built on the graphics card (else on the processor) */
+  gpu: boolean;
+  /** the canvas is built by the app (on the graphics card or the processor's cores), not by ffmpeg */
+  ownCanvas: boolean;
   /** the run's sources (by index in its config) whose picture stopped (a window closed) or that were not there */
   lost: number[];
 }
