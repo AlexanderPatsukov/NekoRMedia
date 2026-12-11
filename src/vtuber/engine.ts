@@ -152,6 +152,9 @@ export function loadVt(): VtSettings {
   }
 }
 
+/** 3D pictures read back for the Record tab at once (see `Engine.readStart`). */
+const READS = 3;
+
 export class Engine {
   s: VtSettings = loadVt();
   readonly solver = new Solver();
@@ -182,11 +185,10 @@ export class Engine {
   recordFps = 30;
   /** when the next picture is due for the Record tab alone (see `run`) */
   private nextDraw = 0;
-  /** the 3D picture being read back for the Record tab: the GPU buffer it goes into, the fence that says it is there */
-  private pbo: WebGLBuffer | null = null;
-  private pboBytes = 0;
-  private fence: WebGLSync | null = null;
-  private readSize: [number, number] = [0, 0];
+  /** the 3D pictures being read back for the Record tab, oldest first: the GPU buffer each goes into, the fence that
+   * says it is there; and the buffers free for the next ones */
+  private reads: { pbo: WebGLBuffer; bytes: number; fence: WebGLSync; w: number; h: number }[] = [];
+  private pbos: { pbo: WebGLBuffer; bytes: number }[] = [];
   private readBuf: Uint8Array<ArrayBuffer> | null = null;
   /** called when the held expression changes (the panel's buttons) */
   onEmotion: () => void = () => {};
@@ -628,61 +630,78 @@ export class Engine {
     this.cam.updateProjectionMatrix();
   }
 
-  /** Whether a 3D picture is being read back (`readStart`) and not yet taken. */
-  get reading() {
-    return !!this.fence;
+  /** Whether as many 3D pictures are being read back as can be (`readStart` would start none). */
+  get readBusy() {
+    return this.reads.length >= READS;
   }
 
   /**
    * Starts reading back the 3D picture just drawn (call it right after a picture, from `onFrame`), for the Record tab:
-   * the GPU copies it into a buffer of its own while the next pictures are drawn, nothing waits for it. Its rows come
-   * bottom first, without the background (see `backdrop`). False: no 3D picture (take `avatarFrame` instead).
+   * the GPU copies it into a buffer of its own while the next pictures are drawn, nothing waits for it. Up to `READS`
+   * at once, so one can start at every picture even when the GPU, busy with the recording, takes a picture or two to
+   * copy one (with one at a time, every other picture went: the avatar at half its rate, unevenly). Its rows come bottom
+   * first, without the background (see `backdrop`). False: no 3D picture (take `avatarFrame` instead).
    */
   readStart(): boolean {
     const r = this.renderer;
     if (!this.avatar || !r) return false;
-    if (this.fence) return true;
+    if (this.readBusy) return true;
     const gl = r.getContext() as WebGL2RenderingContext;
     if (!("fenceSync" in gl)) return false;
     const W = r.domElement.width,
       H = r.domElement.height;
     const n = W * H * 4;
-    if (!this.pbo) this.pbo = gl.createBuffer();
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbo);
-    if (this.pboBytes !== n) {
+    const b = this.pbos.pop() ?? { pbo: gl.createBuffer()!, bytes: 0 };
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, b.pbo);
+    if (b.bytes !== n) {
       gl.bufferData(gl.PIXEL_PACK_BUFFER, n, gl.STREAM_READ);
-      this.pboBytes = n;
+      b.bytes = n;
     }
     r.setRenderTarget(null);
     gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, 0);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    this.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!fence) {
+      this.pbos.push(b);
+      return false;
+    }
     gl.flush();
-    this.readSize = [W, H];
+    this.reads.push({ ...b, fence, w: W, h: H });
     return true;
   }
 
   /**
-   * The picture `readStart` read, once the GPU has it (null until then, never waiting): its RGBA in the first `w`×`h`×4
-   * bytes of `buf`, with `spare` more bytes after them for the caller (the same buffer each time).
+   * The newest picture `readStart` read that the GPU has finished (null while none has, never waiting; older finished
+   * ones are passed over): its RGBA in the first `w`×`h`×4 bytes of `buf`, with `spare` more bytes after them for the
+   * caller (the same buffer each time).
    */
   readTake(spare: number): { w: number; h: number; buf: Uint8Array<ArrayBuffer> } | null {
     const r = this.renderer;
-    if (!r || !this.fence) return null;
+    if (!r || !this.reads.length) return null;
     const gl = r.getContext() as WebGL2RenderingContext;
-    const st = gl.clientWaitSync(this.fence, 0, 0);
-    if (st === gl.TIMEOUT_EXPIRED) return null;
-    gl.deleteSync(this.fence);
-    this.fence = null;
-    if (st === gl.WAIT_FAILED) return null;
-    const [W, H] = this.readSize;
-    const n = W * H * 4;
-    if (n !== this.pboBytes) return null;
-    if (!this.readBuf || this.readBuf.length !== n + spare) this.readBuf = new Uint8Array(n + spare);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbo);
-    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.readBuf, 0, n);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    return { w: W, h: H, buf: this.readBuf };
+    let done: (typeof this.reads)[number] | null = null;
+    while (this.reads.length) {
+      const x = this.reads[0];
+      const st = gl.clientWaitSync(x.fence, 0, 0);
+      if (st === gl.TIMEOUT_EXPIRED) break;
+      this.reads.shift();
+      gl.deleteSync(x.fence);
+      if (done) this.pbos.push({ pbo: done.pbo, bytes: done.bytes });
+      if (st === gl.WAIT_FAILED) this.pbos.push({ pbo: x.pbo, bytes: x.bytes });
+      else done = x;
+    }
+    if (!done) return null;
+    const n = done.w * done.h * 4;
+    let out: { w: number; h: number; buf: Uint8Array<ArrayBuffer> } | null = null;
+    if (n === done.bytes) {
+      if (!this.readBuf || this.readBuf.length !== n + spare) this.readBuf = new Uint8Array(n + spare);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, done.pbo);
+      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.readBuf, 0, n);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      out = { w: done.w, h: done.h, buf: this.readBuf };
+    }
+    this.pbos.push({ pbo: done.pbo, bytes: done.bytes });
+    return out;
   }
 
   /** The background a read-back 3D picture goes over (red, green, blue), or null: transparent. */
@@ -712,11 +731,14 @@ export class Engine {
     this.clearModel();
     if (this.renderer) {
       const gl = this.renderer.getContext() as WebGL2RenderingContext;
-      if (this.fence) gl.deleteSync(this.fence);
-      if (this.pbo) gl.deleteBuffer(this.pbo);
+      for (const x of this.reads) {
+        gl.deleteSync(x.fence);
+        gl.deleteBuffer(x.pbo);
+      }
+      for (const b of this.pbos) gl.deleteBuffer(b.pbo);
     }
-    this.fence = this.pbo = null;
-    this.pboBytes = 0;
+    this.reads = [];
+    this.pbos = [];
     this.renderer?.dispose();
     this.renderer = null;
   }

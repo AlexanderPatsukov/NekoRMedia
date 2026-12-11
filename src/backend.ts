@@ -179,6 +179,8 @@ export interface CapStats {
   /** the streams (by their order) that gave up */
   failedStreams: number[];
   retrying: number[];
+  /** the VTuber avatar's frames a second as they reach the run (0: none) */
+  avatarFps: number;
   /** the run's sources (by index in its config) whose picture stopped (a window closed) or that were not there */
   lost: number[];
 }
