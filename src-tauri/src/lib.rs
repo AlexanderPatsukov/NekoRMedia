@@ -3,6 +3,7 @@ mod capaudio;
 mod capture;
 mod clipboard;
 mod composite;
+mod dda;
 mod export;
 mod ffmpeg;
 mod fx;
