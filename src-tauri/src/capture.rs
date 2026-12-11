@@ -67,6 +67,10 @@ fn yes() -> bool {
     true
 }
 
+fn sixty() -> u32 {
+    60
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenSrc {
@@ -167,6 +171,9 @@ pub struct Feed {
 pub struct AvatarSrc {
     pub width: u32,
     pub height: u32,
+    /// its frames a second (the run's at most)
+    #[serde(default = "sixty")]
+    pub fps: u32,
     /// where the run reads its frames (set when the run starts)
     #[serde(skip)]
     pub feed: Option<Feed>,
@@ -175,6 +182,10 @@ pub struct AvatarSrc {
 impl AvatarSrc {
     fn size(&self) -> (u32, u32) {
         (self.width.clamp(16, 4096) & !1, self.height.clamp(16, 4096) & !1)
+    }
+    /// Its frames a second in a run of `fps`.
+    fn rate(&self, fps: u32) -> u32 {
+        self.fps.clamp(1, 360).min(fps.max(1))
     }
 }
 
@@ -210,9 +221,6 @@ pub fn avatar_rate() -> f64 {
         _ => 0.0,
     }
 }
-
-/// The avatar's frames go no faster than this (the webview draws them; more would only load the IPC).
-pub const AVATAR_FPS: u32 = 60;
 
 /// Takes the avatar's latest frame (RGBA, `w`×`h`; refused when the size and the bytes disagree).
 pub fn set_avatar_frame(w: u32, h: u32, px: Vec<u8>) -> anyhow::Result<()> {
@@ -859,7 +867,7 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
                 } else {
                     // no feed (the arguments alone, in tests): a transparent stand-in of its size
                     let (aw, ah) = av.size();
-                    push(&mut a, &["-re", "-readrate_initial_burst", "0", "-f", "lavfi", "-i", &format!("color=c=black@0.0:s={aw}x{ah}:r={},format=rgba", AVATAR_FPS.min(fps))]);
+                    push(&mut a, &["-re", "-readrate_initial_burst", "0", "-f", "lavfi", "-i", &format!("color=c=black@0.0:s={aw}x{ah}:r={},format=rgba", av.rate(fps))]);
                 }
             }
         }
@@ -2187,7 +2195,7 @@ impl Session {
             }
             let (aw, ah) = av.size();
             let l = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let f = Feed { port: l.local_addr()?.port(), width: aw, height: ah, fps: AVATAR_FPS.min(feed_fps) };
+            let f = Feed { port: l.local_addr()?.port(), width: aw, height: ah, fps: av.rate(feed_fps) };
             let (stop, f2) = (hud_stop.clone(), f.clone());
             threads.push(std::thread::Builder::new().name(format!("capture-avatar{si}")).spawn(move || feed_avatar(l, f2, stop))?);
             av.feed = Some(f);
@@ -4170,7 +4178,7 @@ mod tests {
     }
 
     fn avatar(w: u32, h: u32) -> Source {
-        Source::Avatar(AvatarSrc { width: w, height: h, feed: None })
+        Source::Avatar(AvatarSrc { width: w, height: h, fps: 60, feed: None })
     }
 
     /// The avatar goes in as RGBA and keeps its transparency up to the overlay.
@@ -4193,6 +4201,18 @@ mod tests {
         }
         let a2 = build_args(&c2, &[], 0, None, &[], None, &[]).join(" ");
         assert!(a2.contains("-pix_fmt rgba -video_size 720x960 -framerate 30 -i tcp://127.0.0.1:5555"), "{a2}");
+        // its own rate, the run's at most
+        if let Source::Avatar(av) = &mut c2.sources[1] {
+            av.fps = 24;
+            assert_eq!(av.rate(60), 24);
+            av.fps = 120;
+            assert_eq!(av.rate(60), 60);
+            assert_eq!(av.rate(144), 120);
+            av.fps = 0;
+            assert_eq!(av.rate(30), 1);
+        }
+        let old: AvatarSrc = serde_json::from_str(r#"{"width":720,"height":960}"#).unwrap();
+        assert_eq!(old.fps, 60, "saved before it had one");
     }
 
     /// The avatar's frame is one for the whole program: its tests take turns (one clearing it under another was flaky).
