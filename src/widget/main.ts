@@ -71,6 +71,18 @@ const setVol = (v: number) => {
 volIn.addEventListener("input", () => setVol(Number(volIn.value) / 100));
 const volBtn = btn("volume", tt("mp.mute"), () => send({ cmd: "mute", on: !st?.muted }));
 const volBox = h("div", { class: "wg-vol" }, volBtn, volIn);
+// after a click the slider keeps focus, so it stayed out until a click elsewhere: now it goes back in by itself
+// 2 s after the last touch once the pointer is off it (the pointer over it still keeps it out)
+let volHide = 0;
+const volOpen = () => {
+  volBox.classList.add("open");
+  clearTimeout(volHide);
+  volHide = window.setTimeout(() => {
+    volBox.classList.remove("open");
+    if (volBox.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
+  }, 2000);
+};
+for (const ev of ["pointerdown", "input", "wheel", "keydown", "focusin", "pointerleave"]) volBox.addEventListener(ev, volOpen);
 volBox.addEventListener(
   "wheel",
   (e) => {

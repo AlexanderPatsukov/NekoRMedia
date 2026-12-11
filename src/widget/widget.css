@@ -48,7 +48,7 @@ button { font: inherit; color: inherit; }
 /* the volume: the slider slides out from the button under the pointer */
 .wg-vol { display: flex; align-items: center; flex: none; }
 .wg-vol-in { width: 0; min-width: 0; height: 26px; margin: 0; padding: 0; opacity: 0; accent-color: var(--acc); transition: width 0.15s, opacity 0.15s, margin 0.15s; }
-.wg-vol:hover .wg-vol-in, .wg-vol:focus-within .wg-vol-in { width: 72px; margin: 0 4px 0 2px; opacity: 1; }
+.wg-vol:hover .wg-vol-in, .wg-vol.open .wg-vol-in { width: 72px; margin: 0 4px 0 2px; opacity: 1; }
 .wg-play { display: grid; place-items: center; flex: none; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 50%; background: var(--text); color: #111; cursor: default; }
 .wg-play:hover { background: #fff; transform: scale(1.04); }
 .wg-time { flex: none; width: 34px; color: var(--text-3); font-size: 10.5px; text-align: center; }
