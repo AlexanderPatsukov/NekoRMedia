@@ -10,7 +10,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, isTauri } from "../backend";
 import { t, type I18nKey } from "../i18n";
-import { dialog, h, icon, iconButton, select, showMenu, toast, type IconName } from "../ui";
+import { dialog, h, icon, iconButton, select, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { Q, cancelJob, whenDone, chooseYtdlp, clearFinished, downloadedIds, enqueue, ensureYtdlp, getRate, getTools, hitSpec, moveJob, onJobEnd, onJobs, pauseJob, removeJob, resumeJob, retryJob, setLimit, setRate, toolsNow, updateYtdlp, wasDownloaded, writeArchive } from "./jobs";
 import { canCopyFile, canCopyPicture, canCopyVideo, copyDir, copyFile, copyPicture } from "./copyimg";
 import { addToProject, placeOnTimeline } from "./toproject";
@@ -183,6 +183,17 @@ const copyItems = (x: Hit) => [
   ...(canCopyPicture(x) ? [{ label: tt("gb.copyPic"), run: () => void copyHit(x) }] : []),
   { label: tt("gb.copyFile"), disabled: !fileable(x), run: () => void copyAsFile(x) },
   { label: tt("gb.copyLink"), run: () => copyLink(x) },
+];
+
+/** The right-click menu of a result, the same on its card and in the full view (which has no "View" item). */
+const hitMenu = (x: Hit, togglePick: () => void, view?: () => void): MenuItem[] => [
+  ...copyItems(x),
+  { sep: true },
+  ...(view ? [{ label: tt("gb.view"), run: view }] : []),
+  { label: tt("gb.download"), run: () => void download([x]) },
+  { label: picked.has(x.id) ? tt("gb.unpick") : tt("gb.pick"), run: togglePick },
+  { sep: true },
+  { label: tt("gb.openPage"), disabled: !x.page, run: () => openPage(x) },
 ];
 
 // ------------------------------------------------------------ the look
@@ -1109,15 +1120,7 @@ function card(x: Hit): HTMLElement {
   });
   el.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    showMenu(e.clientX, e.clientY, [
-      ...copyItems(x),
-      { sep: true },
-      { label: tt("gb.view"), run: () => openView(x) },
-      { label: tt("gb.download"), run: () => void download([x]) },
-      { label: picked.has(x.id) ? tt("gb.unpick") : tt("gb.pick"), run: toggle },
-      { sep: true },
-      { label: tt("gb.openPage"), disabled: !x.page, run: () => openPage(x) },
-    ]);
+    showMenu(e.clientX, e.clientY, hitMenu(x, toggle, () => openView(x)));
   });
   // GIFs and video files play while the pointer stays on the card
   const play = hoverSrc(x);
@@ -1286,8 +1289,9 @@ function openView(x: Hit) {
   stage.addEventListener("contextmenu", (e) => {
     if (e.target instanceof HTMLIFrameElement) return;
     e.preventDefault();
-    const y = list[i];
-    showMenu(e.clientX, e.clientY, [...copyItems(y), { sep: true }, { label: tt("gb.download"), run: () => void download([y]) }, { label: tt("gb.openPage"), disabled: !y.page, run: () => openPage(y) }]);
+    // after a pick the keys (arrows, Esc, Ctrl+C) still go to the view
+    const back = (it: MenuItem): MenuItem => (it.run ? { ...it, run: () => (it.run!(), viewEl?.focus()) } : it);
+    showMenu(e.clientX, e.clientY, hitMenu(list[i], togglePick).map(back));
   });
   root!.append(viewEl);
   viewEl.focus();
