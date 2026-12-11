@@ -2456,6 +2456,7 @@ function pageOf(page: Page, s: CapSettings, keys: Map<DestId, string>, redraw: (
   }
   return [
     sec(t("cap.ownCapture"), check(t("cap.ownCapture"), s.ownCapture, (v) => (s.ownCapture = v)), h("div", { class: "cap-hint" }, t("cap.ownCaptureNote"))),
+    sec(t("cap.smoothPreview"), check(t("cap.smoothPreview"), s.smoothPreview, (v) => (s.smoothPreview = v)), h("div", { class: "cap-hint" }, t("cap.smoothPreviewNote"))),
     sec(t("cap.fast"), check(t("cap.fast"), s.fast, (v) => (s.fast = v)), h("div", { class: "cap-hint" }, t("cap.fastNote"))),
   ];
 }

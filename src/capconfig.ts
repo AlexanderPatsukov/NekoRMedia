@@ -156,6 +156,8 @@ export interface CapSettings {
   fast: boolean;
   /** displays grabbed by the app's own capture (Rust Desktop Duplication) instead of ffmpeg's ddagrab */
   ownCapture: boolean;
+  /** the preview at the canvas's frame rate (like OBS); off: 15 a second, lighter for a weak computer */
+  smoothPreview: boolean;
   /** the preview's sharpness, 1 (light) … 5 (full size): see `previewOf` */
   preview: number;
   /** global hotkeys, heard while another program is in front */
@@ -263,6 +265,7 @@ export const DEF: Omit<CapSettings, "sources" | "scenes" | "scene"> = {
   audioBitrate: 160,
   fast: false,
   ownCapture: false,
+  smoothPreview: true,
   preview: 2,
   hotkeys: { record: "", stream: "", next: "", scenes: {}, emo: {}, emote: {} },
 };
@@ -310,6 +313,7 @@ export function normalizeSettings(v: any): CapSettings {
     audioBitrate: num(v.audioBitrate, base.audioBitrate),
     fast: !!v.fast,
     ownCapture: !!v.ownCapture,
+    smoothPreview: v.smoothPreview ?? true,
     preview: Math.max(1, Math.min(5, Math.round(num(v.preview, base.preview)))),
     transition: { kind: v.transition?.kind === "cut" ? "cut" : "fade", ms: Math.max(50, Math.min(5000, num(v.transition?.ms, base.transition.ms))) },
     mic: { ...base.mic, ...v.mic },
@@ -722,6 +726,7 @@ export function buildConfig(s: CapSettings, devices: CapDevices | null, live: { 
     background: s.background,
     fast: s.fast,
     ownCapture: s.ownCapture,
+    previewFps: s.smoothPreview ? null : 15,
   };
 }
 

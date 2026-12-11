@@ -162,6 +162,8 @@ export interface CaptureConfig {
   fast: boolean;
   /** displays grabbed by the app's own Desktop Duplication (Rust) instead of an ffmpeg each; turns the fast path off */
   ownCapture: boolean;
+  /** the preview's frames a second; null: the canvas's */
+  previewFps: number | null;
 }
 export interface CapStats {
   frame: number;

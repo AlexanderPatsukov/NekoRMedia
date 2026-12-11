@@ -28,8 +28,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Frames a second while only previewing (nothing recorded or sent).
-pub const PREVIEW_FPS: u32 = 15;
 /// How often each HUD picture is sent to ffmpeg when it has not changed (a change is sent at once).
 pub const HUD_FPS: u32 = 5;
 /// The size of a round camera's picture before it is scaled to its place (the round mask's size).
@@ -375,6 +373,10 @@ pub struct CaptureConfig {
     /// for each: frames on our own steady clock, not ddagrab's 15.6 ms sleeps (it turns the fast path off)
     #[serde(default)]
     pub own_capture: bool,
+    /// the preview's frames a second (none: the canvas's, like OBS's preview; it used to be held at 15, so moving
+    /// windows looked choppy; the settings' light preview asks for 15); while only previewing, everything runs at it
+    #[serde(default)]
+    pub preview_fps: Option<u32>,
 }
 
 fn q23() -> u32 {
@@ -508,6 +510,11 @@ impl CaptureConfig {
     fn sanitize(&mut self) {
         let n = self.sources.len();
         self.slots.retain(|&s| s < n);
+    }
+    /// The preview's frames a second (see `preview_fps`), never more than the canvas's.
+    pub fn preview_rate(&self) -> u32 {
+        let fps = self.fps.max(1);
+        self.preview_fps.unwrap_or(fps).clamp(1, fps)
     }
     /// One display filling the canvas, nothing else, to a graphics-card encoder: the frames stay on the card.
     fn fast_path(&self) -> bool {
@@ -697,8 +704,8 @@ fn feed_input_as(f: &Feed, pix_fmt: &str) -> Vec<String> {
 
 pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Option<u16>, hud_ports: &[u16], zmq: Option<u16>, planes_on: &[Option<[i32; 4]>]) -> Vec<String> {
     let live = c.live();
-    let fps = if live { c.fps.max(1) } else { PREVIEW_FPS.min(c.fps.max(1)) };
-    let pfps = PREVIEW_FPS.min(fps);
+    let fps = if live { c.fps.max(1) } else { c.preview_rate() };
+    let pfps = c.preview_rate().min(fps);
     let (w, h) = c.canvas();
     let mut a: Vec<String> = Vec::new();
     let push = |a: &mut Vec<String>, xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
@@ -1021,7 +1028,8 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
     }
     if has_video {
         let pq = c.preview_quality.clamp(2, 31).to_string();
-        push(&mut a, &["-map", "[p]", "-c:v", "mjpeg", "-q:v", &pq, "-f", "image2pipe", "pipe:1"]);
+        // each picture out as soon as it is made (not when the pipe's buffer fills)
+        push(&mut a, &["-map", "[p]", "-c:v", "mjpeg", "-q:v", &pq, "-flush_packets", "1", "-f", "image2pipe", "pipe:1"]);
     }
     a
 }
@@ -1975,7 +1983,7 @@ impl Session {
         }
         // games: each from an ffmpeg of its own, through a socket at a steady pace (never missing: one that is not
         // running yet shows black until it starts)
-        let feed_fps = if cfg.live() { cfg.fps.max(1) } else { PREVIEW_FPS.min(cfg.fps.max(1)) };
+        let feed_fps = if cfg.live() { cfg.fps.max(1) } else { cfg.preview_rate() };
         let canvas_now = cfg.canvas();
         if cfg.sources.iter().any(|s| matches!(s, Source::Window(w) if w.game && !w.test)) {
             let open = open_windows();
@@ -2802,6 +2810,7 @@ mod tests {
             background: String::new(),
             fast: false,
             own_capture: false,
+            preview_fps: None,
         }
     }
 
@@ -2839,10 +2848,10 @@ mod tests {
         assert!(!s.contains("-colorspace"), "{s}");
         assert!(s.contains("-i tcp://127.0.0.1:5555") && s.contains("-map 1:a -c:a aac -b:a 160k"), "{s}");
         assert!(s.contains("-f tee [f=matroska]C:/Rec/a b.mkv"), "{s}");
-        assert!(s.ends_with("-map [p] -c:v mjpeg -q:v 7 -f image2pipe pipe:1"), "{s}");
+        assert!(s.ends_with("-map [p] -c:v mjpeg -q:v 7 -flush_packets 1 -f image2pipe pipe:1"), "{s}");
         // the preview's own sharpness
         c.preview_quality = 3;
-        assert!(joined(&build_args(&c, &[], 1000, Some(5555), &[], None, &[])).ends_with("-q:v 3 -f image2pipe pipe:1"));
+        assert!(joined(&build_args(&c, &[], 1000, Some(5555), &[], None, &[])).ends_with("-q:v 3 -flush_packets 1 -f image2pipe pipe:1"));
         c.preview_quality = 7;
         // not with our own screen capture, whose frames come through a feed
         c.own_capture = true;
@@ -3085,6 +3094,7 @@ mod tests {
     fn preview_alone_is_light() {
         let mut c = cfg();
         c.record = None;
+        c.preview_fps = Some(15);
         let s = joined(&build_args(&c, &[], 0, Some(9), &[], Some(1), &[]));
         assert!(s.contains("framerate=15") && !s.contains("tcp://127.0.0.1:9") && !s.contains("-f tee"), "{s}");
     }
@@ -3239,7 +3249,7 @@ mod tests {
         let (secs, w, h) = (var("NV_SECS", 12), var("NV_W", 2560), var("NV_H", 1440));
         // NV_LIVE=<file.mkv>: recorded at NV_FPS (libx264) and the recording checked as well
         let live = std::env::var("NV_LIVE").ok();
-        let rate = if live.is_some() { var("NV_FPS", 30) } else { PREVIEW_FPS };
+        let rate = if live.is_some() { var("NV_FPS", 30) } else { var("NV_PREVIEW_FPS", 60) };
         let bin = ffmpeg::ffmpeg_path().unwrap();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let f = Feed { port: l.local_addr().unwrap().port(), width: w, height: h, fps: rate };
@@ -3806,6 +3816,27 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 77), "the first frame is the kept one");
         // nothing grabbed this time: the kept frame stays as it was
         assert!(last_frame("test relay", size).is_some_and(|f| f.iter().all(|&b| b == 77)));
+    }
+
+    /// The preview goes at the canvas's rate (it was held at 15 a second, so moving windows looked choppy), or at 15
+    /// when set to be light; never faster than the canvas.
+    #[test]
+    fn preview_at_the_canvas_rate() {
+        let mut c = cfg();
+        assert_eq!(c.preview_rate(), 60);
+        c.preview_fps = Some(15);
+        assert_eq!(c.preview_rate(), 15);
+        c.preview_fps = Some(240);
+        assert_eq!(c.preview_rate(), 60);
+        // only previewing: the whole run at the preview's rate
+        c.record = None;
+        c.streams.clear();
+        c.preview_fps = None;
+        assert!(!c.live());
+        let g = graph(&build_args(&c, &[], 1000, None, &[], Some(9), &[]));
+        assert!(g.contains("fps=60,") && !g.contains("fps=15"), "{g}");
+        c.preview_fps = Some(15);
+        assert!(graph(&build_args(&c, &[], 1000, None, &[], Some(9), &[])).contains("fps=15,"));
     }
 
     /// A grabber of our own (as the own screen capture is) hands its frames to the relay with `publish`, and the run
