@@ -175,6 +175,12 @@ export class Engine {
   private users = new Set<string>();
   /** called after each picture (the panel's meters) */
   onDraw: () => void = () => {};
+  /** called after each picture too, for the Record tab (it sends the avatar's frames from here) */
+  onFrame: (() => void) | null = null;
+  /** pictures a second while the Record tab uses it (the run's rate, at most 60) */
+  recordFps = 30;
+  /** when the next picture is due for the Record tab alone (see `run`) */
+  private nextDraw = 0;
   /** called when the held expression changes (the panel's buttons) */
   onEmotion: () => void = () => {};
   /** called with something to tell the streamer (a step made lighter, the chat's acts) */
@@ -481,12 +487,21 @@ export class Engine {
   private run() {
     if (this.running) return;
     this.last = performance.now();
+    this.nextDraw = 0;
     const frame = () => {
       this.raf = this.timer = 0;
       if (!this.users.size) return;
-      this.draw();
-      // the display's pace only while the VTuber tab shows it; the Record tab (or a hidden window) needs 30 a second
-      if (document.hidden || !this.users.has("tab")) this.timer = window.setTimeout(frame, 1000 / 30);
+      const tab = this.users.has("tab");
+      const gap = 1000 / Math.max(1, Math.min(60, this.users.has("record") ? this.recordFps : 30));
+      const now = performance.now();
+      // the VTuber tab: every screen refresh. The Record tab alone: its own rate, kept on average (a 144 Hz screen's
+      // refreshes do not divide 60 a second evenly). It used to be a 30-a-second timer, so the avatar was choppy.
+      if (tab || now >= this.nextDraw - 1) {
+        this.nextDraw = Math.max(this.nextDraw + gap, now);
+        this.draw();
+      }
+      // a shown window draws on the screen's refreshes (steadier than a timer); a hidden one on a timer
+      if (document.hidden) this.timer = window.setTimeout(frame, gap);
       else this.raf = requestAnimationFrame(frame);
     };
     frame();
@@ -554,6 +569,7 @@ export class Engine {
     this.drawMs += (performance.now() - now - this.drawMs) * 0.1;
     this.guard(t);
     this.onDraw();
+    this.onFrame?.();
   }
 
   /** A busy computer: the tracking one step lighter (said in the panel). */

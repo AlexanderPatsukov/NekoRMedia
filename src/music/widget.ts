@@ -6,6 +6,10 @@
 // right corner. The page itself is src/widget/main.ts (widget.html).
 import { isTauri } from "../backend";
 
+/** The main window's WebView2 arguments (see `additionalBrowserArgs` in tauri.conf.json): timers keep their pace
+ * while the window is hidden behind a game, so the avatar keeps drawing for a recording. */
+const BROWSER_ARGS = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
+
 export const WIDGET_LABEL = "music-widget";
 export const STATE_EVENT = "nv-widget-state";
 export const CMD_EVENT = "nv-widget-cmd";
@@ -147,6 +151,8 @@ export async function openWidget(video: boolean, onCmd: (c: WidgetCmd) => void):
     maximizable: false,
     skipTaskbar: true,
     focus: true,
+    // the same as the main window's (tauri.conf.json): WebView2 windows sharing a profile must start with the same ones
+    ...({ additionalBrowserArgs: BROWSER_ARGS } as object),
   });
   await new Promise<void>((res, rej) => {
     void w.once("tauri://created", () => res());

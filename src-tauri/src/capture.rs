@@ -28,6 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// The preview goes no faster than this by itself (a recording at 120 or 144 is shown at 60: screens rarely show more,
+/// and each preview picture is a JPEG made and drawn).
+pub const PREVIEW_MAX_FPS: u32 = 60;
 /// How often each HUD picture is sent to ffmpeg when it has not changed (a change is sent at once).
 pub const HUD_FPS: u32 = 5;
 /// The size of a round camera's picture before it is scaled to its place (the round mask's size).
@@ -177,7 +180,7 @@ struct AvatarFrame {
 static AVATAR: Mutex<Option<AvatarFrame>> = Mutex::new(None);
 
 /// The avatar's frames go no faster than this (the webview draws them; more would only load the IPC).
-pub const AVATAR_FPS: u32 = 30;
+pub const AVATAR_FPS: u32 = 60;
 
 /// Takes the avatar's latest frame (RGBA, `w`×`h`; refused when the size and the bytes disagree).
 pub fn set_avatar_frame(w: u32, h: u32, px: Vec<u8>) -> anyhow::Result<()> {
@@ -236,38 +239,32 @@ fn avatar_into(out: &mut Vec<u8>, w: u32, h: u32, seen: &mut u64) -> bool {
     true
 }
 
-/// The avatar's frames for the run (which connects to `l`), `f.fps` times a second until `stop`: raw RGBA of `f`'s
-/// size, the latest one the webview gave (transparent before the first).
+/// The avatar's frames for the run (which connects to `l`) until `stop`: raw RGBA of `f`'s size, each one the webview
+/// gives sent as it comes (through `relay_frames`, so at the run's pace: about `f.fps` a second, the last one again
+/// meanwhile), transparent before the first. It used to send the latest one on a clock of its own at 30 a second, which
+/// beat against the webview's own clock: some frames twice, others never, the avatar choppy.
 fn feed_avatar(l: std::net::TcpListener, f: Feed, stop: Arc<AtomicBool>) {
-    let _ = l.set_nonblocking(true);
-    let until = Instant::now() + Duration::from_secs(30);
-    let s = loop {
-        match l.accept() {
-            Ok((s, _)) => break Some(s),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !stop.load(Ordering::Relaxed) && Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break None,
-        }
-    };
-    let Some(mut s) = s else { return };
-    let _ = s.set_nonblocking(false);
-    let _ = s.set_nodelay(true);
-    let period = Duration::from_secs_f64(1.0 / f.fps.max(1) as f64);
-    let mut next = Instant::now();
-    let mut frame = Vec::new();
-    let mut seen = u64::MAX;
-    while !stop.load(Ordering::Relaxed) {
-        avatar_into(&mut frame, f.width, f.height, &mut seen);
-        if s.write_all(&frame).is_err() {
-            break;
-        }
-        next += period;
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
-        } else if now - next > period * 4 {
-            next = now;
-        }
-    }
+    let (w, h) = (f.width, f.height);
+    let blank = vec![0u8; w as usize * h as usize * 4];
+    relay_frames(
+        l,
+        f,
+        stop,
+        None,
+        blank,
+        move |latest, stop| {
+            let mut frame = Vec::new();
+            let mut seen = u64::MAX;
+            while !stop.load(Ordering::Relaxed) {
+                if avatar_into(&mut frame, w, h, &mut seen) {
+                    publish(&latest, &frame);
+                }
+                // a new frame is looked for every 2 ms (with the session's 1 ms timer)
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        },
+        || {},
+    )
 }
 
 /// How a slot shows its source: where (x, y, width, height on the canvas), whether at all, round (a camera; then
@@ -511,10 +508,11 @@ impl CaptureConfig {
         let n = self.sources.len();
         self.slots.retain(|&s| s < n);
     }
-    /// The preview's frames a second (see `preview_fps`), never more than the canvas's.
+    /// The preview's frames a second (see `preview_fps`; none: the canvas's, but no more than `PREVIEW_MAX_FPS`), never
+    /// more than the canvas's.
     pub fn preview_rate(&self) -> u32 {
         let fps = self.fps.max(1);
-        self.preview_fps.unwrap_or(fps).clamp(1, fps)
+        self.preview_fps.unwrap_or(fps.min(PREVIEW_MAX_FPS)).clamp(1, fps)
     }
     /// One display filling the canvas, nothing else, to a graphics-card encoder: the frames stay on the card.
     fn fast_path(&self) -> bool {
@@ -2581,7 +2579,6 @@ fn feed_display(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop
 type Latest = Arc<(Mutex<(Vec<u8>, u64)>, Condvar)>;
 
 /// A new frame for a relay's sender.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn publish(latest: &Latest, frame: &[u8]) {
     let mut g = latest.0.lock().unwrap();
     if g.0.len() == frame.len() {
@@ -2596,13 +2593,21 @@ fn publish(latest: &Latest, frame: &[u8]) {
 /// The heart of `relay`: `grab` (on a thread of its own, until `stop`) puts each frame it has into the latest one;
 /// they go to the run at a steady pace; `halt` wakes a `grab` that waits on something when it is time to stop.
 fn relay_with(l: std::net::TcpListener, f: Feed, stop: Arc<AtomicBool>, keep: Option<String>, grab: impl FnOnce(Latest, Arc<AtomicBool>) + Send + 'static, halt: impl FnOnce()) {
-    let (w, h) = (f.width as usize, f.height as usize);
-    let size = w * h * 3 / 2;
-    let first = keep.as_deref().and_then(|k| last_frame(k, size)).unwrap_or_else(|| {
-        let mut black = vec![16u8; w * h];
-        black.resize(size, 128);
-        black
-    });
+    let black = black_i420(f.width as usize, f.height as usize);
+    relay_frames(l, f, stop, keep, black, grab, halt)
+}
+
+/// A black yuv420p frame.
+fn black_i420(w: usize, h: usize) -> Vec<u8> {
+    let mut black = vec![16u8; w * h];
+    black.resize(w * h * 3 / 2, 128);
+    black
+}
+
+/// `relay_with` for frames of any kind: `blank` (its size the frames') is sent until the first one (or the kept one).
+fn relay_frames(l: std::net::TcpListener, f: Feed, stop: Arc<AtomicBool>, keep: Option<String>, blank: Vec<u8>, grab: impl FnOnce(Latest, Arc<AtomicBool>) + Send + 'static, halt: impl FnOnce()) {
+    let size = blank.len();
+    let first = keep.as_deref().and_then(|k| last_frame(k, size)).unwrap_or(blank);
     let latest: Latest = Arc::new((Mutex::new((first, 0u64)), Condvar::new()));
     let grab = {
         let (latest, stop) = (latest.clone(), stop.clone());
@@ -3600,9 +3605,50 @@ mod tests {
         assert!(a2.contains("-pix_fmt rgba -video_size 720x960 -framerate 30 -i tcp://127.0.0.1:5555"), "{a2}");
     }
 
+    /// The avatar's frame is one for the whole program: its tests take turns (one clearing it under another was flaky).
+    static AVATAR_TESTS: Mutex<()> = Mutex::new(());
+
+    /// Each frame the webview gives reaches the run as it comes, whatever the two clocks do (it used to be sent on a
+    /// 30-a-second clock of its own: frames twice and others never).
+    #[test]
+    fn avatar_frames_come_as_drawn() {
+        let _one = AVATAR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        clear_avatar_frame();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let f = Feed { port: l.local_addr().unwrap().port(), width: 4, height: 2, fps: 60 };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (f2, s2) = (f.clone(), stop.clone());
+        let t = std::thread::spawn(move || feed_avatar(l, f2, s2));
+        let mut s = TcpStream::connect(("127.0.0.1", f.port)).unwrap();
+        let mut buf = vec![0u8; 4 * 2 * 4];
+        s.read_exact(&mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0), "transparent before the first");
+        // the "webview" draws 60 a second; the run reads them: each value is to come through
+        let drawer = std::thread::spawn(|| {
+            for v in 1..=30u8 {
+                set_avatar_frame(4, 2, vec![v; 32]).unwrap();
+                std::thread::sleep(Duration::from_micros(16_667));
+            }
+        });
+        let mut got = std::collections::BTreeSet::new();
+        let until = Instant::now() + Duration::from_secs(3);
+        while got.len() < 30 && Instant::now() < until {
+            s.read_exact(&mut buf).unwrap();
+            got.insert(buf[0]);
+        }
+        drawer.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(s);
+        t.join().unwrap();
+        clear_avatar_frame();
+        got.remove(&0);
+        assert!(got.len() >= 27, "nearly every frame drawn reaches the run: {} of 30 ({got:?})", got.len());
+    }
+
     /// The avatar's frames: kept at their size, fitted in the middle at another, transparent before the first.
     #[test]
     fn avatar_frames_fit() {
+        let _one = AVATAR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         clear_avatar_frame();
         let mut out = Vec::new();
         let mut seen = u64::MAX;
@@ -3628,6 +3674,7 @@ mod tests {
     /// canvas shows through. Needs ffmpeg.
     #[test]
     fn avatar_shows_in_recording() {
+        let _one = AVATAR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         if ffmpeg::ffmpeg_path().is_none() {
             eprintln!("no ffmpeg: skipped");
             return;
@@ -3828,6 +3875,13 @@ mod tests {
         assert_eq!(c.preview_rate(), 15);
         c.preview_fps = Some(240);
         assert_eq!(c.preview_rate(), 60);
+        // a recording at 144: the preview at 60 unless asked for more
+        c.fps = 144;
+        c.preview_fps = None;
+        assert_eq!(c.preview_rate(), 60);
+        c.preview_fps = Some(144);
+        assert_eq!(c.preview_rate(), 144);
+        c.fps = 60;
         // only previewing: the whole run at the preview's rate
         c.record = None;
         c.streams.clear();

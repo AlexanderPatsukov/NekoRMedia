@@ -283,33 +283,40 @@ async function startRun(cfg: CaptureConfig) {
   lostIds = new Set();
 }
 
+/** The frame rates a recording or stream can have (OBS's common ones and high-refresh screens'). */
+const FPS_CHOICES = ["24", "25", "30", "48", "50", "60", "72", "90", "100", "120", "144", "165", "240"];
+
 let avatarPushing = false;
-/** Sends the VTuber tab's picture while the run has the avatar (about 30 a second; one at a time, never queued). */
+/**
+ * Sends the VTuber tab's picture while the run has the avatar: each one as soon as it is drawn, at the run's rate (at
+ * most 60 a second; one at a time, never queued). It used to send the latest one on a timer of its own at 30 a second,
+ * which beat against the drawing's timer: some pictures twice, others never, the avatar at about 15 a second.
+ */
 function pushAvatar() {
   if (avatarPushing || !isTauri()) return;
   avatarPushing = true;
   ensureVtuber();
   const e = vtEngine();
-  e.use("record", true);
   let busy = false;
-  const tick = () => {
+  e.onFrame = () => {
     if (!run || !run.cfg.sources.some((x) => x.kind === "avatar")) {
       avatarPushing = false;
+      e.onFrame = null;
       e.use("record", false);
       void api.captureAvatar(new Uint8Array(0), 0, 0).catch(() => {});
       return;
     }
-    if (!busy) {
-      busy = true;
-      const f = e.avatarFrame();
-      void api
-        .captureAvatar(f.rgba, f.w, f.h)
-        .catch(() => {})
-        .finally(() => (busy = false));
-    }
-    window.setTimeout(tick, 1000 / 30);
+    e.recordFps = Math.min(60, run.cfg.fps);
+    if (busy) return;
+    busy = true;
+    const f = e.avatarFrame();
+    void api
+      .captureAvatar(f.rgba, f.w, f.h)
+      .catch(() => {})
+      .finally(() => (busy = false));
   };
-  tick();
+  if (run) e.recordFps = Math.min(60, run.cfg.fps);
+  e.use("record", true);
 }
 
 async function startPreview() {
@@ -2423,7 +2430,8 @@ function pageOf(page: Page, s: CapSettings, keys: Map<DestId, string>, redraw: (
           t("cap.resolution"),
           select([["source", t("cap.asSource")], ["2160", "2160p"], ["1440", "1440p"], ["1080", "1080p"], ["720", "720p"]], s.canvas, (v) => (s.canvas = v)),
         ),
-        row(t("cap.rate"), select(["24", "25", "30", "48", "50", "60"].map((v) => [v, v] as [string, string]), String(s.fps), (v) => (s.fps = parseInt(v, 10)))),
+        row(t("cap.rate"), select(FPS_CHOICES.map((v) => [v, v] as [string, string]), String(s.fps), (v) => (s.fps = parseInt(v, 10)))),
+        h("div", { class: "cap-hint" }, t("cap.rateNote")),
         row(t("cap.background"), color(s.background, (v) => (s.background = v), t("cap.background"))),
       ),
     ];
