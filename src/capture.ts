@@ -289,8 +289,9 @@ const FPS_CHOICES = ["24", "25", "30", "48", "50", "60", "72", "90", "100", "120
 let avatarPushing = false;
 /**
  * Sends the VTuber tab's picture while the run has the avatar: each one as soon as it is drawn, at the run's rate (at
- * most 60 a second; one at a time, never queued). It used to send the latest one on a timer of its own at 30 a second,
- * which beat against the drawing's timer: some pictures twice, others never, the avatar at about 15 a second.
+ * most 60 a second, however often the screen refreshes; one at a time, never queued). They go through a local
+ * WebSocket: through `invoke` each 3.6 MB picture crawled on Windows, so the recording got the avatar in jerks and the
+ * tab itself drew it slowly while it was busy with them (`invoke` stays the way when the socket cannot be opened).
  */
 function pushAvatar() {
   if (avatarPushing || !isTauri()) return;
@@ -298,23 +299,61 @@ function pushAvatar() {
   ensureVtuber();
   const e = vtEngine();
   let busy = false;
-  e.onFrame = () => {
+  let next = 0;
+  let buf: Uint8Array<ArrayBuffer> | null = null;
+  // the socket once it is open (null: through invoke), and the one being opened (closed when it stops)
+  let ws: WebSocket | null = null;
+  let sock: WebSocket | null = null;
+  void api
+    .captureAvatarSocket()
+    .then(([port, key]) => {
+      if (!avatarPushing || e.onFrame !== onFrame) return;
+      const s = new WebSocket(`ws://127.0.0.1:${port}/avatar?t=${encodeURIComponent(key)}`);
+      sock = s;
+      s.onopen = () => {
+        if (sock === s) ws = s;
+      };
+      s.onclose = s.onerror = () => {
+        if (ws === s) ws = null;
+      };
+    })
+    .catch(() => {});
+  const onFrame = () => {
     if (!run || !run.cfg.sources.some((x) => x.kind === "avatar")) {
       avatarPushing = false;
       e.onFrame = null;
       e.use("record", false);
+      if (ws) ws.send(new Uint8Array(8)); // a width of 0: forget it
+      sock?.close();
+      ws = sock = null;
       void api.captureAvatar(new Uint8Array(0), 0, 0).catch(() => {});
       return;
     }
     e.recordFps = Math.min(60, run.cfg.fps);
-    if (busy) return;
-    busy = true;
+    // at the run's rate (the VTuber tab draws on each screen refresh, 144 a second on some: the rest would only be
+    // sent to be dropped), the last one sent first
+    const now = performance.now();
+    if (now < next - 1 || (ws ? ws.bufferedAmount > 0 : busy)) return;
+    next = Math.max(next + 1000 / e.recordFps, now);
     const f = e.avatarFrame();
+    if (ws) {
+      // the picture with its width and height after it
+      const n = f.rgba.length;
+      if (!buf || buf.length !== n + 8) buf = new Uint8Array(n + 8);
+      buf.set(f.rgba);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(n, f.w, true);
+      dv.setUint32(n + 4, f.h, true);
+      ws.send(buf);
+      return;
+    }
+    busy = true;
     void api
       .captureAvatar(f.rgba, f.w, f.h)
       .catch(() => {})
       .finally(() => (busy = false));
   };
+  e.onFrame = onFrame;
   if (run) e.recordFps = Math.min(60, run.cfg.fps);
   e.use("record", true);
 }
