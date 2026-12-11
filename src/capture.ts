@@ -192,6 +192,8 @@ let selected: string | null = null;
 /** when the run began (its first moments are not taken for a failure) */
 let previewSince = 0;
 let lastFrame: ImageBitmap | null = null;
+/** the preview's pictures shown a second (counted over each second: when it began, how many since, the last count) */
+let previewRate = { since: 0, n: 0, fps: 0 };
 let drag: Drag | null = null;
 let families: string[] = [];
 let familiesAsked = false;
@@ -353,7 +355,7 @@ function pushAvatar() {
     // at the run's rate (the VTuber tab draws on each screen refresh, 144 a second on some: the rest would only be
     // sent to be dropped), the last one sent first
     const now = performance.now();
-    if (now < next - 1 || (ws ? ws.bufferedAmount > 0 || e.reading : busy)) return;
+    if (now < next - 1 || (ws ? ws.bufferedAmount > 0 || e.readBusy : busy)) return;
     next = Math.max(next + 1000 / e.recordFps, now);
     // a 3D avatar: read back without waiting for the GPU (it comes with a later picture, above)
     if (ws && e.readStart()) return;
@@ -685,6 +687,11 @@ async function fetchFrame() {
   if (!shown) return bmp.close();
   lastFrame?.close();
   lastFrame = bmp;
+  const now = performance.now();
+  previewRate.n++;
+  if (now - previewRate.since >= 1000) {
+    previewRate = { since: now, n: 0, fps: now - previewRate.since < 2000 ? (previewRate.n * 1000) / (now - previewRate.since) : 0 };
+  }
   paint();
 }
 
@@ -2238,6 +2245,13 @@ function updateLive(p: CapPoll) {
         ...(live.record ? [h("span", {}, `${(st.size / 1048576).toFixed(0)} MB`)] : []),
       );
     } else right.push(h("span", {}, `${cv.w}×${cv.h} · ${cs.fps} ${t("cap.fps")}`));
+    // how smooth the avatar and the preview really are (to tell which one is choppy)
+    if (st && run?.cfg.sources.some((x) => x.kind === "avatar")) {
+      right.push(h("span", { title: t("cap.avatarFpsTip") }, t("cap.avatarFps", { n: Math.round(st.avatarFps ?? 0) })));
+    }
+    if (run && lastFrame && performance.now() - previewRate.since < 2000) {
+      right.push(h("span", { title: t("cap.previewFpsTip") }, t("cap.previewFps", { n: Math.round(previewRate.fps) })));
+    }
     statusEl.replaceChildren(h("div", { class: "cap-stl" }, ...left), h("div", { class: "cap-str" }, ...right));
   }
   if (badgeEl) {

@@ -192,6 +192,18 @@ struct AvatarFrame {
 
 static AVATAR: Mutex<Option<AvatarFrame>> = Mutex::new(None);
 
+/// How many avatar frames came in the last whole second (for the Record tab's status line): when that second began,
+/// the frames since, the count of the second before.
+static AVATAR_RATE: Mutex<Option<(Instant, u32, f64)>> = Mutex::new(None);
+
+/// The avatar's frames a second as they come from the webview (0 when none came for two seconds).
+pub fn avatar_rate() -> f64 {
+    match *AVATAR_RATE.lock().unwrap() {
+        Some((since, _, rate)) if since.elapsed() < Duration::from_secs(2) => rate,
+        _ => 0.0,
+    }
+}
+
 /// The avatar's frames go no faster than this (the webview draws them; more would only load the IPC).
 pub const AVATAR_FPS: u32 = 60;
 
@@ -199,6 +211,19 @@ pub const AVATAR_FPS: u32 = 60;
 pub fn set_avatar_frame(w: u32, h: u32, px: Vec<u8>) -> anyhow::Result<()> {
     if w == 0 || h == 0 || px.len() != (w as usize) * (h as usize) * 4 {
         anyhow::bail!("an avatar frame of {w}x{h} needs {} bytes, not {}", w as usize * h as usize * 4, px.len());
+    }
+    {
+        let mut r = AVATAR_RATE.lock().unwrap();
+        let now = Instant::now();
+        let (since, n, rate) = r.get_or_insert((now, 0, 0.0));
+        *n += 1;
+        let el = now.duration_since(*since).as_secs_f64();
+        if el >= 1.0 {
+            // a gap of more than two seconds: the frames before it are not counted over it
+            *rate = if el < 2.0 { *n as f64 / el } else { 0.0 };
+            *since = now;
+            *n = 0;
+        }
     }
     let mut a = AVATAR.lock().unwrap();
     let seq = a.as_ref().map_or(0, |f| f.seq) + 1;
@@ -1068,6 +1093,8 @@ pub struct Stats {
     pub failed_streams: Vec<usize>,
     /// stream slaves that lost their connection and are trying again
     pub retrying: Vec<usize>,
+    /// the avatar's frames a second as they come from the webview (0: none)
+    pub avatar_fps: f64,
     /// the sources (by their index in the run) whose picture stopped (a window closed, a camera unplugged) or that
     /// were not there when it started; the run goes on without them
     pub lost: Vec<usize>,
@@ -2120,6 +2147,7 @@ impl Session {
         let off = self.rec_in_tee as usize;
         st.failed_streams = st.failed.iter().filter_map(|&i| i.checked_sub(off)).collect();
         st.lost = lost_sources(&self.missing, &st.lost_inputs, &self.inputs);
+        st.avatar_fps = avatar_rate();
         st
     }
 
@@ -4003,6 +4031,22 @@ mod tests {
         clear_avatar_frame();
         got.remove(&0);
         assert!(got.len() >= 27, "nearly every frame drawn reaches the run: {} of 30 ({got:?})", got.len());
+    }
+
+    /// The avatar's frames a second, as the Record tab's status line shows them.
+    #[test]
+    fn avatar_rate_counts_frames() {
+        let _one = AVATAR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        *AVATAR_RATE.lock().unwrap() = None;
+        assert_eq!(avatar_rate(), 0.0);
+        // about 50 a second for 1.2 s
+        for _ in 0..60 {
+            set_avatar_frame(2, 1, vec![0; 8]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let r = avatar_rate();
+        clear_avatar_frame();
+        assert!((30.0..=60.0).contains(&r), "about 50 a second: {r}");
     }
 
     /// The avatar's frames: kept at their size, fitted in the middle at another, transparent before the first.
