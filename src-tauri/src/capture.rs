@@ -371,6 +371,10 @@ pub struct CaptureConfig {
     /// can change while it runs)
     #[serde(default)]
     pub fast: bool,
+    /// displays grabbed by our own Desktop Duplication (see `dda`, Windows only) instead of an ffmpeg running ddagrab
+    /// for each: frames on our own steady clock, not ddagrab's 15.6 ms sleeps (it turns the fast path off)
+    #[serde(default)]
+    pub own_capture: bool,
 }
 
 fn q23() -> u32 {
@@ -510,7 +514,7 @@ impl CaptureConfig {
         let (w, h) = self.canvas();
         let one_screen = matches!(self.sources.as_slice(), [Source::Screen(s)] if !s.gdi && !s.test && (s.width.max(2) & !1) == w && (s.height.max(2) & !1) == h);
         let p = self.place_of(0);
-        self.fast && self.live() && !self.hud && self.slots == [0] && one_screen && p.visible && p.rect == [0, 0, w as i32, h as i32] && p.crop == [0.0; 4] && d3d11_encoder(&self.encoder)
+        self.fast && !self.own_capture && self.live() && !self.hud && self.slots == [0] && one_screen && p.visible && p.rect == [0, 0, w as i32, h as i32] && p.crop == [0.0; 4] && d3d11_encoder(&self.encoder)
     }
     /// Whether the run takes changes while it goes on (everything but the fast path).
     pub fn live_edit(&self) -> bool {
@@ -2017,10 +2021,9 @@ impl Session {
                 let cursor = group.iter().any(|&x| matches!(&cfg.sources[x], Source::Screen(o) if o.cursor));
                 let l = std::net::TcpListener::bind("127.0.0.1:0")?;
                 let f = Feed { port: l.local_addr()?.port(), width: rw, height: rh, fps: feed_fps };
-                let args = display_args(index, rect, &f, cursor);
                 let keep = format!("display {index} {rect:?} {rw}x{rh}");
-                let (stop, b, f2) = (hud_stop.clone(), bin.clone(), f.clone());
-                threads.push(std::thread::Builder::new().name(format!("capture-display{}", group[0])).spawn(move || relay(l, b, f2, stop, Some(keep), move || Some(args.clone())))?);
+                let (stop, b, f2, own) = (hud_stop.clone(), bin.clone(), f.clone(), cfg.own_capture);
+                threads.push(std::thread::Builder::new().name(format!("capture-display{}", group[0])).spawn(move || feed_display(l, b, f2, stop, keep, index, rect, cursor, own))?);
                 if let Some(Source::Screen(s)) = cfg.sources.get_mut(group[0]) {
                     s.feed = Some(f);
                 }
@@ -2495,21 +2498,19 @@ fn feed_game(l: std::net::TcpListener, bin: std::path::PathBuf, win: WindowSrc, 
 /// `keep` names what it grabs (a display and its part, a game) for `LAST_FRAMES`: the run starts with the last frame the
 /// previous run of the same thing had, not black.
 fn relay(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop: Arc<AtomicBool>, keep: Option<String>, mut args: impl FnMut() -> Option<Vec<String>> + Send + 'static) {
-    let (w, h) = (f.width as usize, f.height as usize);
-    let size = w * h * 3 / 2;
-    let first = keep.as_deref().and_then(|k| last_frame(k, size)).unwrap_or_else(|| {
-        let mut black = vec![16u8; w * h];
-        black.resize(size, 128);
-        black
-    });
-    // the latest frame and how many came (a new one wakes the sender)
-    let latest = Arc::new((Mutex::new((first, 0u64)), Condvar::new()));
+    let size = f.width as usize * f.height as usize * 3 / 2;
+    let port = f.port;
     let child: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
     let debug = std::env::var_os("NV_CAPTURE_DEBUG").is_some();
-    // the grabber: runs the ffmpeg, keeps its latest frame
-    let grab = {
-        let (latest, child, stop) = (latest.clone(), child.clone(), stop.clone());
-        std::thread::Builder::new().name("capture-relay-grab".into()).spawn(move || {
+    let c2 = child.clone();
+    // the grabber: runs the ffmpeg, keeps its latest frame; stopping ends that ffmpeg (the grabber waits on its output)
+    relay_with(
+        l,
+        f,
+        stop,
+        keep,
+        move |latest, stop| {
+            let child = c2;
             while !stop.load(Ordering::Relaxed) {
                 let Some(a) = args() else {
                     std::thread::sleep(Duration::from_millis(1000));
@@ -2540,17 +2541,64 @@ fn relay(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop: Arc<A
                     let _ = c.wait();
                 }
                 if debug && !stop.load(Ordering::Relaxed) {
-                    eprintln!("relay {}: its ffmpeg ended after {n} frames, starting it again", f.port);
+                    eprintln!("relay {port}: its ffmpeg ended after {n} frames, starting it again");
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
-        })
-    };
-    let finish = |child: &Arc<Mutex<Option<std::process::Child>>>| {
-        if let Some(mut c) = child.lock().unwrap().take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        },
+        move || {
+            if let Some(mut c) = child.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        },
+    )
+}
+
+/// A display's frames for the run: by our own capture (`own`, see `dda`; Windows only) or by an ffmpeg running
+/// ddagrab (see `display_args`), through a `relay` either way.
+#[allow(clippy::too_many_arguments)]
+fn feed_display(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop: Arc<AtomicBool>, keep: String, index: u32, rect: Option<[i32; 4]>, cursor: bool, own: bool) {
+    #[cfg(windows)]
+    if own {
+        let (w, h, fps) = (f.width, f.height, f.fps);
+        return relay_with(l, f, stop, Some(keep), move |latest, stop| crate::dda::grab(index, rect, w, h, fps, cursor, &stop, |frame| publish(&latest, frame)), || {});
+    }
+    let _ = own;
+    let args = display_args(index, rect, &f, cursor);
+    relay(l, bin, f, stop, Some(keep), move || Some(args.clone()))
+}
+
+/// The latest frame of a relay and how many came (a new one wakes the sender).
+type Latest = Arc<(Mutex<(Vec<u8>, u64)>, Condvar)>;
+
+/// A new frame for a relay's sender.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn publish(latest: &Latest, frame: &[u8]) {
+    let mut g = latest.0.lock().unwrap();
+    if g.0.len() == frame.len() {
+        g.0.copy_from_slice(frame);
+    } else {
+        g.0 = frame.to_vec();
+    }
+    g.1 += 1;
+    latest.1.notify_one();
+}
+
+/// The heart of `relay`: `grab` (on a thread of its own, until `stop`) puts each frame it has into the latest one;
+/// they go to the run at a steady pace; `halt` wakes a `grab` that waits on something when it is time to stop.
+fn relay_with(l: std::net::TcpListener, f: Feed, stop: Arc<AtomicBool>, keep: Option<String>, grab: impl FnOnce(Latest, Arc<AtomicBool>) + Send + 'static, halt: impl FnOnce()) {
+    let (w, h) = (f.width as usize, f.height as usize);
+    let size = w * h * 3 / 2;
+    let first = keep.as_deref().and_then(|k| last_frame(k, size)).unwrap_or_else(|| {
+        let mut black = vec![16u8; w * h];
+        black.resize(size, 128);
+        black
+    });
+    let latest: Latest = Arc::new((Mutex::new((first, 0u64)), Condvar::new()));
+    let grab = {
+        let (latest, stop) = (latest.clone(), stop.clone());
+        std::thread::Builder::new().name("capture-relay-grab".into()).spawn(move || grab(latest, stop))
     };
     let _ = l.set_nonblocking(true);
     let until = Instant::now() + Duration::from_secs(30);
@@ -2594,7 +2642,7 @@ fn relay(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop: Arc<A
     }
     // stopped (or the run is gone): the grabber's ffmpeg ends, and so does the grabber
     stop.store(true, Ordering::Relaxed);
-    finish(&child);
+    halt();
     if let Ok(g) = grab {
         let _ = g.join();
     }
@@ -2753,6 +2801,7 @@ mod tests {
             preview_quality: 7,
             background: String::new(),
             fast: false,
+            own_capture: false,
         }
     }
 
@@ -2795,6 +2844,10 @@ mod tests {
         c.preview_quality = 3;
         assert!(joined(&build_args(&c, &[], 1000, Some(5555), &[], None, &[])).ends_with("-q:v 3 -f image2pipe pipe:1"));
         c.preview_quality = 7;
+        // not with our own screen capture, whose frames come through a feed
+        c.own_capture = true;
+        assert!(c.live_edit());
+        c.own_capture = false;
         // not when the screen is moved, or something else is on the canvas
         c.place.slots[0].rect = [0, 0, 1280, 720];
         assert!(c.live_edit());
@@ -3753,6 +3806,47 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 77), "the first frame is the kept one");
         // nothing grabbed this time: the kept frame stays as it was
         assert!(last_frame("test relay", size).is_some_and(|f| f.iter().all(|&b| b == 77)));
+    }
+
+    /// A grabber of our own (as the own screen capture is) hands its frames to the relay with `publish`, and the run
+    /// gets them; the last one is kept for the next run.
+    #[test]
+    fn a_relay_takes_published_frames() {
+        let size = 16 * 16 * 3 / 2;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let f = Feed { port: l.local_addr().unwrap().port(), width: 16, height: 16, fps: 30 };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (f2, s2) = (f.clone(), stop.clone());
+        let t = std::thread::spawn(move || {
+            relay_with(
+                l,
+                f2,
+                s2,
+                Some("test own grab".into()),
+                move |latest, stop| {
+                    let mut n = 0u8;
+                    while !stop.load(Ordering::Relaxed) {
+                        n = n.wrapping_add(1).max(1);
+                        publish(&latest, &vec![n; size]);
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                },
+                || {},
+            )
+        });
+        let mut s = TcpStream::connect(("127.0.0.1", f.port)).unwrap();
+        let mut buf = vec![0u8; size];
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            s.read_exact(&mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == buf[0]), "whole frames");
+            seen.push(buf[0]);
+        }
+        stop.store(true, Ordering::Relaxed);
+        drop(s);
+        t.join().unwrap();
+        assert!(seen.windows(2).any(|w| w[1] > w[0]), "new frames come through: {seen:?}");
+        assert!(last_frame("test own grab", size).is_some_and(|f| f[0] != 0));
     }
 
     /// A window of this process (a plain "STATIC" one, white), shown without taking the focus until `stop`.

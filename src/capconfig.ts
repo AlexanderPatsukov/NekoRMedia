@@ -154,6 +154,8 @@ export interface CapSettings {
   audioBitrate: number;
   /** one display alone to a graphics-card encoder, the frames never leaving the card (nothing changes while live) */
   fast: boolean;
+  /** displays grabbed by the app's own capture (Rust Desktop Duplication) instead of ffmpeg's ddagrab */
+  ownCapture: boolean;
   /** the preview's sharpness, 1 (light) … 5 (full size): see `previewOf` */
   preview: number;
   /** global hotkeys, heard while another program is in front */
@@ -260,6 +262,7 @@ export const DEF: Omit<CapSettings, "sources" | "scenes" | "scene"> = {
   bitrate: 6000,
   audioBitrate: 160,
   fast: false,
+  ownCapture: false,
   preview: 2,
   hotkeys: { record: "", stream: "", next: "", scenes: {}, emo: {}, emote: {} },
 };
@@ -306,6 +309,7 @@ export function normalizeSettings(v: any): CapSettings {
     bitrate: num(v.bitrate, base.bitrate),
     audioBitrate: num(v.audioBitrate, base.audioBitrate),
     fast: !!v.fast,
+    ownCapture: !!v.ownCapture,
     preview: Math.max(1, Math.min(5, Math.round(num(v.preview, base.preview)))),
     transition: { kind: v.transition?.kind === "cut" ? "cut" : "fade", ms: Math.max(50, Math.min(5000, num(v.transition?.ms, base.transition.ms))) },
     mic: { ...base.mic, ...v.mic },
@@ -690,7 +694,7 @@ export function buildConfig(s: CapSettings, devices: CapDevices | null, live: { 
   const ids = srcs.map((x) => x.id);
   const slots = slotsOf(s.scenes.map((sc) => sc.layers.filter((l) => isVideo(l) && ids.includes(l.src ?? "")).map((l) => ids.indexOf(l.src!))));
   const anyHud = s.scenes.some((sc) => sc.layers.some(isHud));
-  const hud = anyHud || !s.fast;
+  const hud = anyHud || !s.fast || s.ownCapture;
   const run = sceneRun(sceneOf(s), { sources: ids, slots, hud }, cv.w, cv.h);
   const place: CapPlace = { slots: run.slots, set: 0 };
   const recQ = s.quality === "same" ? null : QUALITY[s.quality];
@@ -717,6 +721,7 @@ export function buildConfig(s: CapSettings, devices: CapDevices | null, live: { 
     previewQuality: pv.q,
     background: s.background,
     fast: s.fast,
+    ownCapture: s.ownCapture,
   };
 }
 

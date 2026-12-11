@@ -2454,7 +2454,10 @@ function pageOf(page: Page, s: CapSettings, keys: Map<DestId, string>, redraw: (
       h("div", { class: "cap-hint" }, t("cap.hk.note")),
     ];
   }
-  return [sec(t("cap.fast"), check(t("cap.fast"), s.fast, (v) => (s.fast = v)), h("div", { class: "cap-hint" }, t("cap.fastNote")))];
+  return [
+    sec(t("cap.ownCapture"), check(t("cap.ownCapture"), s.ownCapture, (v) => (s.ownCapture = v)), h("div", { class: "cap-hint" }, t("cap.ownCaptureNote"))),
+    sec(t("cap.fast"), check(t("cap.fast"), s.fast, (v) => (s.fast = v)), h("div", { class: "cap-hint" }, t("cap.fastNote"))),
+  ];
 }
 
 function destBlock(id: DestId, s: CapSettings, keys: Map<DestId, string>, redraw: () => void) {

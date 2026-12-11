@@ -160,6 +160,8 @@ export interface CaptureConfig {
   background: string;
   /** one display filling the canvas straight to a graphics-card encoder (nothing can change while it runs) */
   fast: boolean;
+  /** displays grabbed by the app's own Desktop Duplication (Rust) instead of an ffmpeg each; turns the fast path off */
+  ownCapture: boolean;
 }
 export interface CapStats {
   frame: number;
