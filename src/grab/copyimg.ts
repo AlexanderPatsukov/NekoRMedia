@@ -23,10 +23,10 @@ async function bytesOf(x: Hit, referrerPolicy: ReferrerPolicy): Promise<Blob> {
 
 let n = 0;
 
-/** Downloads the picture to the cache (grab_fetch, as a download does) and reads it back. */
-async function viaDownloader(x: Hit): Promise<Blob> {
+/** Downloads the file to the cache (grab_fetch, as a download does), at `name` there; its path. */
+async function toCache(x: Hit, name: string): Promise<string> {
   const id = `copy-${Date.now().toString(36)}-${n++}`;
-  const path = `${status!.cacheDir}\\${id}.${extOf(x.url) || "img"}`;
+  const path = `${status!.cacheDir}\\${name}`;
   let stop: (() => void) | null = null;
   const ended = new Promise<{ ok: boolean; error: string }>((resolve) => {
     void onEvent<{ id: string; ok: boolean; error: string }>("grab-end", (e) => {
@@ -41,6 +41,12 @@ async function viaDownloader(x: Hit): Promise<Blob> {
     // the listener may come after the end on a very fast download: dropped a moment later then
     window.setTimeout(() => stop?.(), 0);
   }
+  return path;
+}
+
+/** Downloads the picture to the cache and reads it back. */
+async function viaDownloader(x: Hit): Promise<Blob> {
+  const path = await toCache(x, `copy-${Date.now().toString(36)}-${n++}.${extOf(x.url) || "img"}`);
   const parts: ArrayBuffer[] = [];
   const CHUNK = 32 << 20;
   for (let off = 0; ; off += CHUNK) {
@@ -49,6 +55,30 @@ async function viaDownloader(x: Hit): Promise<Blob> {
     if (b.byteLength < CHUNK) break;
   }
   return new Blob(parts);
+}
+
+/** Whether a result can be copied as a file (a picture, a GIF, a video or a sound file the site serves as is; not a
+ *  page that yt-dlp downloads, which may take minutes). */
+export const canCopyFile = (x: Hit) => isTauri() && !x.viaYtdlp && !x.entries && !!x.url && /^https?:/i.test(x.url);
+
+/** A file name for the clipboard: the result's own name, else its title, with the file's extension. */
+export function clipName(x: Hit): string {
+  const ext = x.ext || extOf(x.url) || (x.kind === "image" ? "jpg" : x.kind === "gif" ? "gif" : x.kind === "video" ? "mp4" : x.kind === "audio" ? "mp3" : "bin");
+  const base = (x.name ? x.name.replace(/\.[a-z0-9]{1,5}$/i, "") : x.title)
+    .replace(/[\\/:*?"<>|\x00-\x1f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .slice(0, 80)
+    .trim()
+    .replace(/[. ]+$/, "");
+  return `${base || "file"}.${ext}`;
+}
+
+/** The file onto the system clipboard, to paste as a file (into a chat, Explorer, an editor): downloaded to the cache
+ *  first, under its own name. */
+export async function copyFile(x: Hit): Promise<void> {
+  if (!status?.cacheDir) throw new Error("no cache folder");
+  const path = await toCache(x, clipName(x));
+  await api.clipboardWriteFiles([path]);
 }
 
 /** The picture onto the system clipboard. */

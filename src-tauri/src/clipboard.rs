@@ -90,6 +90,14 @@ pub fn mark(text: &str) -> anyhow::Result<u32> {
     Ok(seq_num())
 }
 
+/// Puts files on the system clipboard (as Explorer's Copy does), so a chat, Explorer or an editor pastes them.
+pub fn write_files(paths: &[String]) -> anyhow::Result<u32> {
+    anyhow::ensure!(!paths.is_empty() && paths.iter().all(|p| Path::new(p).is_file()), "no such file");
+    let mut cb = arboard::Clipboard::new()?;
+    cb.set().file_list(paths)?;
+    Ok(seq_num())
+}
+
 /// Puts an RGBA image on the system clipboard (Paint's copy), so other apps can paste it.
 pub fn write_image(width: usize, height: usize, rgba: &[u8]) -> anyhow::Result<u32> {
     anyhow::ensure!(rgba.len() == width * height * 4, "image size mismatch");
