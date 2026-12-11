@@ -15,6 +15,7 @@ mod lut;
 mod files;
 mod fonts;
 mod media;
+mod micfx;
 mod model;
 mod raw;
 
@@ -346,6 +347,37 @@ fn write_binary_file(request: tauri::ipc::Request) -> Result<(), String> {
     let enc = request.headers().get("x-path").ok_or("missing x-path header")?.to_str().map_err(err)?;
     let path = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(enc).map_err(err)?).map_err(err)?;
     files::write_bytes(&path, bytes).map_err(err)
+}
+
+/// The microphones, and which have the music-to-microphone effect on.
+#[tauri::command]
+async fn micfx_mics() -> Result<Vec<micfx::Mic>, String> {
+    tauri::async_runtime::spawn_blocking(micfx::mics).await.map_err(err)?
+}
+
+#[tauri::command]
+fn micfx_status() -> micfx::Status {
+    micfx::status()
+}
+
+/// Puts the effect on (or takes it off) a microphone; Windows asks for the administrator's yes.
+#[tauri::command]
+async fn micfx_set(id: String, on: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || micfx::set(&id, on)).await.map_err(err)?
+}
+
+/// The Player's sound for the microphone: stereo f32 frames in the body, the rate in `x-rate`.
+#[tauri::command]
+fn micfx_push(request: tauri::ipc::Request) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("expected a binary body".into()) };
+    let rate: u32 = request.headers().get("x-rate").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(48000);
+    micfx::push(rate, bytes);
+    Ok(())
+}
+
+#[tauri::command]
+fn micfx_gain(gain: f32) {
+    micfx::gain(gain)
 }
 
 #[derive(Clone, Serialize)]
@@ -822,6 +854,10 @@ fn open_url(url: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // the copy Windows started elevated to set up the music-to-microphone effect: does only that
+    if let Some(code) = micfx::elevated() {
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -849,6 +885,11 @@ pub fn run() {
             replace_file,
             find_files,
             write_binary_file,
+            micfx_mics,
+            micfx_status,
+            micfx_set,
+            micfx_push,
+            micfx_gain,
             download_file,
             download_cancel,
             files_exist,

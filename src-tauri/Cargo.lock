@@ -2777,6 +2777,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-micfx"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "nv-raw"
 version = "0.1.0"
 dependencies = [

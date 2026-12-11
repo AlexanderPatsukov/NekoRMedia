@@ -36,7 +36,7 @@ import {
 } from "./lib";
 import { applyTags, coverUrl, loadTagStore, onTags, registerFile, rekeyTags, setFrameSource, tagsPending, wantTags } from "./tagstore";
 import { findLyrics, type Found } from "./lyrics";
-import { eqWired, setEq, wakeEq, wireEq, type EqSettings } from "./sound";
+import { eqWired, setEq, tapSound, wakeEq, wireEq, type EqSettings } from "./sound";
 import { crossedCut, cutsOf, decline, declined, endWithCuts, fmtCut, hashPrefix, nextCutStart, normCuts, rekeyCuts, setCuts, silentEdges, skipTarget, sponsorCuts, sponsorUrl, startAfterCuts, youtubeIdOfPath, type Cut } from "./trim";
 import { openTrim, trimEditing, type TrimHost } from "./trimedit";
 import { Q, downloadedIds, enqueue, ensureYtdlp, getTools, hitSpec, onJobEnd, onJobFile, onJobs, writeArchive, type YtChoice } from "../grab/jobs";
@@ -102,6 +102,9 @@ interface Saved {
   /** seconds two tracks overlap (0 = no crossfade) */
   xfade: number;
   eq: EqSettings;
+  /** music to the microphone: the microphone picked (an endpoint id) and the music's loudness there (1 = as played) */
+  micId: string;
+  micGain: number;
   /** the lyrics column is shown */
   lyricsOn: boolean;
   /** lyrics may be looked up on lrclib.net */
@@ -160,6 +163,8 @@ function load(): Saved {
     ytSite: "youtube",
     xfade: 0,
     eq: { on: false, gains: EQ_PRESETS.flat.slice(), preamp: 0 },
+    micId: "",
+    micGain: 0.7,
     lyricsOn: false,
     lyricsOnline: false,
     autoCut: true,
@@ -606,7 +611,7 @@ async function playPath(path: string | null, at = 0, crossfade = false, raw = fa
     renderBar();
     return;
   }
-  if (S.eq.on && !eqWired() && !corsOff && wireEq(els)) setEq(S.eq);
+  if ((S.eq.on || micOnIds.length) && !eqWired() && !corsOff && wireEq(els)) setEq(S.eq);
   wakeEq();
   if (crossfade && wasPlaying && S.xfade > 0) {
     const from = audio;
@@ -1300,6 +1305,7 @@ function openSound() {
     h("div", { class: "mp-pop-row" }, h("span", { class: "flabel" }, tt("mp.eq.preamp")), pre, preVal),
     h("div", { class: "mp-pop-row sep" }, h("span", { class: "flabel" }, tt("mp.crossfade")), xf, xfVal),
     h("p", { class: "gb-note" }, tt("mp.eqNote")),
+    micSection(),
   );
   soundPop.addEventListener("keydown", (e) => {
     e.stopPropagation();
@@ -1308,6 +1314,144 @@ function openSound() {
   root!.append(soundPop);
   fill();
   document.addEventListener("pointerdown", outside, true);
+}
+
+// ------------------------------------------------------------ music to the microphone
+
+// The Player's sound (after the equalizer) goes into a microphone through an effect Windows runs on it (src-tauri
+// src/micfx.rs). Turning it on or off asks for the administrator's yes and restarts Windows' sound for a moment.
+// Only what the Player itself plays is heard: the YouTube web player is a page of its own.
+/** the microphones the effect is on (from Windows' settings) */
+let micOnIds: string[] = [];
+let micLive = false;
+let micBusy = false;
+let micTapping = false;
+
+function micPush(frames: Float32Array, rate: number) {
+  // silence is not sent: the effect lets the microphone through as it is when nothing comes
+  let any = false;
+  for (let i = 0; i < frames.length; i += 7) if (frames[i] !== 0) { any = true; break; }
+  if (any) void api.micfxPush(frames, rate).catch(() => {});
+}
+
+/** starts or stops the tap to match the effect being on */
+async function micApply() {
+  const want = micOnIds.length > 0;
+  if (want === micTapping) return;
+  if (!want) {
+    micTapping = false;
+    await tapSound(null);
+    return;
+  }
+  if (!eqWired()) {
+    if (corsOff || !wireEq(els)) {
+      toast(tt("mp.mic.noTap"), "error");
+      return;
+    }
+    setEq(S.eq);
+  }
+  wakeEq();
+  micTapping = await tapSound(micPush);
+  if (!micTapping) toast(tt("mp.mic.noTap"), "error");
+}
+
+async function micRefresh() {
+  if (!isTauri()) return;
+  try {
+    const st = await api.micfxStatus();
+    if (!st.supported) return;
+    micOnIds = st.on;
+    micLive = st.live;
+    void api.micfxGain(S.micGain);
+    await micApply();
+  } catch {
+    /* left as it was */
+  }
+}
+
+/** puts the effect on the microphone `id` (and off the others), or off every one; each change asks for the administrator */
+async function micSet(id: string | null) {
+  if (micBusy) return;
+  micBusy = true;
+  try {
+    if (id && !micOnIds.includes(id)) await api.micfxSet(id, true);
+    for (const o of micOnIds) if (o !== id) await api.micfxSet(o, false);
+  } catch (e) {
+    const msg = String(e);
+    toast(msg === "cancelled" ? tt("mp.mic.cancelled") : tt("mp.mic.failed", { e: msg }), "error");
+  } finally {
+    micBusy = false;
+    await micRefresh();
+  }
+}
+
+function micSection(): HTMLElement | null {
+  if (!isTauri() || !/windows/i.test(navigator.userAgent)) return null;
+  const box = h("input", { type: "checkbox", class: "chk" }) as HTMLInputElement;
+  const pick = h("select", { class: "sel sel-sm" }) as HTMLSelectElement;
+  const gain = h("input", { type: "range", min: 0, max: 150, step: 5, "aria-label": tt("mp.mic.volume") }) as HTMLInputElement;
+  const gainVal = h("small", {});
+  const note = h("p", { class: "gb-note" });
+  let mics: { id: string; name: string }[] = [];
+  const chosen = () => (mics.some((m) => m.id === S.micId) ? S.micId : (mics[0]?.id ?? ""));
+  function fill() {
+    const on = micOnIds.length > 0;
+    box.checked = on;
+    box.disabled = pick.disabled = micBusy || !mics.length;
+    pick.replaceChildren(...mics.map((m) => h("option", { value: m.id }, m.name)));
+    pick.value = on ? micOnIds[0] : chosen();
+    gain.value = String(Math.round(S.micGain * 100));
+    gainVal.textContent = `${Math.round(S.micGain * 100)}%`;
+    const name = mics.find((m) => m.id === micOnIds[0])?.name ?? "";
+    note.textContent = micBusy
+      ? tt("mp.mic.busy")
+      : !mics.length
+        ? tt("mp.mic.none")
+        : on
+          ? `${tt(micLive ? "mp.mic.live" : "mp.mic.idle", { name })} ${tt("mp.mic.webNote")}`
+          : tt("mp.mic.note");
+  }
+  box.onchange = () => {
+    const id = box.checked ? chosen() : null;
+    if (id) S.micId = id;
+    save();
+    const run = micSet(id);
+    fill();
+    void run.then(fill);
+  };
+  pick.onchange = () => {
+    S.micId = pick.value;
+    save();
+    if (micOnIds.length) {
+      const run = micSet(pick.value);
+      fill();
+      void run.then(fill);
+    }
+  };
+  gain.addEventListener("input", () => {
+    S.micGain = Number(gain.value) / 100;
+    void api.micfxGain(S.micGain).catch(() => {});
+    save();
+    fill();
+  });
+  const sec = h(
+    "div",
+    { class: "mp-mic" },
+    h("div", { class: "mp-pop-row sep" }, h("label", { class: "cap-chk" }, box, h("b", {}, tt("mp.mic"))), h("span", { class: "grow" }), pick),
+    h("div", { class: "mp-pop-row" }, h("span", { class: "flabel" }, tt("mp.mic.volume")), gain, gainVal),
+    note,
+  );
+  fill();
+  void Promise.all([api.micfxMics().catch(() => []), micRefresh()]).then(([list]) => {
+    mics = list;
+    fill();
+  });
+  // the "listening now" line follows while the window is open
+  const timer = window.setInterval(() => {
+    if (!sec.isConnected) return clearInterval(timer);
+    if (!micBusy) void micRefresh().then(fill);
+  }, 2000);
+  return sec;
 }
 
 // ------------------------------------------------------------ YouTube and SoundCloud into the library
@@ -4410,6 +4554,8 @@ export function buildMusic(): HTMLElement {
   renderList();
   renderLyrics();
   renderStage();
+  // music to the microphone left on: the music goes there again
+  void micRefresh();
   return root;
 }
 
