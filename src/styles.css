@@ -1648,7 +1648,7 @@ button.gb-check { padding: 0; cursor: default; }
 .gb-vnav .ic { width: 24px; height: 24px; }
 .gb-vstage { position: relative; flex: 1; min-width: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; padding: 12px; color: var(--text-3); }
 .gb-vstage > * { grid-area: 1 / 1; }
-.gb-vmedia { max-width: 100%; max-height: 100%; object-fit: contain; }
+.gb-vmedia { position: relative; z-index: 1; max-width: 100%; max-height: 100%; object-fit: contain; }
 .gb-vmedia.small { min-width: min(480px, 100%); }
 .gb-vbar .btn[hidden] { display: none; }
 /* YouTube's or SoundCloud's own player */

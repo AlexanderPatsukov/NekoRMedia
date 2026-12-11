@@ -1220,6 +1220,12 @@ function openView(x: Hit) {
     // a big picture comes slowly: its thumbnail shows under it meanwhile
     const low = v.type === "image" && y.thumb && y.thumb !== v.src ? [h("img", { class: "gb-vlow", src: y.thumb, alt: "", referrerpolicy: refOf(y), draggable: false })] : [];
     stage.replaceChildren(...low, media);
+    // once the big picture is in, its blurred thumbnail goes, or it shows through and around it
+    if (low.length && media instanceof HTMLImageElement) {
+      const drop = () => low[0].remove();
+      if (media.complete && media.naturalWidth) drop();
+      else media.addEventListener("load", drop, { once: true });
+    }
     title.textContent = y.title;
     meta.textContent = [ORIGIN_NAME[hitOrigin(y)] ?? "", metaOf(y), wasDownloaded(y.url) ? tt("gb.got") : ""].filter(Boolean).join(" · ");
     count.textContent = `${i + 1} / ${list.length}`;
