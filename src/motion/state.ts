@@ -4,7 +4,7 @@ import type { Project } from "../model";
 import { S, emit } from "../store";
 import type { Comp, Layer } from "./model";
 
-export type Tool = "select" | "hand" | "pen" | "rect" | "ellipse" | "star" | "polygon" | "text" | "anchor";
+export type Tool = "select" | "hand" | "pen" | "rect" | "ellipse" | "star" | "polygon" | "text" | "anchor" | "roto";
 
 export interface KeyRef {
   layer: string;

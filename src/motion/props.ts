@@ -38,6 +38,7 @@ import {
   type TextBasis,
 } from "./model";
 import { naturalOf } from "./render";
+import { rotoRows, trackerSection } from "./trackui";
 import { layerBox } from "./viewer";
 import { M, changed, comp, compById, edit, onChange, primary } from "./state";
 
@@ -84,6 +85,7 @@ function render() {
   if (l.kind === "camera" || l.kind === "light") return;
   if (l.kind !== "adjust") root.append(section3D(c, l));
   if (l.kind === "text" && l.text) root.append(textAnimSection(c, l), textPathSection(c, l));
+  if (l.kind === "footage") root.append(trackerSection(c, l));
   root.append(masksSection(c, l), effectsSection(c, l));
 }
 
@@ -527,7 +529,7 @@ function masksSection(c: Comp, l: Layer): HTMLElement {
       ),
     ),
   );
-  return sec(t("mo.masks"), h("div", { class: "mo-items" }, ...rows), add, h("p", { class: "mo-hint" }, t("mo.maskHint")));
+  return sec(t("mo.masks"), h("div", { class: "mo-items" }, ...rows), add, h("p", { class: "mo-hint" }, t("mo.maskHint")), ...rotoRows(c, l));
 }
 
 function effectsSection(c: Comp, l: Layer): HTMLElement {

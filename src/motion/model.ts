@@ -53,6 +53,43 @@ export interface Mask {
   color: string;
 }
 
+/** What a tracker follows: one point (position), two (and so turn and scale), or four (a perspective corner pin). */
+export type TrackType = "position" | "rotscale" | "perspective";
+export const TRACK_TYPES: TrackType[] = ["position", "rotscale", "perspective"];
+
+/** A track point, as After Effects shows it: a feature box, a search box around it and an attach point. */
+export interface TrackPoint {
+  id: string;
+  name: string;
+  /** half the feature box's width and height, layer px */
+  feature: [number, number];
+  /** how far beyond the feature box to look for it in the next frame, layer px */
+  search: [number, number];
+  /** where the target goes, from the feature's centre, layer px */
+  attach: [number, number];
+  /** the feature's centre in the layer's own pixels; a key each tracked frame */
+  center: Prop;
+  /** how alike each tracked frame was to the feature (0..1), by key id */
+  conf?: Record<string, number>;
+}
+
+/** A motion tracker on a footage layer (After Effects' Tracker panel): its points and what Apply moves. */
+export interface Tracker {
+  id: string;
+  name: string;
+  type: TrackType;
+  points: TrackPoint[];
+  /** the layer Apply moves or corner-pins (absent: none chosen yet) */
+  target?: string;
+  /** Apply holds the tracked layer still instead of moving another one */
+  stabilize?: boolean;
+  /** two points: whether Apply sets rotation and scale too (absent: it does) */
+  noRot?: boolean;
+  noScale?: boolean;
+  /** the feature is taken again on every frame, following slow changes (otherwise only when the match is weak) */
+  adapt?: boolean;
+}
+
 export interface ShapeItem {
   id: string;
   name: string;
@@ -138,6 +175,8 @@ export interface Layer {
   dof?: boolean;
   /** keyable values of cameras (CAM_DEFS), lights (LIGHT_DEFS) and 3D layers' materials (MAT_DEFS) */
   x3?: Record<string, Prop>;
+  /** footage: motion trackers and stabilisers */
+  trackers?: Tracker[];
 }
 
 /** What a text animator's range counts in. */
@@ -269,6 +308,37 @@ export function set3D(l: Layer, on: boolean) {
     delete l.noShadows;
     delete l.noLights;
   }
+}
+
+/**
+ * A new tracker centred on `at` (layer pixels), its boxes sized for a layer `nat` big: one point, two side by side,
+ * or four at the corners of a rectangle.
+ */
+export function newTracker(type: TrackType, at: [number, number], nat: [number, number], n: number, stabilize = false): Tracker {
+  const f = Math.max(8, Math.round(Math.min(nat[0], nat[1]) / 40));
+  const dx = Math.round(nat[0] / 8),
+    dy = Math.round(nat[1] / 8);
+  const spots: [number, number][] =
+    type === "position"
+      ? [at]
+      : type === "rotscale"
+        ? [
+            [at[0] - dx, at[1]],
+            [at[0] + dx, at[1]],
+          ]
+        : [
+            [at[0] - dx, at[1] - dy],
+            [at[0] + dx, at[1] - dy],
+            [at[0] - dx, at[1] + dy],
+            [at[0] + dx, at[1] + dy],
+          ];
+  return {
+    id: uid("tk"),
+    name: `${stabilize ? "Stabilizer" : "Tracker"} ${n}`,
+    type,
+    stabilize: stabilize || undefined,
+    points: spots.map((p, i) => ({ id: uid("tp"), name: `Track Point ${i + 1}`, feature: [f, f], search: [f * 2, f * 2], attach: [0, 0], center: prop(p) })),
+  };
 }
 
 export function newMask(path: PathData, n: number): Mask {

@@ -156,6 +156,17 @@ export async function prepare(c: Comp, t: number, maxW: number, chain = "", dept
   await Promise.all(jobs);
 }
 
+/**
+ * A footage layer's own picture at composition time `t`, at most `maxW` pixels wide, for the tracker and the Roto
+ * Brush: read from a player of its own, so the viewer's frames are left alone. Null when the layer has no picture.
+ */
+export async function footageFrame(c: Comp, l: Layer, t: number, maxW: number): Promise<HTMLCanvasElement | null> {
+  const m = mediaOf(l);
+  const src = m ? sourceOf(`analyse:${l.id}`, m) : null;
+  if (!m || !src) return null;
+  return src.frame(footTime(l, m, t, c), maxW, document.createElement("canvas")).catch(() => null);
+}
+
 /** Whether every footage frame needed at `t` has arrived (the viewer asks again until it has). */
 export function framesReady(c: Comp, t: number, maxW: number, chain = "", depth = 0): boolean {
   for (const l of c.layers) {
