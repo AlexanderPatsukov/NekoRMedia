@@ -14,7 +14,9 @@ import { pickColor } from "./monitor";
 import { pause } from "./player";
 import { S, commit, edit, emit, on, primaryClip, setTime, snapshot } from "./store";
 import { natural } from "./transform";
-import { field, h, icon, iconButton, scrub, select, showMenu, timecode } from "./ui";
+import { ANIMS } from "./anims";
+import { deleteUserPreset, presetLabel, presetsFor, saveUserPreset, type Preset } from "./presets";
+import { dialog, field, h, icon, iconButton, scrub, select, showMenu, timecode, toast, type MenuItem } from "./ui";
 
 let host: HTMLElement;
 let list: HTMLElement;
@@ -30,6 +32,8 @@ interface PropRef {
   defaults(): number[];
 }
 const rowEls = new Map<string, { row: HTMLElement; ref: PropRef }>();
+/** the rows that show an effect's range (the lane draws it there, and it can be dragged) */
+const rangeRows = new Map<HTMLElement, Effect>();
 
 export function buildEffects(el: HTMLElement) {
   host = el;
@@ -70,7 +74,7 @@ function sig(c: Clip | undefined): string {
     Object.entries(props)
       .map(([k, p]) => `${k}:${p?.anim ? p.keys.map((x) => x.id).join(",") : "-"}`)
       .join("|");
-  const fx = (c.fx ?? []).map((e) => `${e.id}:${e.on}:${animSig(e.params)}`).join(";");
+  const fx = (c.fx ?? []).map((e) => `${e.id}:${e.on}:${e.range ? "r" : ""}:${animSig(e.params)}`).join(";");
   return `${c.id}/${c.kind}/${c.uniformScale}/${animSig(c.props)}/${c.text ? "t" : ""}/${fx}`;
 }
 
@@ -85,6 +89,7 @@ function render() {
   signature = s;
   updaters = [];
   rowEls.clear();
+  rangeRows.clear();
   list.replaceChildren();
   if (s.startsWith("tx/")) {
     transitionSection();
@@ -106,7 +111,7 @@ function render() {
     ),
   );
   if (c.kind !== "audio") {
-    section(t("fx.motion"), () => resetMotion(c));
+    section(t("fx.motion"), () => resetMotion(c), [presetButton(c, "motion")]);
     transformRow(c, "position", "prop.position");
     transformRow(c, "scale", "prop.scale");
     if (c.uniformScale === false) transformRow(c, "scaleWidth", "prop.scaleWidth");
@@ -186,6 +191,98 @@ export function applyEffect(c: Clip, type: string, values?: Record<string, numbe
     } else if (!existing) c.fx.push(newEffect(type, values));
   });
   emit("selection");
+}
+
+/** Applies a preset to a clip: its values on the effect (added when missing), or its animation. */
+export function applyPreset(c: Clip, p: Preset) {
+  if (p.anim) {
+    const a = ANIMS.find((x) => x.id === p.anim);
+    if (!a || c.kind === "audio") return;
+    edit(() => a.apply(c));
+    emit("selection");
+  } else if (p.values) applyEffect(c, p.type, p.values);
+}
+
+/** The current values of an effect's parameters (at the playhead), as a preset would store them. */
+function valuesNow(c: Clip, e: Effect): Record<string, number[]> {
+  const local = clipLocal(c, S.time);
+  return Object.fromEntries(Object.entries(e.params).map(([k, p]) => [k, evalProp(p, local).slice()]));
+}
+
+/** The presets menu of an effect (or of the clip's motion): built-in, the user's own, save and delete. */
+function presetButton(c: Clip, type: string, e?: Effect): HTMLElement {
+  const b = iconButton("star", t("fx.presets"), () => {
+    const r = b.getBoundingClientRect();
+    const list = presetsFor(type);
+    const items: MenuItem[] = list.map((p) => ({ label: presetLabel(p), hint: p.user ? t("fx.preset.mine") : undefined, run: () => applyPreset(c, p) }));
+    if (!items.length) items.push({ label: t("fx.preset.none"), disabled: true });
+    if (e) {
+      items.push({ sep: true }, { label: t("fx.preset.save"), run: () => savePresetDialog(type, valuesNow(c, e)) });
+      const mine = list.filter((p) => p.user);
+      if (mine.length) items.push({ label: t("fx.preset.delete"), sub: () => mine.map((p) => ({ label: presetLabel(p), run: () => (deleteUserPreset(p.id), toast(t("fx.preset.deleted"))) })) });
+    }
+    showMenu(r.left, r.bottom + 2, items);
+  });
+  return b;
+}
+
+function savePresetDialog(type: string, values: Record<string, number[]>) {
+  const name = h("input", { class: "inp", type: "text", placeholder: t("fx.preset.name") }) as HTMLInputElement;
+  const save = () => {
+    const n = name.value.trim();
+    if (!n) return;
+    saveUserPreset(type, n, values);
+    toast(t("fx.preset.saved"));
+    d.close();
+  };
+  name.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Enter") save();
+  });
+  const ok = h("button", { class: "btn btn-primary", onclick: save }, t("dlg.ok"));
+  const d = dialog(t("fx.preset.save"), field(t("fx.preset.name"), name), [h("button", { class: "btn", onclick: () => d.close() }, t("dlg.cancel")), ok]);
+  setTimeout(() => name.focus(), 0);
+}
+
+// ------------------------------------------------------------ part of the clip
+
+/** A first range for an effect: the sequence's In/Out on this clip, else 2 s from the playhead, else its middle. */
+function defaultRange(c: Clip): [number, number] {
+  const end = clipEnd(c);
+  const io = S.project.inPoint,
+    oo = S.project.outPoint;
+  if (io != null && oo != null && oo > io && io < end && oo > c.start) return [clipLocal(c, Math.max(io, c.start)), clipLocal(c, Math.min(oo, end))];
+  if (S.time >= c.start && S.time < end) {
+    const a = Math.min(S.time, end - Math.min(2, c.dur));
+    return [clipLocal(c, a), clipLocal(c, Math.min(end, a + 2))];
+  }
+  return [clipLocal(c, c.start + c.dur / 3), clipLocal(c, c.start + (c.dur * 2) / 3)];
+}
+
+/** The row with an effect's range: start and end (seconds from the clip's start) and buttons to set them. */
+function rangeRow(c: Clip, e: Effect) {
+  const fps = S.project.seq.fps;
+  const head = () => clipLocal(c, c.start);
+  const minLen = 1 / fps;
+  const set = (i: 0 | 1, local: number) => {
+    if (!e.range) return;
+    if (i === 0) e.range[0] = Math.max(head(), Math.min(local, e.range[1] - minLen));
+    else e.range[1] = Math.min(head() + c.dur, Math.max(local, e.range[0] + minLen));
+  };
+  const o = { step: 0.01, decimals: 2, min: 0, max: c.dur, unit: " s" };
+  const from = scrubFor(() => (e.range?.[0] ?? 0) - head(), (v) => set(0, head() + v), o);
+  const to = scrubFor(() => (e.range?.[1] ?? 0) - head(), (v) => set(1, head() + v), o);
+  const atHead = (i: 0 | 1) => edit(() => set(i, clipLocal(c, Math.min(clipEnd(c), Math.max(c.start, S.time)))));
+  const row = h(
+    "div",
+    { class: "fx-row fx-range" },
+    h("span", { class: "stopwatch-sp" }),
+    h("span", { class: "fx-name", title: t("fx.range.hint") }, t("fx.range")),
+    h("div", { class: "fx-vals" }, from, h("span", { class: "fx-range-dash" }, "–"), to),
+    h("div", { class: "kf-nav" }, iconButton("toStart", t("fx.range.start"), () => atHead(0), "ibtn-xs"), iconButton("toEnd", t("fx.range.end"), () => atHead(1), "ibtn-xs")),
+  );
+  rangeRows.set(row, e);
+  list.append(row);
 }
 
 /** Speed change keeps the clip's source range, like Premiere's Speed/Duration. */
@@ -340,7 +437,8 @@ function effectSection(c: Clip, e: Effect) {
   if (!d) return;
   const eye = iconButton(e.on ? "eye" : "eyeOff", t("fx.toggle"), () => edit(() => (e.on = !e.on)), e.on ? "" : "off");
   const del = iconButton("trash", t("fx.remove"), () => edit(() => (c.fx = (c.fx ?? []).filter((x) => x !== e))));
-  const extra = [eye, del];
+  const part = iconButton("trim", e.range ? t("fx.range.off") : t("fx.range.on"), () => edit(() => (e.range ? delete e.range : (e.range = defaultRange(c)))), e.range ? "on" : "");
+  const extra = [presetButton(c, e.type, e), part, eye, del];
   if (e.type === "chromakey") {
     extra.unshift(
       iconButton("pipette", t("fx.pipette"), () => {
@@ -362,6 +460,7 @@ function effectSection(c: Clip, e: Effect) {
   section(fxLabel(e.type), () => edit(() => Object.assign(e, { params: newEffect(e.type).params })), extra);
   const hint = getLang() === "ru" ? d.hintRu : d.hint;
   if (hint) list.append(h("div", { class: "fx-hint" }, hint));
+  if (e.range) rangeRow(c, e);
   if (REPAIR_FX.includes(e.type)) {
     // the copy with the repair effects is made in the background; the clip plays the original until then
     const note = h("div", { class: "fx-hint" });
@@ -669,6 +768,24 @@ function drawLane() {
     ctx.stroke();
     for (const k of p.keys) drawShape(ctx, g.x(localToTimeline(c, k.t)), cy, k, S.selKeys.some((s) => s.keyId === k.id));
   }
+  // effects on a part of the clip: the part on the range row, the rest of its rows shaded
+  for (const [row, e] of rangeRows) {
+    if (!e.range || !row.isConnected) continue;
+    const x0 = g.x(localToTimeline(c, e.range[0])),
+      x1 = g.x(localToTimeline(c, e.range[1]));
+    ctx.fillStyle = "rgba(0, 0, 0, 0.35)";
+    for (const [id, r] of rowEls) {
+      if (!id.startsWith(`fx:${e.id}:`)) continue;
+      ctx.fillRect(LANE_PAD, r.row.offsetTop, Math.max(0, x0 - LANE_PAD), r.row.offsetHeight);
+      ctx.fillRect(x1, r.row.offsetTop, Math.max(0, w - LANE_PAD - x1), r.row.offsetHeight);
+    }
+    const cy = row.offsetTop + row.offsetHeight / 2;
+    ctx.fillStyle = "rgba(45, 140, 235, 0.35)";
+    ctx.fillRect(x0, cy - 6, Math.max(1, x1 - x0), 12);
+    ctx.fillStyle = "#2d8ceb";
+    ctx.fillRect(x0 - 1, cy - 8, 3, 16);
+    ctx.fillRect(x1 - 2, cy - 8, 3, 16);
+  }
   const px = Math.round(g.x(S.time)) + 0.5;
   if (px >= 0 && px <= w) {
     ctx.strokeStyle = "#2d8ceb";
@@ -686,6 +803,51 @@ function drawLane() {
     ctx.closePath();
     ctx.fill();
   }
+}
+
+/** Drags an effect's range on its lane row: an edge, or the whole part. False when the press is not on one. */
+function rangeDrag(ev: PointerEvent, c: Clip, x: number, y: number): boolean {
+  const g = laneGeom(c);
+  for (const [row, e] of rangeRows) {
+    const range = e.range;
+    if (!range || y < row.offsetTop || y > row.offsetTop + row.offsetHeight) continue;
+    const x0 = g.x(localToTimeline(c, range[0])),
+      x1 = g.x(localToTimeline(c, range[1]));
+    const mode = Math.abs(x - x0) <= 6 ? 0 : Math.abs(x - x1) <= 6 ? 1 : x > x0 && x < x1 ? 2 : -1;
+    if (mode < 0) return false;
+    lane.setPointerCapture(ev.pointerId);
+    const before = snapshot();
+    const fps = S.project.seq.fps;
+    const head = clipLocal(c, c.start),
+      tail = head + c.dur;
+    const [a0, b0] = range;
+    const r = lane.getBoundingClientRect();
+    const move = (m: PointerEvent) => {
+      let d = ((m.clientX - r.left - x) / Math.max(1, g.w - LANE_PAD * 2)) * c.dur;
+      // snaps to the playhead
+      const ph = clipLocal(c, S.time);
+      const edge = mode === 1 ? b0 : a0;
+      if (Math.abs((edge + d - ph) * ((g.w - LANE_PAD * 2) / c.dur)) < 6) d = ph - edge;
+      const q = (v: number) => Math.round(v * fps) / fps;
+      if (mode === 0) range[0] = Math.max(head, Math.min(q(a0 + d), range[1] - 1 / fps));
+      else if (mode === 1) range[1] = Math.min(tail, Math.max(q(b0 + d), range[0] + 1 / fps));
+      else {
+        d = Math.max(head - a0, Math.min(tail - b0, d));
+        range[0] = q(a0 + d);
+        range[1] = q(b0 + d);
+      }
+      emit("project");
+    };
+    const up = () => {
+      lane.removeEventListener("pointermove", move);
+      lane.removeEventListener("pointerup", up);
+      commit(before);
+    };
+    lane.addEventListener("pointermove", move);
+    lane.addEventListener("pointerup", up);
+    return true;
+  }
+  return false;
 }
 
 /** Prop of a clip by row id ("position" or "fx:<effectId>:<param>"). */
@@ -715,8 +877,9 @@ function onLaneDown(e: PointerEvent) {
   const r = lane.getBoundingClientRect();
   const x = e.clientX - r.left,
     y = e.clientY - r.top;
-  const hit = keyAtPoint(c, x, y);
   const g = laneGeom(c);
+  if (rangeDrag(e, c, x, y)) return;
+  const hit = keyAtPoint(c, x, y);
   lane.setPointerCapture(e.pointerId);
   if (!hit) {
     S.selKeys = [];

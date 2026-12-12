@@ -3,6 +3,9 @@
 // filters and before its volume. Twin of src-tauri/src/audiodsp.rs, line for line: the export runs the same code on
 // the same samples, so what is heard here is what gets exported. Keep the two in step.
 // Stages always run in this order: gate, distortion, chorus, flanger, phaser, echo, reverb, width, limiter.
+// A stage whose effect has a range is fed the sound only inside it (faded over 10 ms, RANGE_RAMP) and the rest passes
+// by it, so an echo rings out after the range: the export does this to the sample, the preview when the player tells
+// the worklet (each frame) that the clip went in or out of the range.
 
 /** the effect types this worklet runs */
 export const DSP_TYPES = ["gate", "distortion", "chorus", "flanger", "phaser", "echo", "reverb", "width", "limiter"];
@@ -199,21 +202,29 @@ class NvDsp extends AudioWorkletProcessor {
     this.stages = [];
     this.keys = {};
     this.f = [0, 0];
+    this.on = {};
+    // the share of a stage's input that goes through it moves this much per sample (10 ms from none to all)
+    this.ramp = 1 / (0.01 * sampleRate);
     // a stage keeps its state (an echo's tail) unless its own settings changed
     this.port.onmessage = (e) => {
-      const cfg = e.data || {};
-      const old = {};
-      for (const s of this.stages) old[s.type] = s;
-      this.stages = [];
-      const keys = {};
-      for (const type of ORDER) {
-        const p = cfg[type];
-        if (!p) continue;
-        const key = JSON.stringify(p);
-        keys[type] = key;
-        this.stages.push(old[type] && this.keys[type] === key ? old[type] : { type, fx: MAKE[type](sampleRate, p) });
+      const msg = e.data || {};
+      if (msg.on) this.on = msg.on;
+      if (msg.cfg) {
+        const cfg = msg.cfg;
+        const old = {};
+        for (const s of this.stages) old[s.type] = s;
+        this.stages = [];
+        const keys = {};
+        for (const type of ORDER) {
+          const p = cfg[type];
+          if (!p) continue;
+          const key = JSON.stringify(p);
+          keys[type] = key;
+          const want = this.on[type] ?? 1;
+          this.stages.push(old[type] && this.keys[type] === key ? old[type] : { type, fx: MAKE[type](sampleRate, p), m: want });
+        }
+        this.keys = keys;
       }
-      this.keys = keys;
     };
   }
   process(inputs, outputs) {
@@ -225,7 +236,21 @@ class NvDsp extends AudioWorkletProcessor {
     for (let i = 0; i < n; i++) {
       f[0] = l ? l[i] : 0;
       f[1] = r ? r[i] : 0;
-      for (const s of this.stages) s.fx.run(f);
+      for (const s of this.stages) {
+        const want = this.on[s.type] ?? 1;
+        if (s.m !== want) s.m = want > s.m ? Math.min(want, s.m + this.ramp) : Math.max(want, s.m - this.ramp);
+        if (s.m >= 1) {
+          s.fx.run(f);
+          continue;
+        }
+        // part of the sound through the stage, the rest past it
+        const dl = f[0] * (1 - s.m), dr = f[1] * (1 - s.m);
+        f[0] *= s.m;
+        f[1] *= s.m;
+        s.fx.run(f);
+        f[0] += dl;
+        f[1] += dr;
+      }
       out[0][i] = f[0];
       if (out[1]) out[1][i] = f[1];
     }

@@ -116,6 +116,26 @@ pub struct Effect {
     /// non-numeric settings, e.g. {"path": "...cube"} for a LUT
     #[serde(default)]
     pub data: HashMap<String, String>,
+    /// works only on this part of the clip: [from, to) in clip-local seconds (`Clip::local`); None = the whole clip
+    #[serde(default)]
+    pub range: Option<[f64; 2]>,
+}
+
+/// how long an effect with a range takes to come in and go out (seconds), so sound does not click
+pub const RANGE_RAMP: f64 = 0.01;
+
+impl Effect {
+    /// on at clip-local time `local` (a video effect switches on the frame; twin of fxActive in src/fx.ts)
+    pub fn active(&self, local: f64) -> bool {
+        self.on && self.range.is_none_or(|[a, b]| local >= a && local < b)
+    }
+    /// 0..1: how much of the effect is heard at `local` (a short ramp at the range's edges; twin of fxMix)
+    pub fn mix(&self, local: f64) -> f64 {
+        match self.range {
+            None => 1.0,
+            Some([a, b]) => ((local - a) / RANGE_RAMP + 0.5).clamp(0.0, 1.0) * ((b - local) / RANGE_RAMP + 0.5).clamp(0.0, 1.0),
+        }
+    }
 }
 fn yes() -> bool {
     true

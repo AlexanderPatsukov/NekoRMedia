@@ -1,8 +1,9 @@
-// Effects library: video effects, colour looks, animation presets, transitions, audio fades.
-// Drag an item onto a clip (or onto a cut, for transitions) or double-click to apply to the selection.
-import { ANIMS } from "./anims";
-import { DEFAULT_TRANSITION, FX, LOOKS, TRANSITIONS } from "./fx";
-import { applyEffect } from "./effects";
+// Effects library: video effects, the clip's motion, audio effects and fades, transitions. An effect's presets (colour
+// looks, reveals, animations, saved settings) sit under it. Drag an item onto a clip (or onto a cut, for transitions)
+// or double-click to apply to the selection.
+import { AUDIO_FX, DEFAULT_TRANSITION, FX, TRANSITIONS, type FxDef } from "./fx";
+import { applyEffect, applyPreset } from "./effects";
+import { presetById, presetLabel, presetsFor } from "./presets";
 import { getLang, t } from "./i18n";
 import type { Clip, Transition } from "./model";
 import { clipEnd, uid } from "./model";
@@ -11,21 +12,31 @@ import { libraryDrop, libraryHover, libraryLeave, timelineRect } from "./timelin
 import { neighbor } from "./tools";
 import { h, icon, toast, type IconName } from "./ui";
 
-export type LibKind = "fx" | "look" | "anim" | "tx" | "fade";
+/** fx: an effect; preset: one of its presets; motion: the clip's motion (holds its animation presets); tx; fade */
+export type LibKind = "fx" | "preset" | "motion" | "tx" | "fade";
 export interface LibItem {
   kind: LibKind;
   id: string;
   label: string;
   icon: IconName;
+  /** works on audio clips (a video clip's linked audio when dropped on it) */
+  audio?: boolean;
+  /** presets under it */
+  children?: LibItem[];
 }
 
 const ru = () => getLang() === "ru";
 
+/** an effect with its presets under it */
+function fxItem(d: FxDef, audio: boolean): LibItem {
+  const children = presetsFor(d.type).map<LibItem>((p) => ({ kind: "preset", id: p.id, label: presetLabel(p), icon: p.anim ? "wand" : p.user ? "star" : "palette", audio }));
+  return { kind: "fx", id: d.type, label: ru() ? d.labelRu : d.label, icon: d.icon as IconName, audio, children };
+}
+
 function items(): { folder: string; list: LibItem[] }[] {
+  const motion = presetsFor("motion").map<LibItem>((p) => ({ kind: "preset", id: p.id, label: presetLabel(p), icon: "wand" }));
   return [
-    { folder: t("lib.video"), list: FX.map((d) => ({ kind: "fx", id: d.type, label: ru() ? d.labelRu : d.label, icon: d.icon as IconName })) },
-    { folder: t("lib.looks"), list: LOOKS.map((l) => ({ kind: "look", id: l.id, label: ru() ? l.labelRu : l.label, icon: "palette" })) },
-    { folder: t("lib.anims"), list: ANIMS.map((a) => ({ kind: "anim", id: a.id, label: ru() ? a.labelRu : a.label, icon: "wand" })) },
+    { folder: t("lib.video"), list: [{ kind: "motion", id: "motion", label: t("lib.motion"), icon: "move", children: motion }, ...FX.map((d) => fxItem(d, false))] },
     { folder: t("lib.transitions"), list: TRANSITIONS.map((x) => ({ kind: "tx", id: x.kind, label: ru() ? x.labelRu : x.label, icon: "transition" })) },
     {
       folder: t("lib.audio"),
@@ -33,6 +44,7 @@ function items(): { folder: string; list: LibItem[] }[] {
         { kind: "fade", id: "in", label: t("lib.fadeIn"), icon: "volume" },
         { kind: "fade", id: "out", label: t("lib.fadeOut"), icon: "volume" },
         { kind: "fade", id: "both", label: t("lib.fadeBoth"), icon: "volume" },
+        ...AUDIO_FX.map((d) => fxItem(d, true)),
       ],
     },
   ];
@@ -41,6 +53,8 @@ function items(): { folder: string; list: LibItem[] }[] {
 let listEl: HTMLElement;
 let query = "";
 const collapsed = new Set<string>();
+/** items whose presets are shown */
+const expanded = new Set<string>();
 
 export function buildLibrary(host: HTMLElement) {
   const search = h("input", { class: "bin-search", type: "search", placeholder: t("bin.search"), "aria-label": t("bin.search") }) as HTMLInputElement;
@@ -60,8 +74,9 @@ export function buildLibrary(host: HTMLElement) {
 
 function render() {
   listEl.replaceChildren();
+  const hit = (i: LibItem) => i.label.toLowerCase().includes(query);
   for (const f of items()) {
-    const list = f.list.filter((i) => !query || i.label.toLowerCase().includes(query));
+    const list = f.list.filter((i) => !query || hit(i) || i.children?.some(hit));
     if (!list.length) continue;
     const open = query !== "" || !collapsed.has(f.folder);
     const head = h(
@@ -74,15 +89,29 @@ function render() {
     listEl.append(head);
     if (!open) continue;
     for (const it of list) {
-      const el = h("div", { class: "lib-item", tabindex: 0, title: t("lib.itemHint") }, icon(it.icon, 14), h("span", {}, it.label));
-      el.addEventListener("pointerdown", (e) => onItemDown(e, it));
-      el.addEventListener("dblclick", () => applyToSelection(it));
-      el.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") applyToSelection(it);
-      });
-      listEl.append(el);
+      const key = `${it.kind}:${it.id}`;
+      // a search that matches a preset shows it under its effect
+      const subs = it.children?.filter((c) => !query || hit(c) || hit(it)) ?? [];
+      const showSubs = subs.length > 0 && (expanded.has(key) || (query !== "" && it.children!.some(hit)));
+      const toggle = () => (expanded.has(key) ? expanded.delete(key) : expanded.add(key), render());
+      const chev = it.children?.length
+        ? h("span", { class: "lib-chev", title: t("fx.presets"), onpointerdown: (e: PointerEvent) => e.stopPropagation(), onclick: toggle }, icon(showSubs ? "chevronDown" : "chevronRight", 12))
+        : null;
+      listEl.append(itemEl(it, chev, it.kind === "motion" ? toggle : undefined));
+      if (showSubs) for (const c of subs) listEl.append(itemEl(c, null, undefined, true));
     }
   }
+}
+
+function itemEl(it: LibItem, chev: HTMLElement | null, open?: () => void, sub = false): HTMLElement {
+  const el = h("div", { class: `lib-item${sub ? " lib-sub" : ""}`, tabindex: 0, title: open ? "" : t("lib.itemHint") }, chev, icon(it.icon, 14), h("span", {}, it.label));
+  // the motion folder applies nothing itself: it opens
+  if (!open) el.addEventListener("pointerdown", (e) => onItemDown(e, it));
+  el.addEventListener("dblclick", () => (open ? open() : applyToSelection(it)));
+  el.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") open ? open() : applyToSelection(it);
+  });
+  return el;
 }
 
 function onItemDown(e: PointerEvent, it: LibItem) {
@@ -123,14 +152,15 @@ function onItemDown(e: PointerEvent, it: LibItem) {
 
 /** Applies a non-transition item to clips. */
 export function applyToClips(it: LibItem, clips: Clip[]) {
-  const visual = clips.filter((c) => c.kind !== "audio" && !trackById(c.trackId)?.locked);
-  if (it.kind === "fx") visual.forEach((c) => applyEffect(c, it.id));
-  else if (it.kind === "look") {
-    const look = LOOKS.find((l) => l.id === it.id)!;
-    visual.forEach((c) => applyEffect(c, "color", look.values));
-  } else if (it.kind === "anim") {
-    const a = ANIMS.find((x) => x.id === it.id)!;
-    edit(() => visual.forEach((c) => a.apply(c)));
+  const unlocked = (c: Clip) => !trackById(c.trackId)?.locked;
+  // an audio effect dropped on a video clip goes on its linked audio
+  const targets = it.audio
+    ? [...new Set(clips.flatMap((c) => (c.kind === "audio" ? [c] : linkedOf(c).filter((x) => x.kind === "audio"))))].filter(unlocked)
+    : clips.filter((c) => c.kind !== "audio" && unlocked(c));
+  if (it.kind === "fx") targets.forEach((c) => applyEffect(c, it.id));
+  else if (it.kind === "preset") {
+    const p = presetById(it.id);
+    if (p) targets.forEach((c) => applyPreset(c, p));
   } else if (it.kind === "fade") {
     edit(() => {
       for (const c of clips) {

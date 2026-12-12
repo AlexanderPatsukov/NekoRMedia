@@ -184,7 +184,7 @@ function syncClips(p: Project, t: number, key: string, rate: number, onV: boolea
       const tr = p.tracks.find((x) => x.id === c.trackId);
       const vol = dbToGain(propAt(c, "volume", t, [0])[0]);
       el.muted = false;
-      applyAudio(el, c, audible(p, tr) ? vol * fadeGain(c, t) : 0);
+      applyAudio(el, c, audible(p, tr) ? vol * fadeGain(c, t) : 0, t);
     }
     const speed = c.speed * rate;
     if (S.playing && S.playRate > 0) {

@@ -10,6 +10,8 @@ export interface Anim {
   id: string;
   label: string;
   labelRu: string;
+  /** the effect it animates, when not the clip's motion (its presets list it) */
+  base?: "mask";
   apply(c: Clip): void;
 }
 
@@ -55,6 +57,7 @@ function base(c: Clip, name: PropName, def: number[]): number[] {
 export const ANIMS: Anim[] = [
   {
     id: "wipeIn",
+    base: "mask",
     label: "Wipe reveal (typewriter)",
     labelRu: "Проявление слева (печатная машинка)",
     apply(c) {
@@ -65,6 +68,7 @@ export const ANIMS: Anim[] = [
   },
   {
     id: "wipeOut",
+    base: "mask",
     label: "Wipe away",
     labelRu: "Уход вправо",
     apply(c) {
@@ -75,6 +79,7 @@ export const ANIMS: Anim[] = [
   },
   {
     id: "irisIn",
+    base: "mask",
     label: "Iris open",
     labelRu: "Круглое раскрытие",
     apply(c) {

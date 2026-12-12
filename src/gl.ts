@@ -1,6 +1,7 @@
 import { api } from "./backend";
 // WebGL2 compositor for the program monitor. Effect maths mirrors src-tauri/src/fx.rs.
-// Fixed order per layer: blur -> flip -> sharpen -> chroma key -> colour -> vignette -> rounded frame -> crop
+// Fixed order per layer: blur -> flip -> pixelate -> chromatic aberration -> sharpen -> chroma key -> luma key -> colour
+// -> LUT -> glow -> vignette -> grain -> cinema bars -> rounded frame -> crop -> mask
 // -> transition dip/mask -> opacity.
 import type { ResolvedFx, TxLayer } from "./fx";
 
@@ -60,7 +61,27 @@ uniform int u_shp;
 uniform vec4 u_shpP;   // centre x, y, width, height (0..1 of the layer)
 uniform vec3 u_shpF;   // feather (0..1), ellipse, invert
 uniform vec4 u_dip;
+uniform float u_pix;     // pixelate block, natural px (0 = off)
+uniform vec2 u_split;    // chromatic aberration offset, uv (0 = off)
+uniform int u_lkOn;
+uniform vec3 u_lk;       // luma key: threshold, softness, invert
+uniform vec3 u_col3;     // shadows, highlights, vibrance
+uniform int u_glowOn;
+uniform sampler2D u_glow; // the blurred bright parts (premultiplied)
+uniform float u_glowAmt;
+uniform int u_grainOn;
+uniform vec3 u_grain;    // amount, cell size (natural px), seed
+uniform int u_barsOn;
+uniform vec4 u_bars;     // ratio, colour
 out vec4 o;
+
+// film grain noise -1..1 (integer maths, the same numbers as grain_hash in fx.rs)
+float grainHash(int x, int y, int s) {
+  uint h = uint(x) * 73856093u ^ uint(y) * 19349663u ^ uint(s) * 83492791u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h ^= h >> 16u;
+  return float(h & 65535u) / 32767.5 - 1.0;
+}
 
 float bl(int m, float cb, float cs) {
   if (m == 1) return cb * cs;
@@ -81,10 +102,24 @@ void main() {
   vec2 uv = v_uv;
   if (u_flip.x > 0.5) uv.x = 1.0 - uv.x;
   if (u_flip.y > 0.5) uv.y = 1.0 - uv.y;
+  if (u_pix > 1.0) {
+    vec2 b = u_pix / u_size;
+    uv = (floor(uv / b) + 0.5) * b;
+  }
   vec4 s = u_solid == 1 ? vec4(u_solidColor, 1.0) : tap(uv);
   if (u_premul == 1) s.rgb = s.a > 0.0 ? s.rgb / s.a : vec3(0.0);
   vec3 c = s.rgb;
   float a = s.a;
+  if (u_split != vec2(0.0) && u_solid == 0) {
+    vec4 r = tap(uv + u_split), b = tap(uv - u_split);
+    if (u_premul == 1) {
+      r.rgb = r.a > 0.0 ? r.rgb / r.a : vec3(0.0);
+      b.rgb = b.a > 0.0 ? b.rgb / b.a : vec3(0.0);
+    }
+    c.r = r.r;
+    c.b = b.b;
+    a = max(a, max(r.a, b.a));
+  }
   if (u_sharpen > 0.0 && u_solid == 0) {
     vec3 n = tap(uv + vec2(u_texel.x, 0.0)).rgb + tap(uv - vec2(u_texel.x, 0.0)).rgb
            + tap(uv + vec2(0.0, u_texel.y)).rgb + tap(uv - vec2(0.0, u_texel.y)).rgb;
@@ -102,9 +137,15 @@ void main() {
     float f = (1.0 - smoothstep(s1, s2 + 0.25, d)) * u_chromaP.z;
     c = mix(c, vec3(luma(c)), f);
   }
+  if (u_lkOn == 1) {
+    float m = smoothstep(u_lk.x, u_lk.x + u_lk.y + 0.0001, luma(c));
+    a *= u_lk.z > 0.5 ? 1.0 - m : m;
+  }
   if (u_color == 1) {
     c *= exp2(u_col1.x);
     c = (c - 0.5) * (1.0 + u_col1.y / 100.0) + 0.5;
+    float lc = clamp(luma(c), 0.0, 1.0);
+    c += u_col3.x * 0.004 * (1.0 - lc) * (1.0 - lc) + u_col3.y * 0.004 * lc * lc;
     c.r *= 1.0 + u_col2.x * 0.002;
     c.b *= 1.0 - u_col2.x * 0.002;
     c.g *= 1.0 - u_col2.y * 0.002;
@@ -117,6 +158,10 @@ void main() {
     c = m * c;
     float l = luma(c);
     c = l + (c - l) * (u_col1.z / 100.0);
+    // vibrance: saturates the dull colours more than the vivid ones
+    float spread = clamp(max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)), 0.0, 1.0);
+    l = luma(c);
+    c = l + (c - l) * (1.0 + u_col3.z / 100.0 * (1.0 - spread));
     c = clamp(c, 0.0, 1.0);
   }
   if (u_lutOn == 1) {
@@ -124,11 +169,23 @@ void main() {
     vec3 g = texture(u_lut, cc * (u_lutP.x - 1.0) / u_lutP.x + 0.5 / u_lutP.x).rgb;
     c = cc + (g - cc) * u_lutP.y;
   }
+  if (u_glowOn == 1) c += texture(u_glow, uv).rgb * u_glowAmt;
   if (u_vig == 1) {
     float d = length(v_uv - 0.5) * 1.41421356;
     float inner = u_vigP.y;
     float outer = max(inner + u_vigP.z * (1.0 - inner), inner + 0.001);
     c *= 1.0 - u_vigP.x * smoothstep(inner, outer, d);
+  }
+  if (u_grainOn == 1) {
+    vec2 g = floor(v_uv * u_size / u_grain.y);
+    c += grainHash(int(g.x), int(g.y), int(u_grain.z)) * u_grain.x * 0.25;
+  }
+  if (u_barsOn == 1) {
+    float band = u_size.x / u_bars.x / u_size.y;
+    if (band < 1.0 && abs(v_uv.y - 0.5) > band * 0.5) {
+      c = u_bars.yzw;
+      a = 1.0;
+    }
   }
   if (u_frame == 1) {
     vec2 p = v_uv * u_size;
@@ -167,9 +224,18 @@ in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform vec2 u_dir;    // texel step along the blur axis
 uniform float u_sigma; // in texels of the target
+uniform float u_thr;   // >= 0: keep only what is brighter than this (glow), premultiplied, alpha 0
+uniform int u_srcPremul;
 out vec4 o;
+vec4 px(vec2 uv) {
+  vec4 s = texture(u_tex, uv);
+  if (u_thr < 0.0) return s;
+  vec3 c = u_srcPremul == 1 ? (s.a > 0.0 ? s.rgb / s.a : vec3(0.0)) : s.rgb;
+  float k = max(dot(c, vec3(0.2126, 0.7152, 0.0722)) - u_thr, 0.0) / max(1.0 - u_thr, 0.001) * s.a;
+  return vec4(c * k, 0.0);
+}
 void main() {
-  if (u_sigma < 0.01) { o = texture(u_tex, v_uv); return; }
+  if (u_sigma < 0.01) { o = px(v_uv); return; }
   int n = int(min(ceil(u_sigma * 3.0), 48.0));
   float stride = max(1.0, u_sigma * 3.0 / 48.0);
   vec4 acc = vec4(0.0);
@@ -178,7 +244,7 @@ void main() {
     if (i < -n || i > n) continue;
     float x = float(i) * stride;
     float w = exp(-x * x / (2.0 * u_sigma * u_sigma));
-    acc += texture(u_tex, v_uv + u_dir * x) * w;
+    acc += px(v_uv + u_dir * x) * w;
     wsum += w;
   }
   o = acc / wsum;
@@ -433,15 +499,18 @@ export class GLRenderer {
     return f;
   }
 
-  /** Separable gaussian; sigma in source texels. Large blurs run on a downscaled copy. */
-  private blurTex(tex: WebGLTexture, w: number, h: number, sigma: number): { tex: WebGLTexture; w: number; h: number } {
+  /**
+   * Separable gaussian; sigma in source texels. Large blurs run on a downscaled copy. With `thr` >= 0 it blurs only
+   * what is brighter than that (the glow), into the FBO pair starting at `slot`.
+   */
+  private blurTex(tex: WebGLTexture, w: number, h: number, sigma: number, thr = -1, slot = 0, premul = false): { tex: WebGLTexture; w: number; h: number } {
     const gl = this.gl;
     const ds = Math.max(1, sigma / 10);
     const bw = Math.max(1, Math.round(w / ds)),
       bh = Math.max(1, Math.round(h / ds));
     const s = sigma / ds;
-    const A = this.fbo(0, bw, bh),
-      B = this.fbo(1, bw, bh);
+    const A = this.fbo(slot, bw, bh),
+      B = this.fbo(slot + 1, bw, bh);
     gl.disable(gl.BLEND);
     gl.disable(gl.SCISSOR_TEST);
     gl.useProgram(this.blur);
@@ -450,12 +519,15 @@ export class GLRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1i(this.u(this.blur, "u_tex"), 0);
     gl.uniform1f(this.u(this.blur, "u_sigma"), s);
+    gl.uniform1f(this.u(this.blur, "u_thr"), thr);
+    gl.uniform1i(this.u(this.blur, "u_srcPremul"), premul ? 1 : 0);
     gl.bindFramebuffer(gl.FRAMEBUFFER, A.fb);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.uniform2f(this.u(this.blur, "u_dir"), 1 / bw, 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindFramebuffer(gl.FRAMEBUFFER, B.fb);
     gl.bindTexture(gl.TEXTURE_2D, A.tex);
+    gl.uniform1f(this.u(this.blur, "u_thr"), -1);
     gl.uniform2f(this.u(this.blur, "u_dir"), 0, 1 / bh);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.target);
@@ -551,6 +623,13 @@ export class GLRenderer {
       texH = t.h || natural[1];
     }
     const get = (type: string) => fx.find((f) => f.type === type);
+    // glow: the bright parts of the unblurred picture, blurred (FBO pair 2-3; the layer blur uses 0-1)
+    const glowFx = get("glow");
+    let glow: WebGLTexture | null = null;
+    if (tex && glowFx && glowFx.v.amount[0] > 0.05) {
+      const thr = Math.min(1, Math.max(0, glowFx.v.threshold[0] / 100));
+      glow = this.blurTex(tex, texW, texH, (glowFx.v.radius[0] * texW) / natural[0], thr, 2, !!(src && "glTex" in src && src.premul)).tex;
+    }
     const blurFx = get("blur");
     const blurNat = (blurFx ? blurFx.v.radius[0] : 0) + tx.blur;
     if (tex && blurNat > 0.05) {
@@ -623,6 +702,30 @@ export class GLRenderer {
     gl.uniform1i(U("u_mask"), tx.mask ? 1 : 0);
     if (tx.mask) gl.uniform4f(U("u_maskR"), ...tx.mask);
     gl.uniform4f(U("u_dip"), ...tx.dip);
+    const pix = get("pixelate");
+    gl.uniform1f(U("u_pix"), pix ? pix.v.size[0] : 0);
+    const split = get("rgbsplit");
+    const sa = split ? (split.v.angle[0] * Math.PI) / 180 : 0;
+    const sd = split ? split.v.amount[0] : 0;
+    gl.uniform2f(U("u_split"), (sd * Math.cos(sa)) / natural[0], (sd * Math.sin(sa)) / natural[1]);
+    const lk = get("lumakey");
+    gl.uniform1i(U("u_lkOn"), lk ? 1 : 0);
+    if (lk) gl.uniform3f(U("u_lk"), lk.v.threshold[0] / 100, lk.v.softness[0] / 100, lk.v.invert[0]);
+    gl.uniform3f(U("u_col3"), col?.v.shadows?.[0] ?? 0, col?.v.highlights?.[0] ?? 0, col?.v.vibrance?.[0] ?? 0);
+    gl.uniform1i(U("u_glowOn"), glow ? 1 : 0);
+    gl.uniform1i(U("u_glow"), 3);
+    if (glow) {
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, glow);
+      gl.uniform1f(U("u_glowAmt"), glowFx!.v.amount[0] / 100);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    const grain = get("grain");
+    gl.uniform1i(U("u_grainOn"), grain ? 1 : 0);
+    if (grain) gl.uniform3f(U("u_grain"), grain.v.amount[0] / 100, Math.max(0.5, grain.v.size[0]), grain.v.seed?.[0] ?? 0);
+    const bars = get("letterbox");
+    gl.uniform1i(U("u_barsOn"), bars ? 1 : 0);
+    if (bars) gl.uniform4f(U("u_bars"), Math.max(0.1, bars.v.ratio[0]), bars.v.color[0] / 255, bars.v.color[1] / 255, bars.v.color[2] / 255);
     const lutFx = get("lut");
     const lut = lutFx?.data?.path ? this.lutFor(lutFx.data.path) : null;
     gl.uniform1i(U("u_lutOn"), lut ? 1 : 0);

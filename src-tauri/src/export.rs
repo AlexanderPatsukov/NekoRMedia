@@ -125,66 +125,107 @@ impl Drop for AudioReader {
     }
 }
 
+/// How a filter chain's own time (`t`) relates to clip-local time: t = local × scale − offset.
+#[derive(Clone, Copy)]
+struct ChainTime {
+    scale: f64,
+    offset: f64,
+}
+
+/// One effect's filters, made to work only inside the effect's range: the sound is split, the effect runs on one
+/// copy, and the two are crossfaded at the range's edges over RANGE_RAMP (twin of fxMix in src/fx.ts). Unchanged
+/// for an effect without a range. `n` numbers the split's labels, unique in the chain.
+fn ranged(filters: Vec<String>, e: &crate::model::Effect, tm: ChainTime, n: &mut usize) -> Vec<String> {
+    let Some([a, b]) = e.range else { return filters };
+    if filters.is_empty() {
+        return filters;
+    }
+    let (a, b) = (a * tm.scale - tm.offset, b * tm.scale - tm.offset);
+    let r = crate::model::RANGE_RAMP * tm.scale;
+    let m = format!("clip((t-({a:.6}))/{r:.6}+0.5,0,1)*clip(({b:.6}-t)/{r:.6}+0.5,0,1)");
+    let i = *n;
+    *n += 1;
+    // 64-sample frames: the volume expressions are evaluated per frame, so the crossfade is smooth
+    vec![format!(
+        "asplit=2[fxd{i}][fxw{i}];[fxw{i}]{},asetnsamples=n=64:p=0,volume='{m}':eval=frame[fxv{i}];\
+         [fxd{i}]asetnsamples=n=64:p=0,volume='1-{m}':eval=frame[fxe{i}];[fxe{i}][fxv{i}]amix=inputs=2:normalize=0",
+        filters.join(",")
+    )]
+}
+
 /// ffmpeg filters for a clip's audio effects. The same parameter mapping drives the WebAudio preview (src/audiofx.ts).
 pub fn audio_fx_filters(clip: &Clip) -> Vec<String> {
     let mut out = Vec::new();
+    // the chain starts where the reader starts, at clip-local time in/speed (the filters run after atempo)
+    let tm = ChainTime { scale: 1.0, offset: clip.in_point / clip.speed.max(1e-6) };
+    let mut n = 0;
     let fx = |kind: &str| clip.fx.iter().find(|e| e.on && e.kind == kind);
     let val = |e: &crate::model::Effect, k: &str, d: f64| e.params.get(k).map(|p| p.v.first().copied().unwrap_or(d)).unwrap_or(d);
     // a fixed order, whatever the order in the clip's list (the preview's chain is fixed the same way)
     if let Some(e) = fx("voice") {
+        let mut g = Vec::new();
         let hp = val(e, "highpass", 80.0);
         let presence = val(e, "presence", 3.0);
         let amount = val(e, "compress", 50.0).clamp(0.0, 100.0);
         if hp > 20.0 {
-            out.push(format!("highpass=f={hp:.0}:p=2"));
+            g.push(format!("highpass=f={hp:.0}:p=2"));
         }
         if presence.abs() > 0.05 {
-            out.push(format!("equalizer=f=3000:t=q:w=1.2:g={presence:.2}"));
+            g.push(format!("equalizer=f=3000:t=q:w=1.2:g={presence:.2}"));
         }
         if amount > 0.5 {
             let (thr, ratio, makeup) = compressor_params(amount);
-            out.push(format!("acompressor=threshold={thr:.2}dB:ratio={ratio:.3}:attack=5:release=120:knee=6"));
-            out.push(format!("volume={makeup:.2}dB"));
+            g.push(format!("acompressor=threshold={thr:.2}dB:ratio={ratio:.3}:attack=5:release=120:knee=6"));
+            g.push(format!("volume={makeup:.2}dB"));
         }
+        out.extend(ranged(g, e, tm, &mut n));
     }
     if let Some(e) = fx("hum") {
+        let mut g = Vec::new();
         // mains hum: deep cuts at the frequency and its harmonics
-        let (f, n, q) = hum_params(val(e, "freq", 50.0), val(e, "harmonics", 4.0), val(e, "q", 30.0));
-        for k in 1..=n {
-            out.push(format!("equalizer=f={:.1}:t=q:w={q:.2}:g={HUM_CUT}", f * k as f64));
+        let (f, harmonics, q) = hum_params(val(e, "freq", 50.0), val(e, "harmonics", 4.0), val(e, "q", 30.0));
+        for k in 1..=harmonics {
+            g.push(format!("equalizer=f={:.1}:t=q:w={q:.2}:g={HUM_CUT}", f * k as f64));
         }
+        out.extend(ranged(g, e, tm, &mut n));
     }
     if let Some(e) = fx("filter") {
+        let mut g = Vec::new();
         let (lo, hi) = (val(e, "lowcut", 20.0), val(e, "highcut", 20000.0));
         if lo > 20.5 {
-            out.push(format!("highpass=f={lo:.1}:p=2"));
+            g.push(format!("highpass=f={lo:.1}:p=2"));
         }
         if hi < 19999.5 {
-            out.push(format!("lowpass=f={hi:.1}:p=2"));
+            g.push(format!("lowpass=f={hi:.1}:p=2"));
         }
+        out.extend(ranged(g, e, tm, &mut n));
     }
     if let Some(e) = fx("compressor") {
+        let mut g = Vec::new();
         let thr = val(e, "threshold", -20.0).clamp(-60.0, 0.0);
         let ratio = val(e, "ratio", 4.0).clamp(1.0, 20.0);
         let attack = val(e, "attack", 10.0).clamp(0.1, 200.0);
         let release = val(e, "release", 150.0).clamp(10.0, 1000.0);
         let makeup = val(e, "makeup", 0.0).clamp(0.0, 24.0);
-        out.push(format!("acompressor=threshold={thr:.2}dB:ratio={ratio:.3}:attack={attack:.2}:release={release:.1}:knee=6"));
+        g.push(format!("acompressor=threshold={thr:.2}dB:ratio={ratio:.3}:attack={attack:.2}:release={release:.1}:knee=6"));
         if makeup > 0.05 {
-            out.push(format!("volume={makeup:.2}dB"));
+            g.push(format!("volume={makeup:.2}dB"));
         }
+        out.extend(ranged(g, e, tm, &mut n));
     }
     if let Some(e) = fx("eq") {
+        let mut g = Vec::new();
         let (lo, mid, hi) = (val(e, "low", 0.0), val(e, "mid", 0.0), val(e, "high", 0.0));
         if lo.abs() > 0.05 {
-            out.push(format!("bass=f=120:g={lo:.2}:t=s:w=0.7"));
+            g.push(format!("bass=f=120:g={lo:.2}:t=s:w=0.7"));
         }
         if mid.abs() > 0.05 {
-            out.push(format!("equalizer=f=1000:t=q:w=0.9:g={mid:.2}"));
+            g.push(format!("equalizer=f=1000:t=q:w=0.9:g={mid:.2}"));
         }
         if hi.abs() > 0.05 {
-            out.push(format!("treble=f=8000:g={hi:.2}:t=s:w=0.7"));
+            g.push(format!("treble=f=8000:g={hi:.2}:t=s:w=0.7"));
         }
+        out.extend(ranged(g, e, tm, &mut n));
     }
     out
 }
@@ -202,24 +243,35 @@ pub fn hum_params(freq: f64, harmonics: f64, q: f64) -> (f64, u32, f64) {
 /// source into a cached copy (they are too slow, or have no Web Audio twin, to run live). Empty when it has none.
 pub fn repair_filters(clip: &Clip) -> Vec<String> {
     let mut out = Vec::new();
+    // the copy is the whole source: the chain's time is source seconds, clip-local time × speed
+    let tm = ChainTime { scale: clip.speed.max(1e-6), offset: 0.0 };
+    let mut n = 0;
     let fx = |kind: &str| clip.fx.iter().find(|e| e.on && e.kind == kind);
     let val = |e: &crate::model::Effect, k: &str, d: f64| e.params.get(k).map(|p| p.v.first().copied().unwrap_or(d)).unwrap_or(d);
     if let Some(e) = fx("declip") {
+        let mut g = Vec::new();
         // a lower threshold finds more clipped stretches
         let s = val(e, "strength", 50.0).clamp(0.0, 100.0);
-        out.push(format!("adeclip=t={:.1}", 25.0 - s * 0.24));
+        g.push(format!("adeclip=t={:.1}", 25.0 - s * 0.24));
+        out.extend(ranged(g, e, tm, &mut n));
     }
     if let Some(e) = fx("declick") {
+        let mut g = Vec::new();
         let s = val(e, "strength", 50.0).clamp(0.0, 100.0);
-        out.push(format!("adeclick=t={:.2}", 8.0 - s * 0.07));
+        g.push(format!("adeclick=t={:.2}", 8.0 - s * 0.07));
+        out.extend(ranged(g, e, tm, &mut n));
     }
     if let Some(e) = fx("denoise") {
+        let mut g = Vec::new();
         let amount = val(e, "amount", 12.0).clamp(1.0, 40.0).round();
-        out.push(format!("highpass=f=60,afftdn=nr={amount}:nf=-30:tn=1"));
+        g.push(format!("highpass=f=60,afftdn=nr={amount}:nf=-30:tn=1"));
+        out.extend(ranged(g, e, tm, &mut n));
     }
     if let Some(e) = fx("deess") {
+        let mut g = Vec::new();
         let s = val(e, "strength", 50.0).clamp(0.0, 100.0) / 100.0;
-        out.push(format!("deesser=i={s:.2}:m={:.2}:s=o", 0.3 + 0.6 * s));
+        g.push(format!("deesser=i={s:.2}:m={:.2}:s=o", 0.3 + 0.6 * s));
+        out.extend(ranged(g, e, tm, &mut n));
     }
     out
 }
@@ -366,7 +418,7 @@ fn mix_audio(
             let len = s1 - s0;
             r.read(&mut tmp[..len * 2]);
             if let Some(d) = dsps.get_mut(&e.key) {
-                d.process(&mut tmp[..len * 2]);
+                d.process(&mut tmp[..len * 2], c.local(t0 + s0 as f64 / SR as f64));
             }
             let mut gain = 1.0f32;
             for i in 0..len {
@@ -1066,7 +1118,7 @@ mod audio_fx_tests {
         let mut c: Clip = serde_json::from_str(r#"{"id":"a","kind":"audio","trackId":"t","start":0,"dur":1}"#).unwrap();
         for (kind, params) in effects {
             let params = params.iter().map(|(k, v)| (k.to_string(), serde_json::from_value::<Prop>(serde_json::json!({ "v": [v] })).unwrap())).collect();
-            c.fx.push(Effect { kind: kind.to_string(), on: true, params, data: Default::default() });
+            c.fx.push(Effect { kind: kind.to_string(), on: true, params, data: Default::default(), range: None });
         }
         c
     }
@@ -1086,6 +1138,27 @@ mod audio_fx_tests {
         let f = audio_fx_filters(&clip(&[("hum", &[("freq", 60.0), ("harmonics", 3.0)])]));
         assert_eq!(f.len(), 3);
         assert!(f[2].starts_with("equalizer=f=180.0"), "{f:?}");
+    }
+
+    #[test]
+    fn a_ranged_filter_works_only_inside_its_range() {
+        // a 3 kHz tone through a 200 Hz high cut that works from 1 s to 2 s of the clip; the clip starts 0.5 s
+        // into its source, so in the chain's own time the cut is at 0.5..1.5 s
+        let mut c = clip(&[("filter", &[("highcut", 200.0)])]);
+        c.fx[0].range = Some([1.0, 2.0]);
+        c.in_point = 0.5;
+        let f = audio_fx_filters(&c);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].starts_with("asplit=2[fxd0][fxw0]") && f[0].contains("lowpass=f=200.0"), "{f:?}");
+        let Ok(mut cmd) = crate::ffmpeg::ffmpeg() else { return };
+        cmd.args(["-f", "lavfi", "-i", "sine=frequency=3000:sample_rate=48000:duration=2", "-af", &f[0], "-ac", "1", "-f", "f32le", "-"]);
+        let out = cmd.output().unwrap();
+        let s: Vec<f32> = out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let peak = |from: f64| -> f32 { s[(from * 48000.0) as usize..((from + 0.2) * 48000.0) as usize].iter().fold(0.0, |m, v| m.max(v.abs())) };
+        assert!(s.len() >= 95000, "{}", String::from_utf8_lossy(&out.stderr));
+        // the lavfi tone is 1/8 full scale
+        assert!(peak(0.1) > 0.12 && peak(1.7) > 0.12, "outside the range: {} {}", peak(0.1), peak(1.7));
+        assert!(peak(0.9) < 0.01, "inside the range: {}", peak(0.9));
     }
 
     #[test]
