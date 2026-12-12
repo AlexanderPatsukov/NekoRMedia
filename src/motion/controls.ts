@@ -1,7 +1,8 @@
 // Value controls shared by the Graphics tab's timeline and panel: a property's stopwatch, its key diamond and its
 // value (scrubbable numbers, a colour, a switch). Each control reads the value at the current time and writes it the
 // After Effects way: with the stopwatch on, into a key at the current time.
-import { fxDef, type ParamDef } from "../fx";
+import type { ParamDef } from "../fx";
+import { anyFxDef as fxDef } from "./mfx";
 import { getLang, t } from "../i18n";
 import type { Prop } from "../model";
 import { h, icon, scrub } from "../ui";

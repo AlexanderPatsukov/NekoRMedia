@@ -3,7 +3,7 @@
 // on the right the time ruler, each layer's bar (moved and trimmed by dragging) and each property's keys (selected,
 // dragged, eased from the right-click menu).
 import { BLEND_MODES } from "../gl";
-import { fxDef } from "../fx";
+import { anyFxDef as fxDef } from "./mfx";
 import { getLang, t, type I18nKey as Key } from "../i18n";
 import type { Interp, Prop } from "../model";
 import { h, icon, showMenu, timecode, type MenuItem } from "../ui";

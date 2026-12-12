@@ -6,6 +6,7 @@ import { GLRenderer } from "../gl";
 import { t } from "../i18n";
 import { askName, h } from "../ui";
 import { tangents } from "./curves";
+import { mfxDef } from "./mfx";
 import { buildShapes, drawnBounds, drawnPoints, type Drawn } from "./shapeops";
 import { ensure, propOf, setValue } from "./keys";
 import {
@@ -290,7 +291,10 @@ function drawOverlay(c: Comp) {
     g.lineTo(ax, ay + 9);
     g.stroke();
     if (path) drawPathHandles(l, m, path);
-    else drawMotionPath(c, l);
+    else {
+      drawMotionPath(c, l);
+      drawFxPoints(l, m);
+    }
     // the outlines of a shape layer's shapes
     if (l.kind === "shape" && !path)
       for (const d of drawnShapes(l, M.time - l.start)) {
@@ -313,6 +317,82 @@ function drawOverlay(c: Comp) {
     } else g.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
     g.setLineDash([]);
   }
+}
+
+// ------------------------------------------------------------ effect points
+
+/** The places (layer pixels) of a layer's Graphics effects that are on: each one's property path and value. */
+function fxPoints(l: Layer): { path: string; fx: string; at: [number, number] }[] {
+  const out: { path: string; fx: string; at: [number, number] }[] = [];
+  const k = M.time - l.start;
+  for (const e of l.fx) {
+    const d = e.on ? mfxDef(e.type) : undefined;
+    if (!d) continue;
+    for (const p of d.params) {
+      const prop = p.point ? e.params[p.key] : undefined;
+      if (!prop) continue;
+      const path = `fx:${e.id}:${p.key}`;
+      const v = evalAt(prop, k, prop.v, path);
+      out.push({ path, fx: e.id, at: [v[0] ?? 0, v[1] ?? 0] });
+    }
+  }
+  return out;
+}
+
+/** Crosshairs on the effects' points, and corner pin's outline. */
+function drawFxPoints(l: Layer, m: M2) {
+  const pts = fxPoints(l);
+  if (!pts.length) return;
+  const g = ctx;
+  g.save();
+  g.strokeStyle = "#5ee0d0";
+  g.lineWidth = 1;
+  for (const e of l.fx) {
+    if (!e.on || e.type !== "m.pin") continue;
+    const q = ["ul", "ur", "lr", "ll"].map((key) => pts.find((p) => p.path === `fx:${e.id}:${key}`)?.at).filter((x): x is [number, number] => !!x);
+    if (q.length !== 4) continue;
+    g.setLineDash([4, 3]);
+    g.beginPath();
+    q.forEach(([x, y], i) => {
+      const [sx, sy] = toScreen(...apply(m, x, y));
+      if (i) g.lineTo(sx, sy);
+      else g.moveTo(sx, sy);
+    });
+    g.closePath();
+    g.stroke();
+    g.setLineDash([]);
+  }
+  for (const p of pts) {
+    const [sx, sy] = toScreen(...apply(m, p.at[0], p.at[1]));
+    g.beginPath();
+    g.arc(sx, sy, 4, 0, Math.PI * 2);
+    g.moveTo(sx - 7, sy);
+    g.lineTo(sx - 4, sy);
+    g.moveTo(sx + 4, sy);
+    g.lineTo(sx + 7, sy);
+    g.moveTo(sx, sy - 7);
+    g.lineTo(sx, sy - 4);
+    g.moveTo(sx, sy + 4);
+    g.lineTo(sx, sy + 7);
+    g.stroke();
+  }
+  g.restore();
+}
+
+/** Drags an effect's point (in the layer's own pixels). */
+function fxPointDrag(e: PointerEvent, c: Comp, l: Layer, path: string) {
+  const before = snap();
+  startDrag(
+    e,
+    (_ev, x, y) => {
+      const inv = invert(matOf(c, l));
+      const p = propOf(l, path);
+      if (!inv || !p) return;
+      setValue(c, l, p, apply(inv, x, y), M.time);
+      changed("doc");
+    },
+    () => commit(before),
+  );
 }
 
 // ------------------------------------------------------------ motion path
@@ -618,14 +698,16 @@ function hover(e: PointerEvent) {
   const [sx, sy] = local(e);
   const hit = handleAt(c, sx, sy);
   over.style.cursor =
-    M.tool === "hand" ? "grab" : M.tool === "select" || M.tool === "anchor" ? (hit?.kind === "scale" ? "nwse-resize" : hit?.kind === "rotate" ? "alias" : hit?.kind === "anchor" ? "move" : "default") : M.tool === "text" ? "text" : "crosshair";
+    M.tool === "hand" ? "grab" : M.tool === "select" || M.tool === "anchor" ? (hit?.kind === "scale" ? "nwse-resize" : hit?.kind === "rotate" ? "alias" : hit?.kind === "anchor" || hit?.kind === "fxPoint" ? "move" : "default") : M.tool === "text" ? "text" : "crosshair";
 }
 
 interface Hit {
-  kind: "scale" | "rotate" | "anchor" | "vertex" | "handle" | "pathKey" | "pathTan";
+  kind: "scale" | "rotate" | "anchor" | "vertex" | "handle" | "pathKey" | "pathTan" | "fxPoint";
   layer: Layer;
   i: number;
   o?: 2 | 4;
+  /** fxPoint: the property path of the point */
+  path?: string;
 }
 
 /** A handle of the selection under a screen point. */
@@ -651,6 +733,10 @@ function handleAt(c: Comp, sx: number, sy: number): Hit | null {
     }
     const mh = motionHit(c, l, sx, sy);
     if (mh) return mh;
+    for (const p of fxPoints(l)) {
+      const [px, py] = toScreen(...apply(m, p.at[0], p.at[1]));
+      if (Math.hypot(px - sx, py - sy) < 7) return { kind: "fxPoint", layer: l, i: -1, path: p.path };
+    }
     const x = xfAt(l, M.time, naturalOf(c, l), c);
     const [ax, ay] = toScreen(...apply(m, x.anchor[0], x.anchor[1]));
     if (Math.hypot(ax - sx, ay - sy) < 7) return { kind: "anchor", layer: l, i: -1 };
@@ -733,6 +819,7 @@ function selectDown(e: PointerEvent, c: Comp, sx: number, sy: number, x: number,
     if (hit.kind === "vertex" || hit.kind === "handle") return vertexDrag(e, c, hit, x, y);
     if (hit.kind === "pathKey" || hit.kind === "pathTan") return motionDrag(e, c, hit, x, y);
     if (hit.kind === "anchor") return anchorDrag(e, c, hit.layer);
+    if (hit.kind === "fxPoint" && hit.path) return fxPointDrag(e, c, hit.layer, hit.path);
     if (hit.kind === "scale") return scaleDrag(e, c, hit.layer, hit.i);
     if (hit.kind === "rotate") return rotateDrag(e, c, hit.layer, x, y);
   }
