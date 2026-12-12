@@ -32,6 +32,7 @@ import {
   type Mask,
 } from "./model";
 import { setNaturalSize, setWorldOf } from "./expr";
+import { MfxRunner, isMfx } from "./mfx";
 import { buildShapes, type Drawn } from "./shapeops";
 import { animatorValues, drawPlaced, layoutText, pathPoints, placeGlyphs, placedBounds, type PathIn } from "./textanim";
 import { compById, project } from "./state";
@@ -631,6 +632,23 @@ function combFor(g: GLRenderer): Comb {
   return c;
 }
 
+const runners = new WeakMap<GLRenderer, MfxRunner>();
+function runnerFor(g: GLRenderer): MfxRunner {
+  let r = runners.get(g);
+  if (!r) runners.set(g, (r = new MfxRunner(g.gl)));
+  return r;
+}
+
+/**
+ * The Graphics effects (generators, distortions) of a layer run on its picture `src`, `size` layer pixels big.
+ * Returns the new picture and how many render targets to give back after drawing it.
+ */
+function withMfx(g: GLRenderer, comb: Comb, src: GLTex | { tex: WebGLTexture; w: number; h: number; flip: boolean; premul: boolean }, size: [number, number], mf: ResolvedFx[], k: number): { pic: GLTex; taken: number } {
+  const base = "glTex" in src ? { tex: src.glTex, w: src.w, h: src.h, flip: false, premul: !!src.premul } : src;
+  const r = runnerFor(g).run(comb, base, size, mf, k);
+  return { pic: { glTex: r.out.tex, w: r.out.w, h: r.out.h, rect: [0, 0, r.out.w, r.out.h], premul: true }, taken: r.taken };
+}
+
 // ------------------------------------------------------------ drawing
 
 export interface DrawOpts {
@@ -753,10 +771,18 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
     if (!fx.length && !masked) return;
     const snap = g.snapshot(W, H);
     let src: GLTex = snap;
+    // generators and distortions first, then the masks keep the change to their area
+    const mf = fx.filter((f) => isMfx(f.type));
+    let taken = 0;
+    if (mf.length) {
+      const r = withMfx(g, comb, snap, [W, H], mf, k);
+      src = r.pic;
+      taken = r.taken;
+    }
     const mc = masked ? maskCanvas(slot, c, l, [W, H], k, Math.min(snap.w, 2048), Math.min(snap.h, 2048)) : null;
-    if (mc) src = comb.run({ tex: snap.glTex, w: snap.w, h: snap.h, flip: false, premul: !!snap.premul }, { tex: comb.upload(mc), flip: true }, 1);
-    g.drawLayer(src, null, [W, H], IDENT, x.opacity, fx, NO_TX, false, [W, H], blend);
-    if (mc) comb.give();
+    if (mc) (src = comb.run({ tex: src.glTex, w: src.w, h: src.h, flip: false, premul: !!src.premul }, { tex: comb.upload(mc), flip: true }, 1)), taken++;
+    g.drawLayer(src, null, [W, H], IDENT, x.opacity, fx.filter((f) => !isMfx(f.type)), NO_TX, false, [W, H], blend);
+    for (let i = 0; i < taken; i++) comb.give();
     return;
   }
 
@@ -811,8 +837,10 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
       return;
   }
 
-  let took = false;
-  if (masked) {
+  let took = 0;
+  // generators and distortions need the picture as a texture, a solid's too
+  const mf = fx.filter((f) => isMfx(f.type));
+  if (masked || mf.length) {
     // the layer's picture (a solid: a plain canvas of its colour) times its masks
     let base: { tex: WebGLTexture; w: number; h: number; flip: boolean; premul: boolean };
     if (src && "glTex" in src) base = { tex: src.glTex, w: src.w, h: src.h, flip: false, premul: !!src.premul };
@@ -822,15 +850,21 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
         h = (pic as HTMLCanvasElement).height;
       base = { tex: comb.upload(pic), w, h, flip: true, premul: false };
     }
-    const mc = maskCanvas(slot, c, l, drawNat, k, base.w, base.h, off);
+    const mc = masked ? maskCanvas(slot, c, l, drawNat, k, base.w, base.h, off) : null;
     if (mc) {
       src = comb.run(base, { tex: comb.upload(mc), flip: true }, 1);
       solid = null;
-      took = true;
+      took++;
+    }
+    if (mf.length) {
+      const r = withMfx(g, comb, mc ? (src as GLTex) : base, drawNat, mf, k);
+      src = r.pic;
+      solid = null;
+      took += r.taken;
     }
   }
-  g.drawLayer(src, solid, drawNat, drawM, x.opacity, fx, NO_TX, dynamic, [W, H], blend);
-  if (took) comb.give();
+  g.drawLayer(src, solid, drawNat, drawM, x.opacity, mf.length ? fx.filter((f) => !isMfx(f.type)) : fx, NO_TX, dynamic, [W, H], blend);
+  for (let i = 0; i < took; i++) comb.give();
 }
 
 // expressions see layer sizes and matrices through these (expr.ts does not import this file)

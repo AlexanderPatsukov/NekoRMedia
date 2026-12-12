@@ -1,12 +1,13 @@
 // The Graphics tab's right panel: the selected layer's settings (a solid's colour and size, a text's words and look,
 // footage and nested compositions' timing, a shape layer's shapes, the masks) and its Effect Controls; with nothing
 // selected, the composition's own settings.
-import { FX, fxDef, newEffect } from "../fx";
+import { FX, newEffect } from "../fx";
+import { MFX, anyFxDef as fxDef, mfxDef, newMfx } from "./mfx";
 import { fontFamilies } from "../fonts";
 import { getLang, t, type I18nKey as Key } from "../i18n";
 import { h, icon, iconButton, showMenu, type MenuItem } from "../ui";
 import { defLabel, isBusy, keyControls, valueEditor } from "./controls";
-import { uid, type Interp, type Prop } from "../model";
+import { uid, type Effect, type Interp, type Prop } from "../model";
 import {
   DASH_PARAMS,
   GRAD_PARAMS,
@@ -30,6 +31,7 @@ import {
   type TextAnimator,
   type TextBasis,
 } from "./model";
+import { naturalOf } from "./render";
 import { layerBox } from "./viewer";
 import { M, changed, comp, compById, edit, onChange, primary } from "./state";
 
@@ -475,25 +477,30 @@ function effectsSection(c: Comp, l: Layer): HTMLElement {
       refreshers.push(k.refresh, v.refresh);
       return h("div", { class: "mo-line" }, k.el, h("span", { class: "mo-lbl" }, defLabel(p)), v.el);
     });
-    return h("div", { class: "mo-fx" }, head, ...params);
+    const hasPoints = !!mfxDef(e.type)?.params.some((p) => p.point);
+    return h("div", { class: "mo-fx" }, head, ...params, hasPoints ? h("p", { class: "mo-hint" }, t("mo.fxPointsHint")) : null);
   });
   return sec(t("mo.effects"), ...blocks, add);
 }
 
-/** The video editor's picture effects, by name (sound effects do nothing on a picture). */
+/** Graphics' own generators and distortions in two submenus, then the video editor's picture effects, by name. */
 function fxMenu(l: Layer): MenuItem[] {
   const ru = getLang() === "ru";
-  return FX.slice()
-    .sort((a, b) => (ru ? a.labelRu : a.label).localeCompare(ru ? b.labelRu : b.label))
-    .map((d) => ({
-      label: ru ? d.labelRu : d.label,
-      run: () =>
-        edit(() => {
-          const e = newEffect(d.type);
-          l.fx.push(e);
-          M.open.add(l.id);
-          M.open.add(`${l.id}/fx`);
-          M.open.add(`${l.id}/fx/${e.id}`);
-        }),
-    }));
+  const name = (d: { label: string; labelRu: string }) => (ru ? d.labelRu : d.label);
+  const byName = <T extends { label: string; labelRu: string }>(list: T[]) => list.slice().sort((a, b) => name(a).localeCompare(name(b)));
+  const added = (e: Effect) => {
+    l.fx.push(e);
+    M.open.add(l.id);
+    M.open.add(`${l.id}/fx`);
+    M.open.add(`${l.id}/fx/${e.id}`);
+  };
+  const c = comp();
+  const own = (grp: "generate" | "distort") =>
+    byName(MFX.filter((d) => d.grp === grp)).map((d) => ({ label: name(d), run: () => edit(() => added(newMfx(d.type, c ? naturalOf(c, l) : [1920, 1080]))) }));
+  return [
+    { label: t("mo.fxGenerate"), sub: () => own("generate") },
+    { label: t("mo.fxDistort"), sub: () => own("distort") },
+    { sep: true },
+    ...byName(FX).map((d) => ({ label: name(d), run: () => edit(() => added(newEffect(d.type))) })),
+  ];
 }
