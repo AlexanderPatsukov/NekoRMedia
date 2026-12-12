@@ -7,7 +7,7 @@ import { getLang, t } from "../i18n";
 import type { Prop } from "../model";
 import { h, icon, scrub } from "../ui";
 import { addOrRemoveKey, ensure, keyAt, propOf, setValue, toggleAnim } from "./keys";
-import { DASH_PARAMS, GRAD_PARAMS, PAINT_PARAMS, SHAPE_PARAMS, TA_PROPS, TA_RANGE, TP_FIRST, XF_DEFS, evalAt, hasExpr, layerLocal, propValue, xfDefault, type Comp, type Layer, type NumDef, type XfName } from "./model";
+import { DASH_PARAMS, GRAD_PARAMS, PAINT_PARAMS, SHAPE_PARAMS, TA_PROPS, TA_RANGE, TP_FIRST, X3_DEFS, XF_DEFS, defaultZoom, evalAt, hasExpr, layerLocal, propValue, xfDefault, type Comp, type Layer, type NumDef, type XfName } from "./model";
 import { naturalOf } from "./render";
 import { M, changed, commit, edit, snap } from "./state";
 
@@ -50,6 +50,12 @@ export function defOf(c: Comp, l: Layer, path: string): { def: Def; value: numbe
     return d ? { def: d, value: d.def } : null;
   }
   if (kind === "tp") return l.textPath ? { def: TP_FIRST, value: TP_FIRST.def } : null;
+  if (kind === "x3") {
+    const d = X3_DEFS.find((p) => p.key === id);
+    if (!d) return null;
+    // a camera's lens starts at the default camera's (the composition seen as it is at depth 0)
+    return { def: d, value: id === "zoom" || id === "focus" ? [defaultZoom(c)] : d.def };
+  }
   if (kind === "remap") {
     const d: NumDef = { key: "remap", label: "Time Remap", labelRu: "Перераспределение времени", def: [l.in], step: 1 / c.fps, min: 0, unit: " s", decimals: 3 };
     return { def: d, value: [l.in] };

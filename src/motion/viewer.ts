@@ -16,6 +16,8 @@ import {
   flatten,
   insidePolygon,
   invert,
+  is3D,
+  isSpace,
   mul,
   layerOn,
   newMask,
@@ -35,6 +37,7 @@ import {
   type PathData,
 } from "./model";
 import { beginFrame, drawComp, framesReady, layerMatrix, naturalOf, prepare } from "./render";
+import { cameraAt, corners, dir, local4, planeOf, project, pt, screenMove, unproject, world4, type V3 } from "./three";
 import { M, changed, comp, commit, edit, layerById, onChange, primary, selLayers, selectLayer, setTime, snap, type Tool } from "./state";
 
 interface View {
@@ -180,6 +183,57 @@ export function layerBox(c: Comp, l: Layer, time: number): [number, number, numb
 }
 
 const matOf = (c: Comp, l: Layer) => layerMatrix(c, l, M.time);
+const natFn = (c: Comp) => (q: Layer) => naturalOf(c, q);
+
+/** Where a light is on screen (composition pixels), null behind the camera. */
+function lightAt(c: Comp, l: Layer): [number, number] | null {
+  const q = project(cameraAt(c, M.time, natFn(c)), pt(world4(c, l, M.time, natFn(c)), 0, 0, 0));
+  return q ? [q[0], q[1]] : null;
+}
+
+/** A 3D layer's outline as the camera sees it, in screen pixels (null when a corner is behind the camera). */
+function screenCorners(c: Comp, l: Layer): [number, number][] | null {
+  const b = layerBox(c, l, M.time);
+  const cs = corners(cameraAt(c, M.time, natFn(c)), planeOf(c, l, M.time, natFn(c), [b[0], b[1], b[2] - b[0], b[3] - b[1]]));
+  return cs.every((q) => q) ? (cs as [number, number][]).map((q) => toScreen(q[0], q[1])) : null;
+}
+
+/** A light: a small sun where it is and, picked, a line to where it shines. */
+function drawLight(c: Comp, l: Layer, sel: boolean) {
+  const at = lightAt(c, l);
+  if (!at) return;
+  const g = ctx;
+  const [x, y] = toScreen(at[0], at[1]);
+  g.save();
+  g.strokeStyle = sel ? "#ffd84a" : "rgba(255,216,74,0.7)";
+  g.lineWidth = 1.2;
+  g.beginPath();
+  g.arc(x, y, 5, 0, Math.PI * 2);
+  for (let i = 0; i < 8; i++) {
+    const a = (i * Math.PI) / 4;
+    g.moveTo(x + Math.cos(a) * 8, y + Math.sin(a) * 8);
+    g.lineTo(x + Math.cos(a) * 11, y + Math.sin(a) * 11);
+  }
+  g.stroke();
+  const type = l.light?.type ?? "point";
+  if (sel && (type === "spot" || type === "parallel")) {
+    const xp = xfAt(l, M.time, [0, 0], c).poi;
+    const parentM = l.parent ? world4(c, layerById(c, l.parent)!, M.time, natFn(c)) : null;
+    const wp: V3 = parentM ? pt(parentM, xp[0], xp[1], xp[2] ?? 0) : [xp[0], xp[1], xp[2] ?? 0];
+    const q = project(cameraAt(c, M.time, natFn(c)), wp);
+    if (q) {
+      const [px, py] = toScreen(q[0], q[1]);
+      g.setLineDash([4, 3]);
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(px, py);
+      g.stroke();
+      g.setLineDash([]);
+      g.strokeRect(px - 3, py - 3, 6, 6);
+    }
+  }
+  g.restore();
+}
 
 /** A shape layer's shapes as drawn at layer seconds `k` (keyed values, without expressions: quick enough to hover). */
 function drawnShapes(l: Layer, k: number): Drawn[] {
@@ -191,6 +245,19 @@ function drawnShapes(l: Layer, k: number): Drawn[] {
 function pick(c: Comp, x: number, y: number): Layer | undefined {
   for (const l of c.layers) {
     if (l.hidden || l.locked || !layerOn(l, M.time)) continue;
+    if (l.kind === "camera") continue;
+    if (l.kind === "light") {
+      const at = lightAt(c, l);
+      if (at && Math.hypot(at[0] - x, at[1] - y) * view.s < 12) return l;
+      continue;
+    }
+    if (is3D(l)) {
+      // the layer pixel under the pointer, through the camera
+      const b = layerBox(c, l, M.time);
+      const q = unproject(cameraAt(c, M.time, natFn(c)), planeOf(c, l, M.time, natFn(c), [b[0], b[1], b[2] - b[0], b[3] - b[1]]), x, y);
+      if (q && q[0] >= b[0] && q[0] <= b[2] && q[1] >= b[1] && q[1] <= b[3]) return l;
+      continue;
+    }
     const inv = invert(matOf(c, l));
     if (!inv) continue;
     const [lx, ly] = apply(inv, x, y);
@@ -255,8 +322,13 @@ function drawOverlay(c: Comp) {
   if (!M.guides) return;
   for (const l of c.layers) {
     if (l.hidden || !layerOn(l, M.time)) continue;
-    const m = matOf(c, l);
     const sel = M.sel.has(l.id);
+    if (l.kind === "light") {
+      drawLight(c, l, sel);
+      continue;
+    }
+    if (l.kind === "camera") continue;
+    const m = matOf(c, l);
     // nulls are seen only as their square
     if (l.kind === "null" && !sel) quad(m, layerBox(c, l, M.time), "rgba(200,60,60,0.8)", false);
     // masks of the selected layers, in their colours
@@ -273,11 +345,22 @@ function drawOverlay(c: Comp) {
       }
   }
   for (const l of selLayers()) {
-    if (!layerOn(l, M.time) || l.hidden) continue;
+    if (!layerOn(l, M.time) || l.hidden || l.kind === "camera" || l.kind === "light") continue;
     const m = matOf(c, l);
     const b = layerBox(c, l, M.time);
     const path = partPath(l);
-    if (!path) quad(m, b, l.label ?? ACCENT, true);
+    if (is3D(l)) {
+      // its outline as the camera sees it; moved by dragging, turned and scaled by its values
+      const sc = screenCorners(c, l);
+      if (sc && !path) {
+        g.strokeStyle = l.label ?? ACCENT;
+        g.lineWidth = 1;
+        g.beginPath();
+        sc.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+        g.closePath();
+        g.stroke();
+      }
+    } else if (!path) quad(m, b, l.label ?? ACCENT, true);
     // anchor point
     const x = xfAt(l, M.time, naturalOf(c, l), c);
     const [ax, ay] = toScreen(...apply(m, x.anchor[0], x.anchor[1]));
@@ -401,7 +484,8 @@ function fxPointDrag(e: PointerEvent, c: Comp, l: Layer, path: string) {
  * composition's). */
 function motionOf(c: Comp, l: Layer): { p: NonNullable<ReturnType<typeof propOf>>; pm: M2 } | null {
   const p = propOf(l, "xf:position");
-  if (!p?.anim || p.keys.length < 2) return null;
+  // a path through depth is not drawn (the viewer shows the camera's view only)
+  if (!p?.anim || p.keys.length < 2 || isSpace(l)) return null;
   const par = l.parent ? layerById(c, l.parent) : undefined;
   return { p, pm: par ? layerMatrix(c, par, M.time) : { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } };
 }
@@ -713,7 +797,7 @@ interface Hit {
 /** A handle of the selection under a screen point. */
 function handleAt(c: Comp, sx: number, sy: number): Hit | null {
   for (const l of selLayers()) {
-    if (!layerOn(l, M.time) || l.hidden) continue;
+    if (!layerOn(l, M.time) || l.hidden || l.kind === "camera" || l.kind === "light") continue;
     const m = matOf(c, l);
     const path = partPath(l);
     if (path) {
@@ -740,7 +824,7 @@ function handleAt(c: Comp, sx: number, sy: number): Hit | null {
     const x = xfAt(l, M.time, naturalOf(c, l), c);
     const [ax, ay] = toScreen(...apply(m, x.anchor[0], x.anchor[1]));
     if (Math.hypot(ax - sx, ay - sy) < 7) return { kind: "anchor", layer: l, i: -1 };
-    if (M.tool === "anchor") continue;
+    if (M.tool === "anchor" || isSpace(l)) continue;
     const hs = boxHandles(m, layerBox(c, l, M.time));
     for (let i = 0; i < hs.length; i++) if (Math.abs(hs[i].x - sx) < 6 && Math.abs(hs[i].y - sy) < 6) return { kind: "scale", layer: l, i };
     for (let i = 0; i < 4; i++) if (Math.hypot(hs[i].x - sx, hs[i].y - sy) < 22) return { kind: "rotate", layer: l, i };
@@ -847,10 +931,17 @@ function xfProp(c: Comp, l: Layer, name: "position" | "scale" | "rotation" | "an
   return ensure(l, `xf:${name}`, def)!;
 }
 
+/** Where a layer in 3D space is (its anchor point, a light's place), or null for a 2D layer. */
+function spacePoint(c: Comp, l: Layer): V3 | null {
+  if (!isSpace(l)) return null;
+  const x = xfAt(l, M.time, naturalOf(c, l), c);
+  return l.kind === "light" || l.kind === "camera" ? pt(world4(c, l, M.time, natFn(c)), 0, 0, 0) : pt(world4(c, l, M.time, natFn(c)), x.anchor[0], x.anchor[1], x.anchor[2] ?? 0);
+}
+
 function moveDrag(e: PointerEvent, c: Comp, x0: number, y0: number) {
   const before = snap();
   const layers = selLayers().filter((l) => !l.locked);
-  const start = layers.map((l) => ({ l, pos: xfAt(l, M.time, naturalOf(c, l), c).position.slice(), inv: parentInv(c, l) }));
+  const start = layers.map((l) => ({ l, pos: xfAt(l, M.time, naturalOf(c, l), c).position.slice(), inv: parentInv(c, l), at: spacePoint(c, l) }));
   // a layer whose parent is also selected moves with it
   const moving = start.filter((s) => !s.l.parent || !M.sel.has(s.l.parent));
   let moved = false;
@@ -863,9 +954,15 @@ function moveDrag(e: PointerEvent, c: Comp, x0: number, y0: number) {
       if (!moved && Math.hypot(dx, dy) * view.s < 2) return;
       moved = true;
       for (const s of moving) {
+        if (s.at) {
+          // in space: across the camera's view, at the layer's depth
+          const d = screenMove(c, s.l, M.time, natFn(c), s.at, dx, dy);
+          setValue(c, s.l, xfProp(c, s.l, "position"), [s.pos[0] + d[0], s.pos[1] + d[1], (s.pos[2] ?? 0) + d[2]], M.time);
+          continue;
+        }
         const ddx = s.inv.a * dx + s.inv.c * dy,
           ddy = s.inv.b * dx + s.inv.d * dy;
-        setValue(c, s.l, xfProp(c, s.l, "position"), [s.pos[0] + ddx, s.pos[1] + ddy], M.time);
+        setValue(c, s.l, xfProp(c, s.l, "position"), [s.pos[0] + ddx, s.pos[1] + ddy, ...s.pos.slice(2)], M.time);
       }
       changed("doc");
     },
@@ -902,7 +999,7 @@ function scaleDrag(e: PointerEvent, c: Comp, l: Layer, i: number) {
         sx = x0.scale[0] * k;
         sy = x0.scale[1] * k;
       }
-      setValue(c, l, xfProp(c, l, "scale"), [sx, sy], M.time);
+      setValue(c, l, xfProp(c, l, "scale"), [sx, sy, ...x0.scale.slice(2)], M.time);
       changed("doc");
     },
     () => commit(before),
@@ -945,6 +1042,15 @@ function anchorDrag(e: PointerEvent, c: Comp, l: Layer) {
       const inv = invert(m);
       if (!inv) return;
       const [lx, ly] = apply(inv, x, y);
+      if (isSpace(l)) {
+        // the position moves by the anchor's move through the layer's own turn and scale, so nothing shifts
+        const x0 = xfAt(l, M.time, naturalOf(c, l), c);
+        const d = dir(local4(c, l, M.time, naturalOf(c, l)), lx - x0.anchor[0], ly - x0.anchor[1], 0);
+        setValue(c, l, xfProp(c, l, "anchor"), [lx, ly, x0.anchor[2] ?? 0], M.time);
+        setValue(c, l, xfProp(c, l, "position"), [x0.position[0] + d[0], x0.position[1] + d[1], (x0.position[2] ?? 0) + d[2]], M.time);
+        changed("doc");
+        return;
+      }
       const [wx, wy] = apply(parentInv(c, l), ...apply(m, lx, ly));
       setValue(c, l, xfProp(c, l, "anchor"), [lx, ly], M.time);
       setValue(c, l, xfProp(c, l, "position"), [wx, wy], M.time);
@@ -1240,7 +1346,13 @@ export function nudge(dx: number, dy: number) {
       if (q.locked) continue;
       const inv = parentInv(c, q);
       const pos = xfAt(q, M.time, naturalOf(c, q), c).position;
-      setValue(c, q, xfProp(c, q, "position"), [pos[0] + inv.a * dx + inv.c * dy, pos[1] + inv.b * dx + inv.d * dy], M.time);
+      const at = spacePoint(c, q);
+      if (at) {
+        const d = screenMove(c, q, M.time, natFn(c), at, dx, dy);
+        setValue(c, q, xfProp(c, q, "position"), [pos[0] + d[0], pos[1] + d[1], (pos[2] ?? 0) + d[2]], M.time);
+        continue;
+      }
+      setValue(c, q, xfProp(c, q, "position"), [pos[0] + inv.a * dx + inv.c * dy, pos[1] + inv.b * dx + inv.d * dy, ...pos.slice(2)], M.time);
     }
   });
 }

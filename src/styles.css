@@ -2627,6 +2627,7 @@ button.gb-check { padding: 0; cursor: default; }
 .mo-num { width: 18px; text-align: right; color: var(--text-3); font-size: 11px; flex: none; }
 .mo-sw { width: 18px; height: 18px; display: grid; place-items: center; border: 0; background: none; color: var(--text-3); padding: 0; cursor: pointer; flex: none; }
 .mo-sw.on { color: var(--text); }
+.mo-sw-gap { width: 18px; height: 18px; flex: none; }
 .mo-twirl { width: 16px; height: 18px; display: grid; place-items: center; border: 0; background: none; color: var(--text-2); padding: 0; cursor: pointer; flex: none; }
 .mo-lname { flex: 1; min-width: 60px; overflow: hidden; text-overflow: ellipsis; cursor: grab; }
 .mo-rename { flex: 1; min-width: 60px; height: 18px; background: var(--app); color: var(--text); border: 1px solid var(--blue); }

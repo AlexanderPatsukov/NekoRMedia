@@ -11,7 +11,13 @@ import { uid, type Effect, type Interp, type Prop } from "../model";
 import {
   DASH_PARAMS,
   GRAD_PARAMS,
+  LIGHT_TYPES,
   SHAPE_OPS,
+  X3_DEFS,
+  set3D,
+  x3Keys,
+  type Falloff,
+  type LightType,
   TA_PROPS,
   TA_RANGE as TA_RANGE_DEFS,
   TP_FIRST,
@@ -75,6 +81,8 @@ function render() {
   root.append(h("div", { class: "mo-ptitle" }, icon("layers", 13), h("span", {}, l.name)));
   const kind = kindSettings(c, l);
   if (kind) root.append(kind);
+  if (l.kind === "camera" || l.kind === "light") return;
+  if (l.kind !== "adjust") root.append(section3D(c, l));
   if (l.kind === "text" && l.text) root.append(textAnimSection(c, l), textPathSection(c, l));
   root.append(masksSection(c, l), effectsSection(c, l));
 }
@@ -133,7 +141,72 @@ function kindSettings(c: Comp, l: Layer): HTMLElement | null {
       return sec(t("mo.adjust"), h("p", { class: "mo-hint" }, t("mo.adjustHint")));
     case "null":
       return sec(t("mo.null"), h("p", { class: "mo-hint" }, t("mo.nullHint")));
+    case "camera":
+      return cameraSettings(c, l);
+    case "light":
+      return lightSettings(c, l);
   }
+}
+
+/** Keyable camera, light or material values: a line each with its stopwatch. */
+function x3Lines(c: Comp, l: Layer): HTMLElement[] {
+  return x3Keys(l).map((key) => {
+    const path = `x3:${key}`;
+    const d = X3_DEFS.find((x) => x.key === key)!;
+    const k = keyControls(c, l, path);
+    const v = valueEditor(c, l, path);
+    refreshers.push(k.refresh, v.refresh);
+    return h("div", { class: "mo-line" }, k.el, h("span", { class: "mo-lbl" }, defLabel(d)), v.el);
+  });
+}
+
+const check = (label: string, on: boolean, flip: () => void) =>
+  h("label", { class: "mo-check" }, h("input", { type: "checkbox", checked: on, onchange: () => edit(flip) }), label);
+
+function cameraSettings(c: Comp, l: Layer): HTMLElement {
+  return sec(
+    t("mo.camera"),
+    h("div", { class: "mo-line mo-wrap" }, check(t("mo.camPoi"), !l.oneNode, () => (l.oneNode = !l.oneNode || undefined)), check(t("mo.camDof"), !!l.dof, () => (l.dof = !l.dof || undefined))),
+    ...x3Lines(c, l),
+    h("p", { class: "mo-hint" }, t("mo.cameraHint")),
+  );
+}
+
+function lightSettings(c: Comp, l: Layer): HTMLElement {
+  const o = (l.light ??= { type: "point", falloff: "none", shadows: false });
+  const type = h("select", { class: "sel", onchange: () => edit(() => (o.type = type.value as LightType)) }, ...LIGHT_TYPES.map((x) => h("option", { value: x }, t(`mo.light.${x}` as Key))));
+  type.value = o.type;
+  const fall = h("select", { class: "sel", onchange: () => edit(() => (o.falloff = fall.value as Falloff)) }, ...(["none", "smooth", "inverse"] as const).map((x) => h("option", { value: x }, t(`mo.falloff.${x}` as Key))));
+  fall.value = o.falloff;
+  return sec(
+    t("mo.lightSec"),
+    line(t("mo.lightType"), type),
+    o.type === "point" || o.type === "spot" ? line(t("mo.falloff"), fall) : null,
+    o.type !== "ambient" ? h("div", { class: "mo-line" }, check(t("mo.castsShadowsLight"), o.shadows, () => (o.shadows = !o.shadows))) : null,
+    ...x3Lines(c, l),
+    h("p", { class: "mo-hint" }, t(o.type === "ambient" ? "mo.ambientHint" : "mo.lightHint")),
+  );
+}
+
+/** The 3D switch and, when it is on, how the layer takes the lights (After Effects' Material Options). */
+function section3D(c: Comp, l: Layer): HTMLElement {
+  const on = check(t("mo.layer3d"), !!l.threeD, () => set3D(l, !l.threeD));
+  if (!l.threeD || l.kind === "null") return sec(t("mo.space3d"), h("div", { class: "mo-line" }, on), h("p", { class: "mo-hint" }, t("mo.space3dHint")));
+  const casts = h(
+    "select",
+    { class: "sel", onchange: () => edit(() => (l.casts = (casts.value || undefined) as Layer["casts"])) },
+    h("option", { value: "" }, t("mo.off")),
+    h("option", { value: "on" }, t("mo.on")),
+    h("option", { value: "only" }, t("mo.only")),
+  );
+  casts.value = l.casts ?? "";
+  return sec(
+    t("mo.space3d"),
+    h("div", { class: "mo-line" }, on),
+    line(t("mo.castsShadows"), casts),
+    h("div", { class: "mo-line mo-wrap" }, check(t("mo.takesShadows"), !l.noShadows, () => (l.noShadows = !l.noShadows || undefined)), check(t("mo.takesLights"), !l.noLights, () => (l.noLights = !l.noLights || undefined))),
+    ...x3Lines(c, l),
+  );
 }
 
 function textSettings(l: Layer): HTMLElement {

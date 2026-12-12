@@ -13,6 +13,9 @@ import {
   footageLayer,
   newComp,
   nullLayer,
+  cameraLayer,
+  lightLayer,
+  LIGHT_TYPES,
   prop,
   shapeLayer,
   sourceTime,
@@ -306,6 +309,11 @@ function addMenu(): MenuItem[] {
     { label: t("mo.add.shape"), run: () => addLayer(shapeLayer(c, 0, `${t("mo.shapeLayer")} ${count(c, "shape")}`)) },
     { label: t("mo.add.null"), run: () => addLayer(nullLayer(c, 0, `${t("mo.null")} ${count(c, "null")}`)) },
     { label: t("mo.add.adjust"), run: () => addLayer(adjustLayer(c, 0, `${t("mo.adjust")} ${count(c, "adjust")}`)) },
+    { label: t("mo.add.camera"), run: () => addLayer(cameraLayer(c, 0, `${t("mo.camera")} ${count(c, "camera")}`)) },
+    {
+      label: t("mo.add.light"),
+      sub: () => LIGHT_TYPES.map((x) => ({ label: t(`mo.light.${x}`), run: () => addLayer(lightLayer(c, 0, x, `${t("mo.light")} ${count(c, "light")}`)) })),
+    },
     { sep: true },
     {
       label: t("mo.add.footage"),
