@@ -8,8 +8,9 @@
 // the level meters.
 import { api, fileUrl } from "./backend";
 import { DSP_TYPES, DSP_WORKLET, type DspConfig } from "./audiodsp";
-import { REPAIR_FX, compressorParams } from "./fx";
+import { REPAIR_FX, compressorParams, fxActive } from "./fx";
 import type { Clip } from "./model";
+import { clipLocal } from "./model";
 import { mediaById } from "./store";
 
 let ctx: AudioContext | null = null;
@@ -72,6 +73,8 @@ interface Chain {
   tail: AudioNode;
   dsp: AudioWorkletNode | null;
   dspKey: string;
+  /** which worklet stages are inside their range (sent when it changes) */
+  dspOn: string;
   gain: GainNode;
 }
 const chains = new WeakMap<HTMLMediaElement, Chain>();
@@ -118,6 +121,7 @@ function chainFor(el: HTMLMediaElement): Chain {
     tail: high,
     dsp: null,
     dspKey: "",
+    dspOn: "",
     gain: a.createGain(),
   };
   let node: AudioNode = c.src;
@@ -132,8 +136,9 @@ const fxv = (clip: Clip, type: string, key: string, d: number) => {
   const e = fxOf(clip, type);
   return e ? e.params[key]?.v[0] ?? d : null;
 };
+/** glides to `v` in a few ms: an effect switching on or off at its range's edge would click otherwise */
 const set = (p: AudioParam, v: number) => {
-  if (Math.abs(p.value - v) > 1e-4) p.value = v;
+  if (Math.abs(p.value - v) > 1e-4) p.setTargetAtTime(v, audio().currentTime, 0.004);
 };
 const db = (v: number) => Math.pow(10, v / 20);
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
@@ -151,10 +156,23 @@ function dspConfig(clip: Clip): DspConfig | null {
   return Object.keys(cfg).length ? cfg : null;
 }
 
-/** puts the worklet in (or takes it out) and sends it the clip's settings when they changed */
-function applyDsp(c: Chain, clip: Clip) {
+/**
+ * Puts the worklet in (or takes it out) and sends it the clip's settings when they changed, and which of its stages
+ * are inside their range at clip-local time `local` (a stage with a range is fed the sound only there).
+ */
+function applyDsp(c: Chain, clip: Clip, local: number) {
   const cfg = dspConfig(clip);
   const key = cfg ? JSON.stringify(cfg) : "";
+  const on: Record<string, number> = {};
+  for (const type of DSP_TYPES) {
+    const e = fxOf(clip, type);
+    if (e?.range) on[type] = fxActive(e, local) ? 1 : 0;
+  }
+  const onKey = JSON.stringify(on);
+  if (c.dsp && onKey !== c.dspOn) {
+    c.dsp.port.postMessage({ on });
+    c.dspOn = onKey;
+  }
   if (key === c.dspKey) return;
   if (cfg && !c.dsp) {
     if (dspState !== "ready") return;
@@ -163,14 +181,22 @@ function applyDsp(c: Chain, clip: Clip) {
     c.tail.disconnect();
     c.tail.connect(c.dsp).connect(c.gain);
   }
-  if (c.dsp) c.dsp.port.postMessage(cfg ?? {});
+  if (c.dsp) {
+    c.dsp.port.postMessage({ cfg: cfg ?? {}, on });
+    c.dspOn = onKey;
+  }
   c.dspKey = key;
 }
 
-/** Routes an audio clip's element through the graph and applies its effects and gain (linear). */
-export function applyAudio(el: HTMLMediaElement, clip: Clip, gain: number) {
+/**
+ * Routes an audio clip's element through the graph and applies its effects and gain (linear) at timeline time `t`:
+ * an effect with a range is on only inside it.
+ */
+export function applyAudio(el: HTMLMediaElement, full: Clip, gain: number, t: number) {
   const c = chainFor(el);
   el.volume = 1;
+  const local = clipLocal(full, t);
+  const clip: Clip = { ...full, fx: (full.fx ?? []).filter((e) => fxActive(e, local)) };
   const hp = fxv(clip, "voice", "highpass", 80);
   const presence = fxv(clip, "voice", "presence", 3);
   const amount = fxv(clip, "voice", "compress", 50);
@@ -216,7 +242,7 @@ export function applyAudio(el: HTMLMediaElement, clip: Clip, gain: number) {
   set(c.low.gain, fxv(clip, "eq", "low", 0) ?? 0);
   set(c.mid.gain, fxv(clip, "eq", "mid", 0) ?? 0);
   set(c.high.gain, fxv(clip, "eq", "high", 0) ?? 0);
-  applyDsp(c, clip);
+  applyDsp(c, full, local);
   set(c.gain.gain, gain);
 }
 
@@ -233,7 +259,9 @@ export function onDenoiseReady(fn: () => void) {
 function repairKey(clip: Clip): string {
   const parts = REPAIR_FX.flatMap((type) => {
     const e = fxOf(clip, type);
-    return e ? [`${type}:${JSON.stringify(Object.fromEntries(Object.entries(e.params).map(([k, v]) => [k, v.v[0]])))}`] : [];
+    // a range is in clip-local time; the copy is in source time, which the speed maps to
+    const range = e?.range ? `@${e.range.join(",")}x${clip.speed}` : "";
+    return e ? [`${type}:${JSON.stringify(Object.fromEntries(Object.entries(e.params).map(([k, v]) => [k, v.v[0]])))}${range}`] : [];
   });
   return parts.join(";");
 }

@@ -30,7 +30,14 @@ const point = (m: Mapping) => (v: number[]) => [v[0] * m.k + m.ox, v[1] * m.k + 
 const times = (k: number) => (v: number[]) => v.map((x) => x * k);
 
 /** Effect params measured in the layer's own (natural) pixels: they follow the layer's scale. */
-const NATURAL_PX: Record<string, string[]> = { blur: ["radius"], frame: ["radius", "border"] };
+const NATURAL_PX: Record<string, string[]> = {
+  blur: ["radius"],
+  frame: ["radius", "border"],
+  pixelate: ["size"],
+  glow: ["radius"],
+  grain: ["size"],
+  rgbsplit: ["amount"],
+};
 
 function mapFx(fx: Effect[] | undefined, k: number, natural: boolean) {
   for (const e of fx ?? []) {

@@ -4,9 +4,14 @@
 //! AudioWorklet: src/audiodsp.ts is its twin, line for line, so what is heard while editing is what gets exported.
 //! Every effect is static (no keyframes); the stages always run in this order:
 //! gate, distortion, chorus, flanger, phaser, echo, reverb, width, limiter.
+//! An effect with a range works only inside it: the stage is fed the sound only there (faded in and out over
+//! RANGE_RAMP) and the rest passes by it untouched, so an echo or a reverb rings out after the range ends.
 
 use crate::model::Clip;
 use std::f32::consts::PI;
+
+/// the stages, in the order they run
+const ORDER: [&str; 9] = ["gate", "distortion", "chorus", "flanger", "phaser", "echo", "reverb", "width", "limiter"];
 
 fn param(clip: &Clip, kind: &str, key: &str, d: f32) -> Option<f32> {
     let e = clip.fx.iter().find(|e| e.on && e.kind == kind)?;
@@ -320,13 +325,33 @@ pub struct Dsp {
     reverb: Option<Reverb>,
     width: Option<Width>,
     limiter: Option<Limiter>,
+    /// each stage's effect (by ORDER) when it has a range
+    ranged: [Option<crate::model::Effect>; 9],
+    sr: f64,
+}
+
+/// Runs a stage on a part of the sound: `m` of it goes through the stage, the rest passes by (see the module doc).
+fn part(m: f32, l: &mut f32, r: &mut f32, run: impl FnOnce(&mut f32, &mut f32)) {
+    if m >= 1.0 {
+        run(l, r);
+        return;
+    }
+    let (dl, dr) = (*l * (1.0 - m), *r * (1.0 - m));
+    *l *= m;
+    *r *= m;
+    run(l, r);
+    *l += dl;
+    *r += dr;
 }
 
 impl Dsp {
     /// The clip's stages at `sr`; None when it has none of these effects.
     pub fn new(clip: &Clip, sr: f32) -> Option<Dsp> {
         let p = |kind: &str, key: &str, d: f32| param(clip, kind, key, d);
-        let mut d = Dsp::default();
+        let mut d = Dsp { sr: sr as f64, ..Dsp::default() };
+        for (i, kind) in ORDER.iter().enumerate() {
+            d.ranged[i] = clip.fx.iter().find(|e| e.on && e.kind == *kind && e.range.is_some()).cloned();
+        }
         if let (Some(thr), Some(range)) = (p("gate", "threshold", -45.0), p("gate", "range", -40.0)) {
             let att = p("gate", "attack", 5.0).unwrap_or(5.0);
             let rel = p("gate", "release", 150.0).unwrap_or(150.0);
@@ -394,37 +419,44 @@ impl Dsp {
         any.then_some(d)
     }
 
-    /// Runs the stages over interleaved stereo samples, in place.
-    pub fn process(&mut self, buf: &mut [f32]) {
-        for f in buf.chunks_exact_mut(2) {
+    /// Runs the stages over interleaved stereo samples, in place; `local0` is the first sample's clip-local time.
+    pub fn process(&mut self, buf: &mut [f32], local0: f64) {
+        let mut m = [1f32; 9];
+        for (i, f) in buf.chunks_exact_mut(2).enumerate() {
+            let local = local0 + i as f64 / self.sr;
+            for (k, e) in self.ranged.iter().enumerate() {
+                if let Some(e) = e {
+                    m[k] = e.mix(local) as f32;
+                }
+            }
             let (a, b) = f.split_at_mut(1);
             let (l, r) = (&mut a[0], &mut b[0]);
             if let Some(s) = &mut self.gate {
-                s.run(l, r);
+                part(m[0], l, r, |l, r| s.run(l, r));
             }
             if let Some(s) = &mut self.drive {
-                s.run(l, r);
+                part(m[1], l, r, |l, r| s.run(l, r));
             }
             if let Some(s) = &mut self.chorus {
-                s.run(l, r);
+                part(m[2], l, r, |l, r| s.run(l, r));
             }
             if let Some(s) = &mut self.flanger {
-                s.run(l, r);
+                part(m[3], l, r, |l, r| s.run(l, r));
             }
             if let Some(s) = &mut self.phaser {
-                s.run(l, r);
+                part(m[4], l, r, |l, r| s.run(l, r));
             }
             if let Some(s) = &mut self.echo {
-                s.run(l, r);
+                part(m[5], l, r, |l, r| s.run(l, r));
             }
             if let Some(s) = &mut self.reverb {
-                s.run(l, r);
+                part(m[6], l, r, |l, r| s.run(l, r));
             }
             if let Some(s) = &mut self.width {
-                s.run(l, r);
+                part(m[7], l, r, |l, r| s.run(l, r));
             }
             if let Some(s) = &mut self.limiter {
-                s.run(l, r);
+                part(m[8], l, r, |l, r| s.run(l, r));
             }
         }
     }
@@ -442,7 +474,7 @@ mod tests {
         for (k, v) in params {
             ps.insert(k.to_string(), serde_json::from_value::<Prop>(serde_json::json!({ "v": [v] })).unwrap());
         }
-        c.fx.push(Effect { kind: kind.into(), on: true, params: ps, data: HashMap::new() });
+        c.fx.push(Effect { kind: kind.into(), on: true, params: ps, data: HashMap::new(), range: None });
         c
     }
 
@@ -456,7 +488,7 @@ mod tests {
     fn limiter_holds_the_ceiling() {
         let mut d = Dsp::new(&clip_with("limiter", &[("ceiling", -6.0)]), 48000.0).unwrap();
         let mut buf: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.05).sin()).collect();
-        d.process(&mut buf);
+        d.process(&mut buf, 0.0);
         assert!(buf.iter().all(|v| v.abs() <= db(-6.0) + 1e-4));
     }
 
@@ -466,11 +498,29 @@ mod tests {
         let mut buf = vec![0f32; 48000];
         buf[0] = 1.0;
         buf[1] = 1.0;
-        d.process(&mut buf);
+        d.process(&mut buf, 0.0);
         // the click comes back 100 ms (4800 frames) later, smoothed by the damping
         let near: f32 = buf[4800 * 2..4810 * 2].iter().map(|v| v.abs()).sum();
         assert!(near > 0.01, "{near}");
         assert!(buf[2000 * 2].abs() < 1e-6);
+    }
+
+    #[test]
+    fn echo_works_only_inside_its_range() {
+        let mut c = clip_with("echo", &[("time", 100.0), ("feedback", 0.0), ("mix", 100.0)]);
+        c.fx[0].range = Some([0.5, 1.0]);
+        let mut d = Dsp::new(&c, 48000.0).unwrap();
+        let mut buf = vec![0f32; 96000];
+        // a click before the range (0.1 s) and one inside it (0.6 s); the buffer starts at clip-local 0
+        for f in [4800, 28800] {
+            buf[f * 2] = 1.0;
+            buf[f * 2 + 1] = 1.0;
+        }
+        d.process(&mut buf, 0.0);
+        let near = |f: usize| -> f32 { buf[f * 2..(f + 10) * 2].iter().map(|v| v.abs()).sum() };
+        assert!(near(9600) < 1e-6, "an echo of the click outside the range");
+        assert!(near(33600) > 0.01, "no echo inside the range");
+        assert!((buf[4800 * 2] - 1.0).abs() < 1e-6, "the sound outside the range changed");
     }
 
     #[test]
@@ -479,7 +529,7 @@ mod tests {
         let mut buf = vec![0f32; 96000];
         buf[0] = 1.0;
         buf[1] = 1.0;
-        d.process(&mut buf);
+        d.process(&mut buf, 0.0);
         let tail: f32 = buf[48000..].iter().map(|v| v.abs()).sum();
         assert!(tail > 0.01 && buf.iter().all(|v| v.is_finite() && v.abs() < 4.0), "{tail}");
     }
@@ -488,7 +538,7 @@ mod tests {
     fn gate_closes_on_quiet_sound() {
         let mut d = Dsp::new(&clip_with("gate", &[("threshold", -20.0), ("range", -60.0)]), 48000.0).unwrap();
         let mut buf = vec![0.01f32; 48000];
-        d.process(&mut buf);
+        d.process(&mut buf, 0.0);
         assert!(buf[47998].abs() < 0.001);
     }
 
@@ -496,7 +546,7 @@ mod tests {
     fn width_zero_is_mono() {
         let mut d = Dsp::new(&clip_with("width", &[("width", 0.0)]), 48000.0).unwrap();
         let mut buf = vec![1.0, 0.0, 0.5, -0.5];
-        d.process(&mut buf);
+        d.process(&mut buf, 0.0);
         assert_eq!(buf, vec![0.5, 0.5, 0.0, 0.0]);
     }
 }

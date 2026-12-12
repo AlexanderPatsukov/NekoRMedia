@@ -47,6 +47,9 @@ export const FX: FxDef[] = [
       P("temperature", "Temperature", "Температура", 0, -100, 100, 0.5, "", 1),
       P("tint", "Tint", "Оттенок", 0, -100, 100, 0.5, "", 1),
       P("hue", "Hue", "Тон", 0, -180, 180, 0.5, "°", 1),
+      P("shadows", "Shadows", "Тени", 0, -100, 100, 0.5, "", 1),
+      P("highlights", "Highlights", "Света", 0, -100, 100, 0.5, "", 1),
+      P("vibrance", "Vibrance", "Красочность", 0, -100, 100, 0.5, "", 1),
     ],
   },
   { type: "blur", label: "Gaussian blur", labelRu: "Размытие", icon: "droplet", params: [P("radius", "Blurriness", "Размытие", 20, 0, 300, 0.5, " px", 1)] },
@@ -94,6 +97,49 @@ export const FX: FxDef[] = [
       P("radius", "Corner radius", "Радиус углов", 60, 0, 2000, 1, " px", 0),
       P("border", "Border", "Обводка", 0, 0, 300, 0.5, " px", 1),
       { key: "color", label: "Border color", labelRu: "Цвет обводки", def: [255, 255, 255], step: 1, kind: "color" },
+    ],
+  },
+  {
+    type: "pixelate", label: "Pixelate", labelRu: "Мозаика", icon: "grid",
+    hint: "Big square pixels. With an adjustment layer and a mask it hides a face or a number plate.",
+    hintRu: "Крупные квадратные пиксели. С корректирующим слоем и маской прячет лицо или номер.",
+    params: [P("size", "Block size", "Размер блока", 24, 1, 400, 0.5, " px", 1)],
+  },
+  {
+    type: "glow", label: "Glow", labelRu: "Свечение", icon: "sun",
+    hint: "Bright parts shine and bleed light around them.",
+    hintRu: "Яркие места светятся и подсвечивают всё вокруг.",
+    params: [
+      P("amount", "Intensity", "Сила", 80, 0, 300, 0.5, "%", 1),
+      P("radius", "Radius", "Радиус", 30, 0, 300, 0.5, " px", 1),
+      P("threshold", "Threshold", "Порог яркости", 60, 0, 100, 0.5, "%", 1),
+    ],
+  },
+  {
+    type: "grain", label: "Film grain", labelRu: "Зерно плёнки", icon: "sparkle",
+    params: [P("amount", "Amount", "Сила", 25, 0, 100, 0.5, "%", 1), P("size", "Size", "Размер", 1.5, 0.5, 10, 0.1, " px", 1)],
+  },
+  {
+    type: "rgbsplit", label: "Chromatic aberration", labelRu: "Хроматическая аберрация", icon: "layers",
+    hint: "Red and blue drift apart, like a cheap lens or a glitch.",
+    hintRu: "Красный и синий расходятся в стороны, как у дешёвого объектива или при глитче.",
+    params: [P("amount", "Offset", "Сдвиг", 8, 0, 200, 0.1, " px", 1), P("angle", "Angle", "Угол", 0, -180, 180, 0.5, "°", 1)],
+  },
+  {
+    type: "lumakey", label: "Luma key", labelRu: "Яркостный ключ", icon: "eclipse",
+    hint: "Makes dark parts transparent: fire, sparks or smoke shot on black.",
+    hintRu: "Делает тёмное прозрачным: огонь, искры или дым, снятые на чёрном.",
+    params: [
+      P("threshold", "Threshold", "Порог", 15, 0, 100, 0.5, "%", 1),
+      P("softness", "Softness", "Мягкость", 15, 0, 100, 0.5, "%", 1),
+      { key: "invert", label: "Key out bright", labelRu: "Убирать светлое", def: [0], step: 1, kind: "bool" },
+    ],
+  },
+  {
+    type: "letterbox", label: "Cinema bars", labelRu: "Кинополосы", icon: "film",
+    params: [
+      P("ratio", "Aspect ratio", "Соотношение сторон", 2.39, 1, 4, 0.01, ":1", 2),
+      { key: "color", label: "Color", labelRu: "Цвет", def: [0, 0, 0], step: 1, kind: "color" },
     ],
   },
   {
@@ -379,14 +425,35 @@ export interface ResolvedFx {
   data?: Record<string, string>;
 }
 
+/** how long an effect with a range takes to come in and go out (s), so sound does not click (RANGE_RAMP in model.rs) */
+export const RANGE_RAMP = 0.01;
+/** how often film grain changes (per second; GRAIN_RATE in fx.rs) */
+const GRAIN_RATE = 24;
+
+/** On at clip-local time `local`: an effect with a range works only inside it (Effect::active in model.rs). */
+export function fxActive(e: Effect, local: number): boolean {
+  return e.on && (!e.range || (local >= e.range[0] && local < e.range[1]));
+}
+
+/** 0..1: how much of a sound effect is heard at `local`, with a short ramp at its range's edges (Effect::mix). */
+export function fxMix(e: Effect, local: number): number {
+  if (!e.range) return 1;
+  const c = (v: number) => Math.min(1, Math.max(0, v));
+  return c((local - e.range[0]) / RANGE_RAMP + 0.5) * c((e.range[1] - local) / RANGE_RAMP + 0.5);
+}
+
+/** The clip's effects on at timeline time `t`, with their values (twin of resolve in fx.rs). */
 export function resolveFx(c: Clip, t: number): ResolvedFx[] {
   if (!c.fx?.length) return [];
   const local = clipLocal(c, t);
-  return c.fx.filter((e) => e.on).map((e) => {
-    const v: Record<string, number[]> = {};
-    for (const [k, p] of Object.entries(e.params)) v[k] = evalProp(p, local);
-    return { type: e.type, v, data: e.data };
-  });
+  return c.fx
+    .filter((e) => fxActive(e, local))
+    .map((e) => {
+      const v: Record<string, number[]> = {};
+      for (const [k, p] of Object.entries(e.params)) v[k] = evalProp(p, local);
+      if (e.type === "grain") v.seed = [Math.floor(local * GRAIN_RATE)];
+      return { type: e.type, v, data: e.data };
+    });
 }
 
 /** Opacity multiplier from clip fade handles. */

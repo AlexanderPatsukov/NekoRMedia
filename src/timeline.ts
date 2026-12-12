@@ -1575,7 +1575,11 @@ function computeLibTarget(clientX: number, clientY: number, it: LibItem) {
     const at = cut.b ? cut.b.start : clipEnd(cut.a!);
     return { trackId: hit.clip.trackId, cut: at, a: cut.a, b: cut.b };
   }
-  if (it.kind !== "fade" && hit.clip.kind === "audio") return null;
+  // audio effects go on audio clips (or a video clip's linked audio), the rest on visual clips; fades on any
+  if (it.kind !== "fade") {
+    const hasAudio = hit.clip.kind === "audio" || linkedOf(hit.clip).some((x) => x.kind === "audio");
+    if (it.audio ? !hasAudio : hit.clip.kind === "audio") return null;
+  }
   return { trackId: hit.clip.trackId, clip: hit.clip };
 }
 

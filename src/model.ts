@@ -91,6 +91,8 @@ export interface Effect {
   params: Record<string, Prop>;
   /** non-numeric settings, e.g. { path } of a LUT file */
   data?: Record<string, string>;
+  /** works only on this part of the clip: [from, to) in clip-local seconds (clipLocal); absent = the whole clip */
+  range?: [number, number];
 }
 
 export interface Transition {
