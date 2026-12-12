@@ -11,7 +11,7 @@ interface Entry {
 }
 const cache = new Map<string, Entry>();
 
-function fontString(s: TextStyle, px: number) {
+export function fontString(s: TextStyle, px: number) {
   return `${s.italic ? "italic " : ""}${s.weight} ${px}px "${s.font}", "Inter Variable", "Segoe UI", sans-serif`;
 }
 
@@ -28,13 +28,13 @@ export function textMetrics(s: TextStyle): { w: number; h: number; lines: string
 }
 
 /** Room around the letters for outlines, glow and shadow. */
-function margin(s: TextStyle): number {
+export function margin(s: TextStyle): number {
   const sh = s.shadow ? (s.size * ((s.shadowBlur ?? 12) + (s.shadowDist ?? 4))) / 100 : 0;
   return s.strokeWidth + (s.stroke2Width ?? 0) + Math.max(sh, (s.glow ?? 0) * 1.5);
 }
 
 let mctx: CanvasRenderingContext2D | null = null;
-function measureCtx() {
+export function measureCtx() {
   if (!mctx) mctx = document.createElement("canvas").getContext("2d")!;
   return mctx;
 }

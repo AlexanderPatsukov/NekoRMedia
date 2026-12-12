@@ -6,6 +6,7 @@ import { GLRenderer } from "../gl";
 import { t } from "../i18n";
 import { askName, h } from "../ui";
 import { tangents } from "./curves";
+import { buildShapes, drawnBounds, drawnPoints, type Drawn } from "./shapeops";
 import { ensure, propOf, setValue } from "./keys";
 import {
   apply,
@@ -14,6 +15,7 @@ import {
   flatten,
   insidePolygon,
   invert,
+  mul,
   layerOn,
   newMask,
   newShape,
@@ -161,13 +163,11 @@ function local(e: PointerEvent | MouseEvent): [number, number] {
 export function layerBox(c: Comp, l: Layer, time: number): [number, number, number, number] {
   if (l.kind === "shape") {
     let b: [number, number, number, number] | null = null;
-    const k = time - l.start;
-    for (const s of l.shapes ?? []) {
-      if (!s.on) continue;
-      const v = shapeValues(s, k);
-      const pb = pathBounds(shapePath(s, v).path);
+    // what is drawn, after the repeaters and other operators
+    for (const d of drawnShapes(l, time - l.start)) {
+      const pb = drawnBounds([d]);
       if (!pb) continue;
-      const sw = s.stroke ? (v.strokeWidth?.[0] ?? 0) / 2 : 0;
+      const sw = d.s.stroke ? ((d.v.strokeWidth?.[0] ?? 0) / 2) * Math.hypot(d.m.a, d.m.b) : 0;
       const q: [number, number, number, number] = [pb[0] - sw, pb[1] - sw, pb[2] + sw, pb[3] + sw];
       b = b ? [Math.min(b[0], q[0]), Math.min(b[1], q[1]), Math.max(b[2], q[2]), Math.max(b[3], q[3])] : q;
     }
@@ -179,6 +179,12 @@ export function layerBox(c: Comp, l: Layer, time: number): [number, number, numb
 }
 
 const matOf = (c: Comp, l: Layer) => layerMatrix(c, l, M.time);
+
+/** A shape layer's shapes as drawn at layer seconds `k` (keyed values, without expressions: quick enough to hover). */
+function drawnShapes(l: Layer, k: number): Drawn[] {
+  const items = l.shapes ?? [];
+  return buildShapes(items, items.map((s) => (s.on ? shapeValues(s, k) : {})), k);
+}
 
 /** The topmost layer under a composition point (skipping hidden, locked and absent ones). */
 function pick(c: Comp, x: number, y: number): Layer | undefined {
@@ -192,12 +198,9 @@ function pick(c: Comp, x: number, y: number): Layer | undefined {
       if (l.kind === "shape") {
         // inside one of its outlines, or near a stroke
         const k = M.time - l.start;
-        const hit = (l.shapes ?? []).some((s) => {
-          if (!s.on) return false;
-          const v = shapeValues(s, k);
-          const { path, closed } = shapePath(s, v);
-          const pts = flatten(path, closed, 8);
-          return (closed && insidePolygon(pts, lx, ly)) || nearLine(pts, lx, ly, Math.max(6 / view.s, (v.strokeWidth?.[0] ?? 0) / 2));
+        const hit = drawnShapes(l, k).some((d) => {
+          const pts = drawnPoints(d, 8);
+          return (d.closed && insidePolygon(pts, lx, ly)) || nearLine(pts, lx, ly, Math.max(6 / view.s, (d.v.strokeWidth?.[0] ?? 0) / 2));
         });
         if (!hit) continue;
       }
@@ -290,12 +293,10 @@ function drawOverlay(c: Comp) {
     else drawMotionPath(c, l);
     // the outlines of a shape layer's shapes
     if (l.kind === "shape" && !path)
-      for (const s of l.shapes ?? []) {
-        if (!s.on) continue;
-        const sp = shapePath(s, shapeValues(s, M.time - l.start));
+      for (const d of drawnShapes(l, M.time - l.start)) {
         g.beginPath();
-        traceScreen(m, sp.path, sp.closed);
-        g.strokeStyle = M.part?.id === s.id ? "#ffd84a" : "rgba(78,160,240,0.55)";
+        traceScreen(mul(m, d.m), d.path, d.closed);
+        g.strokeStyle = M.part?.id === d.s.id ? "#ffd84a" : "rgba(78,160,240,0.55)";
         g.lineWidth = 1;
         g.stroke();
       }

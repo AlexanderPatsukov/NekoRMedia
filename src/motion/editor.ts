@@ -604,7 +604,7 @@ function splitLayers() {
       d.dur -= cut;
       d.in += cut * (d.speed || 1);
       // keys are in layer seconds: the second part's are counted from its own start
-      for (const p of [...Object.values(d.props), ...d.fx.flatMap((e) => Object.values(e.params)), ...(d.masks ?? []).flatMap((m) => [m.path, m.feather, m.opacity, m.expansion]), ...(d.shapes ?? []).flatMap((s) => Object.values(s.params))]) if (p) for (const k of p.keys) k.t -= cut;
+      for (const p of [...Object.values(d.props), ...d.fx.flatMap((e) => Object.values(e.params)), ...(d.masks ?? []).flatMap((m) => [m.path, m.feather, m.opacity, m.expansion]), ...(d.shapes ?? []).flatMap((s) => Object.values(s.params)), ...(d.textAnims ?? []).flatMap((a) => Object.values(a.props)), d.textPath?.first]) if (p) for (const k of p.keys) k.t -= cut;
       c.layers.splice(c.layers.indexOf(l), 0, d);
     }
   });
@@ -621,7 +621,7 @@ function trimTo(side: "in" | "out") {
         l.start = M.time;
         l.dur -= d;
         l.in = Math.max(0, l.in + d * (l.speed || 1));
-        for (const p of [l.remap, ...Object.values(l.props), ...l.fx.flatMap((e) => Object.values(e.params)), ...(l.masks ?? []).flatMap((m) => [m.path, m.feather, m.opacity, m.expansion]), ...(l.shapes ?? []).flatMap((s) => Object.values(s.params))]) if (p) for (const k of p.keys) k.t -= d;
+        for (const p of [l.remap, ...Object.values(l.props), ...l.fx.flatMap((e) => Object.values(e.params)), ...(l.masks ?? []).flatMap((m) => [m.path, m.feather, m.opacity, m.expansion]), ...(l.shapes ?? []).flatMap((s) => Object.values(s.params)), ...(l.textAnims ?? []).flatMap((a) => Object.values(a.props)), l.textPath?.first]) if (p) for (const k of p.keys) k.t -= d;
       }
     }
   });
@@ -795,7 +795,7 @@ export function keyMotion(e: KeyboardEvent): boolean {
       for (const l of selLayers()) {
         M.open.add(l.id);
         M.open.add(`${l.id}/xf`);
-        if (k === "u") for (const g of ["masks", "fx", "shapes"]) M.open.add(`${l.id}/${g}`);
+        if (k === "u") for (const g of ["masks", "fx", "shapes", "text"]) M.open.add(`${l.id}/${g}`);
       }
       changed("doc");
       return done();
@@ -809,6 +809,8 @@ export function keyMotion(e: KeyboardEvent): boolean {
           if (kind === "fx") (M.open.add(`${l.id}/fx`), M.open.add(`${l.id}/fx/${id}`));
           if (kind === "mask") (M.open.add(`${l.id}/masks`), M.open.add(`${l.id}/mk/${id}`));
           if (kind === "shape") (M.open.add(`${l.id}/shapes`), M.open.add(`${l.id}/sh/${id}`));
+          if (kind === "ta") (M.open.add(`${l.id}/text`), M.open.add(`${l.id}/ta/${id}`));
+          if (kind === "tp") (M.open.add(`${l.id}/text`), M.open.add(`${l.id}/tp`));
         }
       }
       changed("doc");
@@ -841,6 +843,8 @@ function withExpr(l: Layer): { path: string }[] {
   for (const e of l.fx) for (const [k, p] of Object.entries(e.params)) add(`fx:${e.id}:${k}`, p);
   for (const m of l.masks ?? []) for (const k of ["feather", "opacity", "expansion"]) add(`mask:${m.id}:${k}`, (m as unknown as Record<string, { expr?: string }>)[k]);
   for (const s of l.shapes ?? []) for (const [k, p] of Object.entries(s.params)) add(`shape:${s.id}:${k}`, p);
+  for (const a of l.textAnims ?? []) for (const [k, p] of Object.entries(a.props)) add(`ta:${a.id}:${k}`, p);
+  add("tp:first", l.textPath?.first);
   add("remap", l.remap);
   return out;
 }
