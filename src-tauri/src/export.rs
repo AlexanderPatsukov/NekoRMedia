@@ -128,39 +128,98 @@ impl Drop for AudioReader {
 /// ffmpeg filters for a clip's audio effects. The same parameter mapping drives the WebAudio preview (src/audiofx.ts).
 pub fn audio_fx_filters(clip: &Clip) -> Vec<String> {
     let mut out = Vec::new();
-    for e in clip.fx.iter().filter(|e| e.on) {
-        let v = |k: &str, d: f64| e.params.get(k).map(|p| p.v.first().copied().unwrap_or(d)).unwrap_or(d);
-        match e.kind.as_str() {
-            "voice" => {
-                let hp = v("highpass", 80.0);
-                let presence = v("presence", 3.0);
-                let amount = v("compress", 50.0).clamp(0.0, 100.0);
-                if hp > 20.0 {
-                    out.push(format!("highpass=f={hp:.0}:p=2"));
-                }
-                if presence.abs() > 0.05 {
-                    out.push(format!("equalizer=f=3000:t=q:w=1.2:g={presence:.2}"));
-                }
-                if amount > 0.5 {
-                    let (thr, ratio, makeup) = compressor_params(amount);
-                    out.push(format!("acompressor=threshold={thr:.2}dB:ratio={ratio:.3}:attack=5:release=120:knee=6"));
-                    out.push(format!("volume={makeup:.2}dB"));
-                }
-            }
-            "eq" => {
-                let (lo, mid, hi) = (v("low", 0.0), v("mid", 0.0), v("high", 0.0));
-                if lo.abs() > 0.05 {
-                    out.push(format!("bass=f=120:g={lo:.2}:t=s:w=0.7"));
-                }
-                if mid.abs() > 0.05 {
-                    out.push(format!("equalizer=f=1000:t=q:w=0.9:g={mid:.2}"));
-                }
-                if hi.abs() > 0.05 {
-                    out.push(format!("treble=f=8000:g={hi:.2}:t=s:w=0.7"));
-                }
-            }
-            _ => {}
+    let fx = |kind: &str| clip.fx.iter().find(|e| e.on && e.kind == kind);
+    let val = |e: &crate::model::Effect, k: &str, d: f64| e.params.get(k).map(|p| p.v.first().copied().unwrap_or(d)).unwrap_or(d);
+    // a fixed order, whatever the order in the clip's list (the preview's chain is fixed the same way)
+    if let Some(e) = fx("voice") {
+        let hp = val(e, "highpass", 80.0);
+        let presence = val(e, "presence", 3.0);
+        let amount = val(e, "compress", 50.0).clamp(0.0, 100.0);
+        if hp > 20.0 {
+            out.push(format!("highpass=f={hp:.0}:p=2"));
         }
+        if presence.abs() > 0.05 {
+            out.push(format!("equalizer=f=3000:t=q:w=1.2:g={presence:.2}"));
+        }
+        if amount > 0.5 {
+            let (thr, ratio, makeup) = compressor_params(amount);
+            out.push(format!("acompressor=threshold={thr:.2}dB:ratio={ratio:.3}:attack=5:release=120:knee=6"));
+            out.push(format!("volume={makeup:.2}dB"));
+        }
+    }
+    if let Some(e) = fx("hum") {
+        // mains hum: deep cuts at the frequency and its harmonics
+        let (f, n, q) = hum_params(val(e, "freq", 50.0), val(e, "harmonics", 4.0), val(e, "q", 30.0));
+        for k in 1..=n {
+            out.push(format!("equalizer=f={:.1}:t=q:w={q:.2}:g={HUM_CUT}", f * k as f64));
+        }
+    }
+    if let Some(e) = fx("filter") {
+        let (lo, hi) = (val(e, "lowcut", 20.0), val(e, "highcut", 20000.0));
+        if lo > 20.5 {
+            out.push(format!("highpass=f={lo:.1}:p=2"));
+        }
+        if hi < 19999.5 {
+            out.push(format!("lowpass=f={hi:.1}:p=2"));
+        }
+    }
+    if let Some(e) = fx("compressor") {
+        let thr = val(e, "threshold", -20.0).clamp(-60.0, 0.0);
+        let ratio = val(e, "ratio", 4.0).clamp(1.0, 20.0);
+        let attack = val(e, "attack", 10.0).clamp(0.1, 200.0);
+        let release = val(e, "release", 150.0).clamp(10.0, 1000.0);
+        let makeup = val(e, "makeup", 0.0).clamp(0.0, 24.0);
+        out.push(format!("acompressor=threshold={thr:.2}dB:ratio={ratio:.3}:attack={attack:.2}:release={release:.1}:knee=6"));
+        if makeup > 0.05 {
+            out.push(format!("volume={makeup:.2}dB"));
+        }
+    }
+    if let Some(e) = fx("eq") {
+        let (lo, mid, hi) = (val(e, "low", 0.0), val(e, "mid", 0.0), val(e, "high", 0.0));
+        if lo.abs() > 0.05 {
+            out.push(format!("bass=f=120:g={lo:.2}:t=s:w=0.7"));
+        }
+        if mid.abs() > 0.05 {
+            out.push(format!("equalizer=f=1000:t=q:w=0.9:g={mid:.2}"));
+        }
+        if hi.abs() > 0.05 {
+            out.push(format!("treble=f=8000:g={hi:.2}:t=s:w=0.7"));
+        }
+    }
+    out
+}
+
+/// how deep the hum filter cuts each harmonic (dB)
+pub const HUM_CUT: f64 = -40.0;
+
+/// hum filter: base frequency (50 or 60 Hz), how many harmonics, their Q (shared with the preview)
+pub fn hum_params(freq: f64, harmonics: f64, q: f64) -> (f64, u32, f64) {
+    let f = if freq >= 55.0 { 60.0 } else { 50.0 };
+    (f, harmonics.round().clamp(1.0, 8.0) as u32, q.clamp(5.0, 100.0))
+}
+
+/// The ffmpeg filters of a clip's repair effects (clicks, clipping, noise, sibilance), which run once over the whole
+/// source into a cached copy (they are too slow, or have no Web Audio twin, to run live). Empty when it has none.
+pub fn repair_filters(clip: &Clip) -> Vec<String> {
+    let mut out = Vec::new();
+    let fx = |kind: &str| clip.fx.iter().find(|e| e.on && e.kind == kind);
+    let val = |e: &crate::model::Effect, k: &str, d: f64| e.params.get(k).map(|p| p.v.first().copied().unwrap_or(d)).unwrap_or(d);
+    if let Some(e) = fx("declip") {
+        // a lower threshold finds more clipped stretches
+        let s = val(e, "strength", 50.0).clamp(0.0, 100.0);
+        out.push(format!("adeclip=t={:.1}", 25.0 - s * 0.24));
+    }
+    if let Some(e) = fx("declick") {
+        let s = val(e, "strength", 50.0).clamp(0.0, 100.0);
+        out.push(format!("adeclick=t={:.2}", 8.0 - s * 0.07));
+    }
+    if let Some(e) = fx("denoise") {
+        let amount = val(e, "amount", 12.0).clamp(1.0, 40.0).round();
+        out.push(format!("highpass=f=60,afftdn=nr={amount}:nf=-30:tn=1"));
+    }
+    if let Some(e) = fx("deess") {
+        let s = val(e, "strength", 50.0).clamp(0.0, 100.0) / 100.0;
+        out.push(format!("deesser=i={s:.2}:m={:.2}:s=o", 0.3 + 0.6 * s));
     }
     out
 }
@@ -263,6 +322,8 @@ fn mix_audio(
     let mut mix = vec![0f32; block * 2];
     let mut tmp = vec![0f32; block * 2];
     let mut readers: HashMap<String, AudioReader> = HashMap::new();
+    // each reader's reverb, echo… (src/audiodsp.rs), run on what it reads
+    let mut dsps: HashMap<String, crate::audiodsp::Dsp> = HashMap::new();
     let mut pos: u64 = 0;
     while pos < total_samples {
         if cancel.load(Ordering::Relaxed) {
@@ -288,6 +349,9 @@ fn mix_audio(
                 match AudioReader::open(src, &cc, dur_src) {
                     Ok(r) => {
                         readers.insert(e.key.clone(), r);
+                        if let Some(d) = crate::audiodsp::Dsp::new(c, SR as f32) {
+                            dsps.insert(e.key.clone(), d);
+                        }
                     }
                     Err(_) => continue,
                 }
@@ -301,6 +365,9 @@ fn mix_audio(
             }
             let len = s1 - s0;
             r.read(&mut tmp[..len * 2]);
+            if let Some(d) = dsps.get_mut(&e.key) {
+                d.process(&mut tmp[..len * 2]);
+            }
             let mut gain = 1.0f32;
             for i in 0..len {
                 // evaluate gain every 64 samples (smooth enough, cheap)
@@ -312,6 +379,7 @@ fn mix_audio(
             }
         }
         readers.retain(|id, _| clips.iter().any(|e| &e.key == id && e.clip.end() > t1));
+        dsps.retain(|id, _| readers.contains_key(id));
         for s in &mut mix[..n * 2] {
             *s = s.clamp(-1.0, 1.0);
         }
@@ -987,4 +1055,43 @@ pub fn render_still(project: &Project, rasters: &HashMap<String, Raster>, t: f64
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod audio_fx_tests {
+    use super::*;
+    use crate::model::{Effect, Prop};
+
+    fn clip(effects: &[(&str, &[(&str, f64)])]) -> Clip {
+        let mut c: Clip = serde_json::from_str(r#"{"id":"a","kind":"audio","trackId":"t","start":0,"dur":1}"#).unwrap();
+        for (kind, params) in effects {
+            let params = params.iter().map(|(k, v)| (k.to_string(), serde_json::from_value::<Prop>(serde_json::json!({ "v": [v] })).unwrap())).collect();
+            c.fx.push(Effect { kind: kind.to_string(), on: true, params, data: Default::default() });
+        }
+        c
+    }
+
+    #[test]
+    fn filters_keep_a_fixed_order() {
+        // listed eq first, compressor second: still compressor before eq, as the preview runs them
+        let c = clip(&[("eq", &[("low", 3.0)]), ("compressor", &[("threshold", -18.0)]), ("filter", &[("lowcut", 100.0)])]);
+        let f = audio_fx_filters(&c);
+        assert!(f[0].starts_with("highpass=f=100"), "{f:?}");
+        assert!(f[1].starts_with("acompressor"), "{f:?}");
+        assert!(f[2].starts_with("bass="), "{f:?}");
+    }
+
+    #[test]
+    fn hum_cuts_each_harmonic() {
+        let f = audio_fx_filters(&clip(&[("hum", &[("freq", 60.0), ("harmonics", 3.0)])]));
+        assert_eq!(f.len(), 3);
+        assert!(f[2].starts_with("equalizer=f=180.0"), "{f:?}");
+    }
+
+    #[test]
+    fn repair_only_for_repair_effects() {
+        assert!(repair_filters(&clip(&[("reverb", &[])])).is_empty());
+        let f = repair_filters(&clip(&[("denoise", &[]), ("declick", &[])]));
+        assert!(f[0].starts_with("adeclick") && f[1].contains("afftdn"), "{f:?}");
+    }
 }

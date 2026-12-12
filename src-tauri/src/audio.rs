@@ -77,22 +77,30 @@ pub fn loudness_of_mix(mix: &Path, sr: u32) -> anyhow::Result<Loudness> {
 }
 
 /// A noise-reduced copy of the source's first audio stream (cached; `amount` is the reduction in dB).
-pub fn denoised(path: &str, amount: f64, cache_dir: &Path) -> anyhow::Result<String> {
-    let amount = amount.clamp(1.0, 40.0).round();
+/// A copy of `path`'s audio run through `filters` (the clip's repair effects: export::repair_filters), cached by
+/// what was asked; the clip then plays and exports from it.
+pub fn repaired(path: &str, filters: &[String], cache_dir: &Path) -> anyhow::Result<String> {
+    use std::hash::{Hash, Hasher};
+    if filters.is_empty() {
+        anyhow::bail!("no repair effects");
+    }
+    let chain = filters.join(",");
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    chain.hash(&mut hs);
     let key = crate::media::cache_key(path);
-    let out = cache_dir.join(format!("{key}_nr{amount}.wav"));
+    let out = cache_dir.join(format!("{key}_fx{:016x}.wav", hs.finish()));
     if out.exists() {
         return Ok(out.to_string_lossy().into_owned());
     }
-    let tmp = cache_dir.join(format!("{key}_nr{amount}.part.wav"));
+    let tmp = out.with_extension("part.wav");
     let mut cmd = ffmpeg::ffmpeg()?;
     cmd.args(["-y", "-hide_banner", "-nostats"]).arg("-i").arg(path);
-    // afftdn: spectral denoiser with noise floor tracking; a gentle highpass removes rumble first
-    cmd.args(["-map", "0:a:0", "-af", &format!("highpass=f=60,afftdn=nr={amount}:nf=-30:tn=1"), "-ar", "48000", "-c:a", "pcm_s16le"]);
+    // 48 kHz first: the filters' settings assume it
+    cmd.args(["-map", "0:a:0", "-af", &format!("aresample=48000,{chain}"), "-ar", "48000", "-c:a", "pcm_f32le"]);
     cmd.arg(&tmp);
     let log = stderr_of(cmd)?;
     if !tmp.exists() {
-        anyhow::bail!("noise reduction failed: {}", log.lines().last().unwrap_or(""));
+        anyhow::bail!("audio repair failed: {}", log.lines().last().unwrap_or(""));
     }
     std::fs::rename(&tmp, &out)?;
     Ok(out.to_string_lossy().into_owned())

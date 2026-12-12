@@ -3847,6 +3847,7 @@ mod tests {
     /// NV_FPS record too, see below).
     #[test]
     #[ignore]
+    #[cfg(windows)]
     fn preview_smoothness_of_a_real_display() {
         let var = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let (secs, w, h) = (var("NV_SECS", 12), var("NV_W", 2560), var("NV_H", 1440));
