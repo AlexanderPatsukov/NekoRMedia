@@ -4,15 +4,23 @@
 import { fxDef, type FxDef, type ParamDef } from "../fx";
 import type { Effect, Prop } from "../model";
 import { uid } from "../model";
+import { PRESETS } from "./particles";
+import { ParticleGL, type SimIn } from "./particlesgl";
 
 export interface MfxParam extends ParamDef {
   /** a place on the layer: the default is a fraction of the layer's size */
   point?: boolean;
+  /** a size on the layer: the default is a fraction of the layer's size (no handle in the viewer) */
+  scaled?: boolean;
+  /** a heading in the effect's panel above this setting */
+  group?: string;
+  groupRu?: string;
 }
 
 export interface MfxDef extends FxDef {
   params: MfxParam[];
-  kind: "gen" | "warp";
+  /** gen: a generator; warp: a distortion; sim: particles (drawn by particlesgl.ts, not a shader of its own) */
+  kind: "gen" | "warp" | "sim";
   /** generators: drawn over the picture (over) or added to it (add) */
   mode?: "over" | "add";
   /** distortions: what lies past the layer's edge (clear, clamp, repeat, mirror) */
@@ -23,11 +31,15 @@ export interface MfxDef extends FxDef {
   prep?: (v: Record<string, number[]>, size: [number, number]) => Record<string, number[]>;
 }
 
-type Grp = "generate" | "distort";
+type Grp = "generate" | "distort" | "simulate";
 const P = (key: string, label: string, labelRu: string, def: number[], step: number, min?: number, max?: number, unit = "", decimals = 0): MfxParam => ({ key, label, labelRu, def, step, min, max, unit, decimals, kind: "num" });
 const PT = (key: string, label: string, labelRu: string, def: [number, number]): MfxParam => ({ key, label, labelRu, def, step: 1, decimals: 1, kind: "num", point: true });
 const COL = (key: string, label: string, labelRu: string, def: [number, number, number]): MfxParam => ({ key, label, labelRu, def, step: 1, min: 0, max: 255, kind: "color" });
 const B = (key: string, label: string, labelRu: string, def: number): MfxParam => ({ key, label, labelRu, def: [def], step: 1, min: 0, max: 1, kind: "bool" });
+const CH = (key: string, label: string, labelRu: string, def: number, options: [string, string][]): MfxParam => ({ key, label, labelRu, def: [def], step: 1, min: 0, max: options.length - 1, kind: "choice", options });
+const SC = (key: string, label: string, labelRu: string, def: [number, number]): MfxParam => ({ key, label, labelRu, def, step: 1, min: 0, decimals: 1, unit: " px", kind: "num", scaled: true });
+/** Starts a group of settings in the panel. */
+const G = (label: string, labelRu: string, p: MfxParam): MfxParam => ({ ...p, group: label, groupRu: labelRu });
 const EVO = P("evolution", "Evolution", "Эволюция", [0], 1, undefined, undefined, "°", 1);
 
 /** Every generator ends with these: where it draws and how strongly. */
@@ -348,6 +360,64 @@ export const MFX: (MfxDef & { grp: Grp })[] = [
   return q.xy / q.z;
 }`,
   }),
+  // ------------------------------------------------------------ simulate
+  def("particles", "Particles", "Частицы", "sparkle", "simulate", {
+    kind: "sim",
+    glsl: "",
+    params: [
+      G("Emitter", "Излучатель", CH("emitter", "Emitter", "Излучатель", 0, [["Point", "Точка"], ["Line", "Линия"], ["Box", "Прямоугольник"], ["Disc", "Круг"], ["Ring", "Кольцо"], ["Layer pixels", "Пиксели слоя"]])),
+      PT("position", "Position", "Положение", [0.5, 0.75]),
+      SC("esize", "Emitter size", "Размер излучателя", [0.2, 0.2]),
+      P("erot", "Emitter rotation", "Поворот излучателя", [0], 0.5, undefined, undefined, "°", 1),
+      CH("mode", "Emission", "Выпуск", 0, [["Stream", "Поток"], ["Burst", "Вспышка"]]),
+      P("rate", "Particles a second", "Частиц в секунду", [120], 1, 0, 20000, "", 1),
+      P("burst", "Particles a burst", "Частиц за вспышку", [400], 1, 0, 20000),
+      P("burstAt", "Burst at", "Вспышка в", [0], 0.01, undefined, undefined, " s", 2),
+      P("burstEvery", "Burst again every", "Повторять вспышку каждые", [0], 0.01, 0, 1000, " s", 2),
+      P("prerun", "Pre-run", "Предзапуск", [0], 0.1, 0, 60, " s", 1),
+      P("life", "Life", "Жизнь", [2], 0.01, 0.01, 120, " s", 2),
+      P("lifeRand", "Life random", "Разброс жизни", [30], 0.5, 0, 100, "%", 1),
+      CH("dirMode", "Direction", "Направление", 0, [["Directional", "Направленно"], ["All ways", "Во все стороны"], ["Both ways", "В обе стороны"], ["Outwards", "Наружу"]]),
+      P("direction", "Angle", "Угол", [0], 0.5, undefined, undefined, "°", 1),
+      P("spread", "Spread", "Разброс угла", [40], 0.5, 0, 360, "°", 1),
+      P("speed", "Speed", "Скорость", [400], 1, -20000, 20000, " px/s", 1),
+      P("speedRand", "Speed random", "Разброс скорости", [40], 0.5, 0, 100, "%", 1),
+      P("inherit", "Emitter speed", "Скорость от излучателя", [0], 1, -500, 500, "%", 1),
+      P("seed", "Random seed", "Случайное зерно", [1], 1, 0, 100000),
+      G("Physics", "Физика", P("gravity", "Gravity", "Гравитация", [500], 1, -20000, 20000, " px/s²", 1)),
+      { ...P("wind", "Wind", "Ветер", [0, 0], 1, -20000, 20000, " px/s²", 1) },
+      P("drag", "Air resistance", "Сопротивление воздуха", [0.3], 0.01, 0, 50, "", 2),
+      P("turb", "Turbulence", "Турбулентность", [0], 1, 0, 20000, " px/s", 1),
+      P("turbScale", "Turbulence size", "Размер вихрей", [250], 1, 4, 20000, " px", 1),
+      P("turbSpeed", "Turbulence change", "Изменение вихрей", [1], 0.01, -100, 100, "", 2),
+      P("attract", "Attractor force", "Сила притяжения", [0], 1, -100000, 100000, " px/s²", 1),
+      PT("attractAt", "Attractor", "Точка притяжения", [0.5, 0.35]),
+      P("attractR", "Attractor radius", "Радиус притяжения", [200], 1, 1, 20000, " px", 1),
+      B("floorOn", "Floor", "Пол", 0),
+      PT("floor", "Floor height", "Высота пола", [0.5, 0.95]),
+      P("bounce", "Bounce", "Отскок", [40], 0.5, 0, 100, "%", 1),
+      G("Particle", "Частица", CH("ptype", "Type", "Вид", 1, [["Soft dot", "Мягкая точка"], ["Glow", "Свечение"], ["Circle", "Круг"], ["Square", "Квадрат"], ["Star", "Звезда"], ["Spark", "Искра"], ["Smoke", "Дым"], ["Ring", "Кольцо"], ["Bubble", "Пузырь"], ["Composition", "Композиция"]])),
+      P("size", "Size", "Размер", [14], 0.1, 0, 5000, " px", 1),
+      P("sizeRand", "Size random", "Разброс размера", [50], 0.5, 0, 100, "%", 1),
+      CH("sizeLife", "Size over life", "Размер за жизнь", 2, [["Steady", "Постоянный"], ["Grows", "Растёт"], ["Shrinks", "Уменьшается"], ["Grows, then shrinks", "Растёт, потом уменьшается"]]),
+      P("stretch", "Stretch with speed", "Растяжение по скорости", [0], 0.05, 0, 100, "", 2),
+      P("feather", "Softness", "Мягкость", [50], 0.5, 0, 100, "%", 1),
+      P("rot", "Rotation", "Поворот", [0], 0.5, undefined, undefined, "°", 1),
+      P("rotRand", "Rotation random", "Разброс поворота", [0], 0.5, 0, 360, "°", 1),
+      P("spin", "Spin", "Вращение", [0], 1, -10000, 10000, "°/s", 1),
+      P("spinRand", "Spin random", "Разброс вращения", [0], 1, 0, 10000, "°/s", 1),
+      P("opacity", "Opacity", "Непрозрачность", [100], 0.5, 0, 100, "%", 1),
+      P("opRand", "Opacity random", "Разброс непрозрачности", [0], 0.5, 0, 100, "%", 1),
+      CH("opLife", "Opacity over life", "Непрозрачность за жизнь", 1, [["Steady", "Постоянная"], ["Fades out", "Гаснет"], ["Fades in and out", "Появляется и гаснет"], ["Flickers", "Мерцает"]]),
+      COL("color1", "Color at birth", "Цвет при рождении", [255, 210, 120]),
+      COL("color2", "Color at death", "Цвет в конце", [255, 80, 30]),
+      P("colorRand", "Hue random", "Разброс оттенка", [0], 0.5, 0, 100, "%", 1),
+      B("fromPixels", "Color from layer pixels", "Цвет из пикселей слоя", 0),
+      G("Rendering", "Вывод", CH("blend", "Blend", "Наложение", 1, [["Normal", "Обычное"], ["Add (glow)", "Сложение (свечение)"]])),
+      CH("layerPic", "Layer picture", "Картинка слоя", 0, [["Hidden", "Скрыта"], ["Under particles", "Под частицами"], ["Until the burst", "До вспышки"]]),
+      P("mix", "Opacity", "Непрозрачность эффекта", [100], 0.5, 0, 100, "%", 1),
+    ],
+  }),
 ];
 
 export const mfxDef = (type: string) => MFX.find((d) => d.type === type);
@@ -360,10 +430,23 @@ export function newMfx(type: string, size: [number, number]): Effect {
   const d = mfxDef(type)!;
   const params: Record<string, Prop> = {};
   for (const p of d.params) {
-    const v = p.point ? [p.def[0] * size[0], p.def[1] * size[1]] : p.def.slice();
+    const v = p.point || p.scaled ? [p.def[0] * size[0], p.def[1] * size[1]] : p.def.slice();
     params[p.key] = { v, anim: false, keys: [] };
   }
   return { id: uid("e"), type, on: true, params };
+}
+
+/** A particle effect with a ready-made look: positions and sizes in the preset are fractions of the layer. */
+export function particlePreset(id: string, size: [number, number]): Effect {
+  const e = newMfx("m.particles", size);
+  const pr = PRESETS.find((x) => x.id === id);
+  const d = mfxDef("m.particles")!;
+  for (const [key, v] of Object.entries(pr?.v ?? {})) {
+    const p = d.params.find((x) => x.key === key);
+    if (!p) continue;
+    e.params[key].v = p.point || p.scaled ? [v[0] * size[0], v[1] * size[1]] : v.slice();
+  }
+  return e;
 }
 
 // ------------------------------------------------------------ corner pin
@@ -573,7 +656,10 @@ export class MfxRunner {
    * Applies the effects in order to `src`, a picture of a layer `size` pixels big. Returns the result (premultiplied,
    * rows bottom-up) and how many targets it took from `targets` (the caller gives them back after drawing).
    */
-  run(targets: Targets, src: PassTex, size: [number, number], fx: { type: string; v: Record<string, number[]> }[], time: number): { out: PassTex; taken: number } {
+  private parts: ParticleGL | null = null;
+  private partsBroken = false;
+
+  run(targets: Targets, src: PassTex, size: [number, number], fx: { type: string; v: Record<string, number[]>; sim?: SimIn }[], time: number): { out: PassTex; taken: number } {
     const gl = this.gl;
     let cur = src;
     let taken = 0;
@@ -583,6 +669,20 @@ export class MfxRunner {
     const blend = gl.isEnabled(gl.BLEND);
     for (const f of fx) {
       const d = mfxDef(f.type);
+      if (d?.kind === "sim") {
+        if (!f.sim || this.partsBroken) continue;
+        try {
+          this.parts ??= new ParticleGL(gl);
+        } catch (err) {
+          console.error("particles", err);
+          this.partsBroken = true;
+          continue;
+        }
+        const r = this.parts.run((w, h) => targets.takeSlot(w, h, false), cur, size, f.v, f.sim, time);
+        taken += r.taken;
+        cur = r.out;
+        continue;
+      }
       const prog = d && this.program(d);
       if (!d || !prog) continue;
       const s = targets.takeSlot(cur.w, cur.h, false);

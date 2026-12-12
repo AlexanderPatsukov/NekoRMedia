@@ -17,6 +17,7 @@ import {
   is3D,
   isSpace,
   flatten,
+  hasExpr,
   layerLocal,
   layerOn,
   localMatrix,
@@ -34,7 +35,9 @@ import {
   type Mask,
 } from "./model";
 import { setNaturalSize, setWorldOf } from "./expr";
-import { MfxRunner, isMfx } from "./mfx";
+import { MfxRunner, isMfx, mfxDef } from "./mfx";
+import type { PSource } from "./particles";
+import type { SimIn, SimTex } from "./particlesgl";
 import { PlaneRunner, type Caster } from "./plane3d";
 import { cameraAt, cocAt, corners, depthOf, flatMatrix, lightsAt, materialOf, planeOf, screenScale, type Cam, type Plane } from "./three";
 import { buildShapes, type Drawn } from "./shapeops";
@@ -129,6 +132,22 @@ function sourceOf(key: string, m: MediaItem): FrameSource | null {
 /** Source seconds for footage at composition time `t` (a still is always its one picture). */
 const footTime = (l: Layer, m: MediaItem, t: number, c: Comp) => (m.kind === "image" ? 0 : Math.max(0, Math.min(m.duration - 1e-3, sourceTime(l, t, c))));
 
+/** The compositions a layer's particles are drawn with (Composition particles), at their moment, looped. */
+function spriteComps(c: Comp, l: Layer, t: number, depth: number): { sub: Comp; time: number }[] {
+  if (depth + 1 >= MAX_DEPTH) return [];
+  const k = layerLocal(l, t);
+  const out: { sub: Comp; time: number }[] = [];
+  for (const e of l.fx) {
+    if (e.type !== "m.particles" || !fxActive(e, k) || !e.data?.comp) continue;
+    if (Math.round(e.params.ptype?.v[0] ?? 1) !== 9) continue;
+    const sub = compById(e.data.comp);
+    if (!sub || sub.id === c.id) continue;
+    const d = Math.max(1 / sub.fps, sub.dur);
+    out.push({ sub, time: ((k % d) + d) % d });
+  }
+  return out;
+}
+
 /**
  * Fetches the footage frames a composition shows at time `t` (nested ones too). The viewer does not wait for it;
  * the file render does, before each frame.
@@ -152,6 +171,7 @@ export async function prepare(c: Comp, t: number, maxW: number, chain = "", dept
       const sub = compById(l.compId);
       if (sub) jobs.push(prepare(sub, sourceTime(l, t, c), maxW, `${chain}${l.id}/`, depth + 1));
     }
+    for (const sp of spriteComps(c, l, t, depth)) jobs.push(prepare(sp.sub, sp.time, maxW, `${chain}${l.id}/sprite/`, depth + 1));
   }
   await Promise.all(jobs);
 }
@@ -180,6 +200,7 @@ export function framesReady(c: Comp, t: number, maxW: number, chain = "", depth 
       const sub = compById(l.compId);
       if (sub && !framesReady(sub, sourceTime(l, t, c), maxW, `${chain}${l.id}/`, depth + 1)) return false;
     }
+    for (const sp of spriteComps(c, l, t, depth)) if (!framesReady(sp.sub, sp.time, maxW, `${chain}${l.id}/sprite/`, depth + 1)) return false;
   }
   return true;
 }
@@ -223,7 +244,7 @@ export function layerFx(l: Layer, t: number, c?: Comp): ResolvedFx[] {
       const v: Record<string, number[]> = {};
       for (const [key, p] of Object.entries(e.params)) v[key] = propValue(p, k, p.v, c, l, `fx:${e.id}:${key}`);
       if (e.type === "grain") v.seed = [Math.floor(k * 24)];
-      return { type: e.type, v, data: e.data };
+      return { type: e.type, v, data: e.data, id: e.id };
     });
 }
 
@@ -242,6 +263,61 @@ export function layerMatrix(c: Comp, l: Layer, t: number, fx?: ResolvedFx[], see
 }
 
 // ------------------------------------------------------------ vector pictures
+
+/** A particle effect's settings at any moment of the layer (particles are worked out from their birth). */
+function particleSource(c: Comp, l: Layer, id: string): PSource {
+  const e = l.fx.find((x) => x.id === id);
+  const d = mfxDef("m.particles")!;
+  const nat = naturalOf(c, l);
+  const fallback = (key: string) => {
+    const pd = d.params.find((x) => x.key === key);
+    if (!pd) return [0];
+    return pd.point || pd.scaled ? [pd.def[0] * nat[0], pd.def[1] * nat[1]] : pd.def;
+  };
+  return {
+    v: (key, tl) => {
+      const p = e?.params[key];
+      if (!p) return fallback(key);
+      if (!p.anim && !hasExpr(p)) return p.v;
+      return propValue(p, tl, p.v, c, l, `fx:${id}:${key}`);
+    },
+    varies: (key) => {
+      const p = e?.params[key];
+      return !!p && ((p.anim && p.keys.length > 1) || hasExpr(p));
+    },
+  };
+}
+
+/**
+ * What the particle effects of a layer need besides their values: where the rest of their settings come from, the
+ * motion blur shutter, and a Composition particle's picture (drawn now, before the layer's own picture, which may
+ * use the same offscreen target). Returns them by effect id and how many render targets they took.
+ */
+function particleInputs(g: GLRenderer, c: Comp, l: Layer, t: number, fx: ResolvedFx[], o: DrawOpts, chain: string, depth: number): { sims: Map<string, SimIn>; took: number } {
+  const sims = new Map<string, SimIn>();
+  let took = 0;
+  const parts = fx.filter((f) => f.type === "m.particles" && f.id);
+  if (!parts.length) return { sims, took };
+  const shutter = shutterTimes(c, l, t) ? Math.max(0, Math.min(720, c.mb?.angle ?? 180)) / 360 / c.fps : 0;
+  const comb = combFor(g);
+  for (const f of parts) {
+    let sprite: SimTex | null = null;
+    const sub = Math.round(f.v.ptype?.[0] ?? 1) === 9 && f.data?.comp ? compById(f.data.comp) : undefined;
+    if (sub && sub.id !== c.id && depth + 1 < MAX_DEPTH) {
+      const d = Math.max(1 / sub.fps, sub.dur);
+      const k = layerLocal(l, t);
+      g.beginOffscreen(sub.width, sub.height, Math.min(1, 256 / Math.max(sub.width, sub.height)));
+      drawComp(g, sub, ((k % d) + d) % d, { ...o, bg: false }, `${chain}${l.id}/sprite/`, depth + 1);
+      const pic = g.endOffscreen();
+      // a copy of its own: the offscreen target is used again for the layer's picture
+      const kept = comb.run({ tex: pic.glTex, w: pic.w, h: pic.h, flip: false, premul: true }, null, 0);
+      took++;
+      sprite = { tex: kept.glTex, w: kept.w, h: kept.h, flip: false, premul: true };
+    }
+    sims.set(f.id!, { src: particleSource(c, l, f.id!), shutter, sprite });
+  }
+  return { sims, took };
+}
 
 const rgba = (c: number[], a: number) => `rgba(${Math.round(c[0])},${Math.round(c[1])},${Math.round(c[2])},${Math.max(0, Math.min(1, a))})`;
 
@@ -671,7 +747,7 @@ function planeRunner(g: GLRenderer): PlaneRunner {
  * The Graphics effects (generators, distortions) of a layer run on its picture `src`, `size` layer pixels big.
  * Returns the new picture and how many render targets to give back after drawing it.
  */
-function withMfx(g: GLRenderer, comb: Comb, src: GLTex | { tex: WebGLTexture; w: number; h: number; flip: boolean; premul: boolean }, size: [number, number], mf: ResolvedFx[], k: number): { pic: GLTex; taken: number } {
+function withMfx(g: GLRenderer, comb: Comb, src: GLTex | { tex: WebGLTexture; w: number; h: number; flip: boolean; premul: boolean }, size: [number, number], mf: (ResolvedFx & { sim?: SimIn })[], k: number): { pic: GLTex; taken: number } {
   const base = "glTex" in src ? { tex: src.glTex, w: src.w, h: src.h, flip: false, premul: !!src.premul } : src;
   const r = runnerFor(g).run(comb, base, size, mf, k);
   return { pic: { glTex: r.out.tex, w: r.out.w, h: r.out.h, rect: [0, 0, r.out.w, r.out.h], premul: true }, taken: r.taken };
@@ -827,6 +903,8 @@ function picture(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain
   const masked = activeMasks(l).length > 0;
   const slot = chain + l.id;
 
+  const pin = particleInputs(g, c, l, t, fx, o, chain, depth);
+
   const m = layerMatrix(c, l, xt, fx);
   const nat = naturalOf(c, l);
   // canvas pixels a layer pixel for vector layers: the view's scale times the layer's own (crisp when scaled up)
@@ -878,9 +956,9 @@ function picture(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain
       return null;
   }
 
-  let took = 0;
+  let took = pin.took;
   // generators and distortions need the picture as a texture, a solid's too
-  const mf = fx.filter((f) => isMfx(f.type));
+  const mf = fx.filter((f) => isMfx(f.type)).map((f) => (f.id && pin.sims.has(f.id) ? { ...f, sim: pin.sims.get(f.id) } : f));
   if (masked || mf.length) {
     // the layer's picture (a solid: a plain canvas of its colour) times its masks
     let base: { tex: WebGLTexture; w: number; h: number; flip: boolean; premul: boolean };
@@ -923,15 +1001,16 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
     const x = xfAt(l, xt, naturalOf(c, l), c);
     const masked = activeMasks(l).length > 0;
     if (x.opacity <= 0 || (!fx.length && !masked)) return;
+    const pin = particleInputs(g, c, l, t, fx, o, chain, depth);
     const snap = g.snapshot(W, H);
     let src: GLTex = snap;
     // generators and distortions first, then the masks keep the change to their area
-    const mf = fx.filter((f) => isMfx(f.type));
-    let taken = 0;
+    const mf = fx.filter((f) => isMfx(f.type)).map((f) => (f.id && pin.sims.has(f.id) ? { ...f, sim: pin.sims.get(f.id) } : f));
+    let taken = pin.took;
     if (mf.length) {
       const r = withMfx(g, comb, snap, [W, H], mf, k);
       src = r.pic;
-      taken = r.taken;
+      taken += r.taken;
     }
     const mc = masked ? maskCanvas(chain + l.id, c, l, [W, H], k, Math.min(snap.w, 2048), Math.min(snap.h, 2048)) : null;
     if (mc) (src = comb.run({ tex: src.glTex, w: src.w, h: src.h, flip: false, premul: !!src.premul }, { tex: comb.upload(mc), flip: true }, 1)), taken++;

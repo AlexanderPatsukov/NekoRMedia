@@ -7,6 +7,8 @@ import { t } from "../i18n";
 import { askName, h, toast } from "../ui";
 import { tangents } from "./curves";
 import { mfxDef } from "./mfx";
+import type { Effect } from "../model";
+import { particleShown } from "./particles";
 import { buildShapes, drawnBounds, drawnPoints, type Drawn } from "./shapeops";
 import { ensure, propOf, setValue } from "./keys";
 import {
@@ -415,15 +417,57 @@ function fxPoints(l: Layer): { path: string; fx: string; at: [number, number] }[
   for (const e of l.fx) {
     const d = e.on ? mfxDef(e.type) : undefined;
     if (!d) continue;
+    const val = (q: string) => {
+      const pp = e.params[q];
+      return pp ? (evalAt(pp, k, pp.v, `fx:${e.id}:${q}`)[0] ?? 0) : 0;
+    };
     for (const p of d.params) {
       const prop = p.point ? e.params[p.key] : undefined;
       if (!prop) continue;
+      if (e.type === "m.particles" && !particleShown(p.key, val)) continue;
       const path = `fx:${e.id}:${p.key}`;
       const v = evalAt(prop, k, prop.v, path);
       out.push({ path, fx: e.id, at: [v[0] ?? 0, v[1] ?? 0] });
     }
   }
   return out;
+}
+
+/** A particle emitter's area (line, box, disc, ring) and the floor, dashed. */
+function drawEmitter(l: Layer, e: Effect, m: M2) {
+  const k = M.time - l.start;
+  const val = (q: string) => {
+    const pp = e.params[q];
+    return pp ? evalAt(pp, k, pp.v, `fx:${e.id}:${q}`) : [0, 0];
+  };
+  const g = ctx;
+  const line = (pts: [number, number][], close: boolean) => {
+    g.beginPath();
+    pts.forEach(([x, y], i) => {
+      const [sx, sy] = toScreen(...apply(m, x, y));
+      if (i) g.lineTo(sx, sy);
+      else g.moveTo(sx, sy);
+    });
+    if (close) g.closePath();
+    g.stroke();
+  };
+  g.setLineDash([4, 3]);
+  const em = Math.round(val("emitter")[0] ?? 0);
+  if (em >= 1 && em <= 4) {
+    const [px, py] = val("position");
+    const [w, hh] = val("esize");
+    const a = ((val("erot")[0] ?? 0) * Math.PI) / 180;
+    const at = (x: number, y: number): [number, number] => [px + x * Math.cos(a) - y * Math.sin(a), py + x * Math.sin(a) + y * Math.cos(a)];
+    if (em === 1) line([at(-w / 2, 0), at(w / 2, 0)], false);
+    else if (em === 2) line([at(-w / 2, -hh / 2), at(w / 2, -hh / 2), at(w / 2, hh / 2), at(-w / 2, hh / 2)], true);
+    else line(Array.from({ length: 48 }, (_, i) => at((Math.cos((i / 48) * Math.PI * 2) * w) / 2, (Math.sin((i / 48) * Math.PI * 2) * hh) / 2)), true);
+  }
+  if ((val("floorOn")[0] ?? 0) > 0.5) {
+    const y = val("floor")[1] ?? 0;
+    const [w] = naturalOf(comp()!, l);
+    line([[0, y], [w, y]], false);
+  }
+  g.setLineDash([]);
 }
 
 /** Crosshairs on the effects' points, and corner pin's outline. */
@@ -449,6 +493,7 @@ function drawFxPoints(l: Layer, m: M2) {
     g.stroke();
     g.setLineDash([]);
   }
+  for (const e of l.fx) if (e.on && e.type === "m.particles") drawEmitter(l, e, m);
   for (const p of pts) {
     const [sx, sy] = toScreen(...apply(m, p.at[0], p.at[1]));
     g.beginPath();

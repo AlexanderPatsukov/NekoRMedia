@@ -17,7 +17,9 @@ export interface ParamDef {
   step: number;
   unit?: string;
   decimals?: number;
-  kind?: "num" | "color" | "bool";
+  kind?: "num" | "color" | "bool" | "choice";
+  /** a choice's options (English, Russian); its value is the option's index */
+  options?: [string, string][];
 }
 
 export interface FxDef {
@@ -423,6 +425,8 @@ export interface ResolvedFx {
   type: string;
   v: Record<string, number[]>;
   data?: Record<string, string>;
+  /** the effect's id (Graphics: its values at other moments, for particles) */
+  id?: string;
 }
 
 /** how long an effect with a range takes to come in and go out (s), so sound does not click (RANGE_RAMP in model.rs) */

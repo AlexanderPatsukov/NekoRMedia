@@ -101,7 +101,7 @@ function buildCurves(c: Comp, t0: number, t1: number): Curve[] {
   shownProps(c).forEach(({ l, path, p }, pi) => {
     const info = defOf(c, l, path);
     const kind = (info?.def as { kind?: string } | undefined)?.kind ?? "num";
-    if (kind === "path" || kind === "color") return;
+    if (kind === "path" || kind === "color" || kind === "choice") return;
     const name = info ? defLabel(info.def) : path === "remap" ? t("mo.remap") : path;
     const sp = isSpatial(path);
     const local0 = t0 - l.start,

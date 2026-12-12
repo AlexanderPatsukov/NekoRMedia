@@ -2,11 +2,12 @@
 // footage and nested compositions' timing, a shape layer's shapes, the masks) and its Effect Controls; with nothing
 // selected, the composition's own settings.
 import { FX, newEffect } from "../fx";
-import { MFX, anyFxDef as fxDef, mfxDef, newMfx } from "./mfx";
+import { MFX, anyFxDef as fxDef, mfxDef, newMfx, particlePreset } from "./mfx";
+import { PRESETS, particleShown } from "./particles";
 import { fontFamilies } from "../fonts";
 import { getLang, t, type I18nKey as Key } from "../i18n";
 import { h, icon, iconButton, showMenu, type MenuItem } from "../ui";
-import { defLabel, isBusy, keyControls, valueEditor } from "./controls";
+import { currentValue, defLabel, isBusy, keyControls, valueEditor } from "./controls";
 import { uid, type Effect, type Interp, type Prop } from "../model";
 import {
   DASH_PARAMS,
@@ -40,7 +41,7 @@ import {
 import { naturalOf } from "./render";
 import { rotoRows, trackerSection } from "./trackui";
 import { layerBox } from "./viewer";
-import { M, changed, comp, compById, edit, onChange, primary } from "./state";
+import { M, changed, comp, compById, edit, onChange, primary, project } from "./state";
 
 let root: HTMLElement;
 let refreshers: (() => void)[] = [];
@@ -545,17 +546,47 @@ function effectsSection(c: Comp, l: Layer): HTMLElement {
       iconButton("arrowDown", t("mo.down"), () => edit(() => i < l.fx.length - 1 && l.fx.splice(i + 1, 0, ...l.fx.splice(i, 1)))),
       iconButton("trash", t("mo.delete"), () => edit(() => (l.fx = l.fx.filter((x) => x !== e)))),
     );
-    const params = (d?.params ?? []).map((p) => {
+    const md = mfxDef(e.type);
+    const ru = getLang() === "ru";
+    const shown = e.type === "m.particles" ? (key: string) => particleShown(key, (q) => currentValue(c, l, `fx:${e.id}:${q}`)[0] ?? 0) : () => true;
+    const params = (d?.params ?? []).flatMap((p) => {
+      const mp = md?.params.find((x) => x.key === p.key);
+      const heading = mp?.group ? h("div", { class: "mo-fxgroup" }, ru ? mp.groupRu : mp.group) : null;
+      if (!shown(p.key)) return heading ? [heading] : [];
       const path = `fx:${e.id}:${p.key}`;
       const k = keyControls(c, l, path);
       const v = valueEditor(c, l, path);
       refreshers.push(k.refresh, v.refresh);
-      return h("div", { class: "mo-line" }, k.el, h("span", { class: "mo-lbl" }, defLabel(p)), v.el);
+      const row = h("div", { class: "mo-line" }, k.el, h("span", { class: "mo-lbl" }, defLabel(p)), v.el);
+      const extra = p.key === "ptype" && Math.round(currentValue(c, l, path)[0] ?? 1) === 9 ? spriteRow(c, e) : null;
+      return [heading, row, extra].filter((x): x is HTMLElement => !!x);
     });
-    const hasPoints = !!mfxDef(e.type)?.params.some((p) => p.point);
-    return h("div", { class: "mo-fx" }, head, ...params, hasPoints ? h("p", { class: "mo-hint" }, t("mo.fxPointsHint")) : null);
+    const hasPoints = !!md?.params.some((p) => p.point);
+    const hint = e.type === "m.particles" ? t("mo.particles.hint") : hasPoints ? t("mo.fxPointsHint") : "";
+    return h("div", { class: "mo-fx" }, head, ...params, hint ? h("p", { class: "mo-hint" }, hint) : null);
   });
   return sec(t("mo.effects"), ...blocks, add);
+}
+
+/** Which composition a Composition particle shows (not this one: it would draw itself). */
+function spriteRow(c: Comp, e: Effect): HTMLElement {
+  const others = (project().comps ?? []).filter((x) => x.id !== c.id);
+  const pick = h(
+    "select",
+    {
+      class: "sel",
+      onchange: (ev: Event) =>
+        edit(() => {
+          const id = (ev.target as HTMLSelectElement).value;
+          if (id) (e.data ??= {}).comp = id;
+          else if (e.data) delete e.data.comp;
+        }),
+    },
+    h("option", { value: "" }, t("mo.particles.noComp")),
+    ...others.map((x) => h("option", { value: x.id }, x.name)),
+  ) as HTMLSelectElement;
+  pick.value = e.data?.comp && others.some((x) => x.id === e.data!.comp) ? e.data.comp : "";
+  return h("div", { class: "mo-line" }, h("span", { class: "mo-keys" }), h("span", { class: "mo-lbl" }, t("mo.particles.comp")), pick);
 }
 
 /** Graphics' own generators and distortions in two submenus, then the video editor's picture effects, by name. */
@@ -572,9 +603,11 @@ function fxMenu(l: Layer): MenuItem[] {
   const c = comp();
   const own = (grp: "generate" | "distort") =>
     byName(MFX.filter((d) => d.grp === grp)).map((d) => ({ label: name(d), run: () => edit(() => added(newMfx(d.type, c ? naturalOf(c, l) : [1920, 1080]))) }));
+  const ru2 = getLang() === "ru";
   return [
     { label: t("mo.fxGenerate"), sub: () => own("generate") },
     { label: t("mo.fxDistort"), sub: () => own("distort") },
+    { label: t("mo.fxSimulate"), sub: () => PRESETS.map((pr) => ({ label: ru2 ? pr.labelRu : pr.label, run: () => edit(() => added(particlePreset(pr.id, c ? naturalOf(c, l) : [1920, 1080]))) })) },
     { sep: true },
     ...byName(FX).map((d) => ({ label: name(d), run: () => edit(() => added(newEffect(d.type))) })),
   ];
