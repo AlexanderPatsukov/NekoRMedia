@@ -4,7 +4,7 @@
 // text). Wheel zooms around the pointer, the hand tool or the middle button or Space pans.
 import { GLRenderer } from "../gl";
 import { t } from "../i18n";
-import { askName, h } from "../ui";
+import { askName, h, toast } from "../ui";
 import { tangents } from "./curves";
 import { mfxDef } from "./mfx";
 import { buildShapes, drawnBounds, drawnPoints, type Drawn } from "./shapeops";
@@ -39,6 +39,8 @@ import {
 import { beginFrame, drawComp, framesReady, layerMatrix, naturalOf, prepare } from "./render";
 import { cameraAt, corners, dir, local4, planeOf, project, pt, screenMove, unproject, world4, type V3 } from "./three";
 import { M, changed, comp, commit, edit, layerById, onChange, primary, selLayers, selectLayer, setTime, snap, type Tool } from "./state";
+import { rotoBrush } from "./tracker";
+import type { RotoStroke } from "./track";
 
 interface View {
   s: number;
@@ -388,6 +390,8 @@ function drawOverlay(c: Comp) {
         g.stroke();
       }
   }
+  for (const l of selLayers()) if (l.trackers?.length && layerOn(l, M.time) && !l.hidden && !partPath(l)) drawTrackers(c, l);
+  drawRoto(c);
   if (rubber) {
     const [x0, y0] = toScreen(rubber.x0, rubber.y0);
     const [x1, y1] = toScreen(rubber.x1, rubber.y1);
@@ -776,17 +780,20 @@ export function setSpace(v: boolean) {
 }
 
 function hover(e: PointerEvent) {
+  rotoHover(e);
   if (e.buttons) return;
   const c = comp();
   if (!c || spaceDown) return;
   const [sx, sy] = local(e);
   const hit = handleAt(c, sx, sy);
   over.style.cursor =
-    M.tool === "hand" ? "grab" : M.tool === "select" || M.tool === "anchor" ? (hit?.kind === "scale" ? "nwse-resize" : hit?.kind === "rotate" ? "alias" : hit?.kind === "anchor" || hit?.kind === "fxPoint" ? "move" : "default") : M.tool === "text" ? "text" : "crosshair";
+    M.tool === "hand" ? "grab" : M.tool === "select" || M.tool === "anchor" ? (hit?.kind === "scale" ? "nwse-resize" : hit?.kind === "rotate" ? "alias" : hit?.kind === "anchor" || hit?.kind === "fxPoint" || hit?.kind === "track" ? "move" : "default") : M.tool === "text" ? "text" : "crosshair";
 }
 
 interface Hit {
-  kind: "scale" | "rotate" | "anchor" | "vertex" | "handle" | "pathKey" | "pathTan" | "fxPoint";
+  kind: "scale" | "rotate" | "anchor" | "vertex" | "handle" | "pathKey" | "pathTan" | "fxPoint" | "track";
+  /** track: the tracker, the point and what of it is grabbed */
+  trk?: TrackHit;
   layer: Layer;
   i: number;
   o?: 2 | 4;
@@ -815,6 +822,8 @@ function handleAt(c: Comp, sx: number, sy: number): Hit | null {
       }
       continue;
     }
+    const th = trackHit(c, l, sx, sy);
+    if (th) return { kind: "track", layer: l, i: -1, trk: th };
     const mh = motionHit(c, l, sx, sy);
     if (mh) return mh;
     for (const p of fxPoints(l)) {
@@ -853,6 +862,8 @@ function down(e: PointerEvent) {
       return penDown(e, c, x, y);
     case "text":
       return void textAt(c, x, y);
+    case "roto":
+      return rotoDown(e, c, x, y);
   }
 }
 
@@ -904,6 +915,7 @@ function selectDown(e: PointerEvent, c: Comp, sx: number, sy: number, x: number,
     if (hit.kind === "pathKey" || hit.kind === "pathTan") return motionDrag(e, c, hit, x, y);
     if (hit.kind === "anchor") return anchorDrag(e, c, hit.layer);
     if (hit.kind === "fxPoint" && hit.path) return fxPointDrag(e, c, hit.layer, hit.path);
+    if (hit.kind === "track" && hit.trk) return trackDrag(e, c, hit.layer, hit.trk);
     if (hit.kind === "scale") return scaleDrag(e, c, hit.layer, hit.i);
     if (hit.kind === "rotate") return rotateDrag(e, c, hit.layer, x, y);
   }
@@ -1370,3 +1382,259 @@ export function viewerSnapshot(): HTMLCanvasElement | null {
   return out;
 }
 
+
+// ------------------------------------------------------------ track points
+
+const TRACK_COLOR = "#e8c64a";
+
+interface TrackHit {
+  tr: string;
+  pt: string;
+  /** move the point; resize the feature or search box; move the attach point */
+  part: "move" | "feature" | "search" | "attach";
+}
+
+/** A track point's centre at the current time, layer pixels. */
+function trackCenter(l: Layer, p: NonNullable<Layer["trackers"]>[number]["points"][number]): [number, number] {
+  const v = evalAt(p.center, M.time - l.start, p.center.v, "");
+  return [v[0] ?? 0, v[1] ?? 0];
+}
+
+/** As After Effects shows a track point: the feature box, the search box (dashed) around it, the attach point (+),
+ * and the path the feature took (a dot a tracked frame, amber where the match was weak, red where it was poor). */
+function drawTrackers(c: Comp, l: Layer) {
+  const g = ctx;
+  const m = matOf(c, l);
+  const box = (cx: number, cy: number, w: number, hh: number) => {
+    g.beginPath();
+    [
+      [cx - w, cy - hh],
+      [cx + w, cy - hh],
+      [cx + w, cy + hh],
+      [cx - w, cy + hh],
+    ].forEach(([x, y], i) => {
+      const [sx, sy] = toScreen(...apply(m, x, y));
+      if (i) g.lineTo(sx, sy);
+      else g.moveTo(sx, sy);
+    });
+    g.closePath();
+    g.stroke();
+  };
+  g.save();
+  g.lineWidth = 1;
+  for (const tr of l.trackers ?? []) {
+    tr.points.forEach((p, idx) => {
+      // the path
+      if (p.center.keys.length > 1) {
+        g.strokeStyle = "rgba(232,198,74,0.45)";
+        g.beginPath();
+        p.center.keys.forEach((k, i) => {
+          const [sx, sy] = toScreen(...apply(m, k.v[0], k.v[1]));
+          if (i) g.lineTo(sx, sy);
+          else g.moveTo(sx, sy);
+        });
+        g.stroke();
+        for (const k of p.center.keys) {
+          const cf = p.conf?.[k.id] ?? 1;
+          const [sx, sy] = toScreen(...apply(m, k.v[0], k.v[1]));
+          g.fillStyle = cf < 0.5 ? "#e5534b" : cf < 0.8 ? "#f2b632" : TRACK_COLOR;
+          g.fillRect(sx - 1, sy - 1, 2, 2);
+        }
+      }
+      const [cx, cy] = trackCenter(l, p);
+      g.strokeStyle = TRACK_COLOR;
+      box(cx, cy, p.feature[0], p.feature[1]);
+      g.setLineDash([4, 3]);
+      box(cx, cy, p.feature[0] + p.search[0], p.feature[1] + p.search[1]);
+      g.setLineDash([]);
+      const [ax, ay] = toScreen(...apply(m, cx + p.attach[0], cy + p.attach[1]));
+      g.beginPath();
+      g.moveTo(ax - 6, ay);
+      g.lineTo(ax + 6, ay);
+      g.moveTo(ax, ay - 6);
+      g.lineTo(ax, ay + 6);
+      g.stroke();
+      const [lx, ly] = toScreen(...apply(m, cx - p.feature[0] - p.search[0], cy - p.feature[1] - p.search[1]));
+      g.fillStyle = TRACK_COLOR;
+      g.font = "10px sans-serif";
+      g.fillText(`${tr.points.length > 1 ? idx + 1 : ""}`, lx + 2, ly - 3);
+    });
+  }
+  g.restore();
+}
+
+/** The part of a track point under a screen point: the attach point, a corner of a box, or inside the feature box. */
+function trackHit(c: Comp, l: Layer, sx: number, sy: number): TrackHit | null {
+  if (!l.trackers?.length) return null;
+  const m = matOf(c, l);
+  const inv = invert(m);
+  if (!inv) return null;
+  const [lx, ly] = apply(inv, ...toComp(sx, sy));
+  for (const tr of l.trackers)
+    for (const p of tr.points) {
+      const [cx, cy] = trackCenter(l, p);
+      const at = (x: number, y: number) => {
+        const [qx, qy] = toScreen(...apply(m, x, y));
+        return Math.hypot(qx - sx, qy - sy) < 6;
+      };
+      if (at(cx + p.attach[0], cy + p.attach[1]) && (p.attach[0] || p.attach[1])) return { tr: tr.id, pt: p.id, part: "attach" };
+      const fw = p.feature[0],
+        fh = p.feature[1],
+        ow = fw + p.search[0],
+        oh = fh + p.search[1];
+      for (const [dx, dy] of [
+        [-1, -1],
+        [1, -1],
+        [1, 1],
+        [-1, 1],
+      ]) {
+        if (at(cx + dx * fw, cy + dy * fh)) return { tr: tr.id, pt: p.id, part: "feature" };
+        if (at(cx + dx * ow, cy + dy * oh)) return { tr: tr.id, pt: p.id, part: "search" };
+      }
+      if (Math.abs(lx - cx) <= fw && Math.abs(ly - cy) <= fh) return { tr: tr.id, pt: p.id, part: "move" };
+    }
+  return null;
+}
+
+/** Drags a track point (moving it keys its centre at the current frame), its boxes' corners or its attach point. */
+function trackDrag(e: PointerEvent, c: Comp, l: Layer, hit: TrackHit) {
+  const before = snap();
+  const inv = invert(matOf(c, l));
+  const p = l.trackers?.find((x) => x.id === hit.tr)?.points.find((x) => x.id === hit.pt);
+  if (!inv || !p) return;
+  const [x0, y0] = apply(inv, ...toComp(...local(e)));
+  const c0 = trackCenter(l, p);
+  startDrag(
+    e,
+    (_ev, x, y) => {
+      const [lx, ly] = apply(inv, x, y);
+      const [cx, cy] = trackCenter(l, p);
+      if (hit.part === "move") {
+        const v = [c0[0] + lx - x0, c0[1] + ly - y0];
+        // with tracked keys, the key at this frame holds the new place
+        setValue(c, l, p.center, v, M.time);
+      } else if (hit.part === "feature") p.feature = [Math.max(3, Math.abs(lx - cx)), Math.max(3, Math.abs(ly - cy))];
+      else if (hit.part === "search") p.search = [Math.max(1, Math.abs(lx - cx) - p.feature[0]), Math.max(1, Math.abs(ly - cy) - p.feature[1])];
+      else p.attach = [lx - cx, ly - cy];
+      changed("doc");
+    },
+    () => commit(before),
+  );
+}
+
+// ------------------------------------------------------------ Roto Brush
+
+/** The strokes made on one frame of one layer; a new frame or layer starts a new set (and keys the same mask). */
+let roto: { layer: string; t: number; mask: string | null; strokes: RotoStroke[]; busy: boolean } | null = null;
+/** brush radius, screen px */
+let rotoR = 14;
+let rotoLive: { pts: [number, number][]; bg: boolean; layer: string } | null = null;
+let rotoAt: [number, number] | null = null;
+
+const layerScale = (m: M2) => Math.sqrt(Math.abs(m.a * m.d - m.b * m.c)) || 1;
+
+/** The footage layer the Roto Brush works on: the selected one, or the one under the pointer. */
+function rotoLayer(c: Comp, x: number, y: number): Layer | undefined {
+  const p = primary();
+  if (p?.kind === "footage" && !is3D(p)) return p;
+  const l = pick(c, x, y);
+  return l?.kind === "footage" && !is3D(l) ? l : undefined;
+}
+
+function rotoDown(e: PointerEvent, c: Comp, x: number, y: number) {
+  // Ctrl-drag sizes the brush, as in After Effects
+  if (e.ctrlKey) {
+    const r0 = rotoR,
+      sx0 = e.clientX;
+    return startDrag(e, (ev) => {
+      rotoR = Math.max(2, Math.min(200, r0 + (ev.clientX - sx0) / 2));
+      requestDraw();
+    });
+  }
+  const l = rotoLayer(c, x, y);
+  if (!l) return void toast(t("mo.roto.needFootage"));
+  if (!M.sel.has(l.id)) selectLayer(l.id);
+  if (!roto || roto.layer !== l.id || Math.abs(roto.t - M.time) > 1e-6) {
+    // the next frame keys the mask the strokes made before, when there is one on this layer
+    const keep = roto?.layer === l.id && roto.mask && l.masks?.some((q) => q.id === roto!.mask) ? roto.mask : null;
+    roto = { layer: l.id, t: M.time, mask: keep, strokes: [], busy: false };
+  }
+  const inv = invert(matOf(c, l));
+  if (!inv || roto.busy) return;
+  rotoLive = { pts: [apply(inv, x, y)], bg: e.altKey, layer: l.id };
+  startDrag(
+    e,
+    (_ev, px, py) => {
+      rotoLive?.pts.push(apply(inv, px, py));
+      rotoAt = [px, py];
+      requestDraw();
+    },
+    () => void rotoUp(c, l),
+  );
+}
+
+async function rotoUp(c: Comp, l: Layer) {
+  const live = rotoLive;
+  rotoLive = null;
+  if (!live || !roto) return;
+  // the brush's radius in the layer's own pixels
+  const r = rotoR / view.s / layerScale(matOf(c, l));
+  roto.strokes.push({ pts: live.pts, r, bg: live.bg || undefined });
+  roto.busy = true;
+  requestDraw();
+  const before = snap();
+  try {
+    const id = await rotoBrush(c, l, roto.strokes, roto.mask);
+    if (roto) roto.mask = id;
+  } finally {
+    if (roto) roto.busy = false;
+    commit(before);
+    changed("doc");
+  }
+}
+
+/** The strokes of the current frame (green: the object, red: the background) and the brush. */
+function drawRoto(c: Comp) {
+  if (M.tool !== "roto") return;
+  const g = ctx;
+  const l = roto ? layerById(c, roto.layer) : undefined;
+  const sets: { pts: [number, number][]; bg: boolean; r: number }[] = [];
+  if (l && roto && Math.abs(roto.t - M.time) < 1e-6) for (const s of roto.strokes) sets.push({ pts: s.pts, bg: !!s.bg, r: s.r });
+  const ll = rotoLive ? layerById(c, rotoLive.layer) : undefined;
+  if (rotoLive && ll) sets.push({ pts: rotoLive.pts, bg: rotoLive.bg, r: 0 });
+  const lay = ll ?? l;
+  if (lay) {
+    const m = matOf(c, lay);
+    g.save();
+    g.lineCap = g.lineJoin = "round";
+    for (const s of sets) {
+      g.strokeStyle = s.bg ? "rgba(229,83,75,0.55)" : "rgba(95,191,127,0.55)";
+      g.lineWidth = s.r ? s.r * 2 * view.s * layerScale(m) : rotoR * 2;
+      g.beginPath();
+      s.pts.forEach(([x, y], i) => {
+        const [sx, sy] = toScreen(...apply(m, x, y));
+        if (i) g.lineTo(sx, sy);
+        else g.moveTo(sx, sy);
+      });
+      if (s.pts.length === 1) g.lineTo(...toScreen(...apply(m, s.pts[0][0] + 0.01, s.pts[0][1])));
+      g.stroke();
+    }
+    g.restore();
+  }
+  if (rotoAt) {
+    const [sx, sy] = toScreen(...rotoAt);
+    g.save();
+    g.strokeStyle = roto?.busy ? "rgba(255,255,255,0.4)" : "#fff";
+    g.beginPath();
+    g.arc(sx, sy, rotoR, 0, Math.PI * 2);
+    g.stroke();
+    g.restore();
+  }
+}
+
+/** Remembers where the brush is, to draw its circle. */
+function rotoHover(e: PointerEvent) {
+  if (M.tool !== "roto") return;
+  rotoAt = toComp(...local(e));
+  requestDraw();
+}

@@ -2,7 +2,8 @@
 // layer moved in time takes its animation along. A property is named by a path string, so the timeline, the panel
 // and the viewer can point at the same one: "xf:position", "fx:<effect id>:<param>", "mask:<mask id>:<path|feather|
 // opacity|expansion>", "shape:<shape id>:<param>", "ta:<text animator id>:<param>", "tp:first" (text on a path),
-// "remap", "x3:<key>" (a camera's, a light's or a 3D layer's material values).
+// "remap", "x3:<key>" (a camera's, a light's or a 3D layer's material values), "trk:<tracker id>:<point id>" (a track
+// point's centre).
 import type { Interp, Keyframe, Prop } from "../model";
 import { uid } from "../model";
 import { clearEase, keyedValue } from "./curves";
@@ -30,6 +31,8 @@ export function propOf(l: Layer, path: string): Prop | undefined {
       return l.textPath?.first;
     case "x3":
       return l.x3?.[id];
+    case "trk":
+      return l.trackers?.find((x) => x.id === id)?.points.find((p) => p.id === key)?.center;
   }
   return undefined;
 }
@@ -64,6 +67,22 @@ const sortKeys = (p: Prop) => p.keys.sort((a, b) => a.t - b.t);
 
 /** The keyed value at layer seconds `local` (a position along its motion path). */
 const keyed = (p: Prop, local: number, path: string) => keyedValue(p, local, isSpatial(path));
+
+/** Sets a key at layer seconds `local` (the stopwatch goes on): the key there when there is one, a new one if not. */
+export function putKey(p: Prop, local: number, v: number[], fps: number, interp: Interp = "linear") {
+  if (!p.anim) {
+    p.anim = true;
+    p.keys = [];
+  }
+  const k = keyAt(p, local, fps);
+  if (k) k.v = v.slice();
+  else {
+    p.keys.push({ id: uid("k"), t: snapT(local, fps), v: v.slice(), interp });
+    sortKeys(p);
+  }
+  p.v = v.slice();
+  return keyAt(p, local, fps)!;
+}
 
 /** Sets a value: with the stopwatch on, at a key at the current time (a new one when there is none). */
 export function setValue(c: Comp, l: Layer, p: Prop, v: number[], t: number) {

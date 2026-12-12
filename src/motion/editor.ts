@@ -113,6 +113,7 @@ const TOOLS: [Tool, Parameters<typeof icon>[0], Key, string][] = [
   ["polygon", "hexagon", "mo.tool.polygon", "Q"],
   ["pen", "distort", "mo.tool.pen", "G"],
   ["text", "type", "mo.tool.text", "Ctrl+T"],
+  ["roto", "brush", "mo.tool.roto", "Alt+W"],
 ];
 
 export function setTool(tl: Tool) {
@@ -718,6 +719,7 @@ export function keyMotion(e: KeyboardEvent): boolean {
   if (ctrl && k === "n" && e.altKey) return done(), void newCompDialog(), true;
   if (ctrl) return false;
   if (e.altKey && (e.key === "[" || e.key === "]")) return done(), trimTo(e.key === "[" ? "in" : "out"), true;
+  if (e.altKey && !ctrl && k === "w") return done(), setTool("roto"), true;
   if (e.altKey) return false;
   switch (e.key) {
     case " ":

@@ -2599,6 +2599,7 @@ button.gb-check { padding: 0; cursor: default; }
 .mo-fx { border: 1px solid var(--line); border-radius: var(--r); padding: 4px 6px; display: flex; flex-direction: column; gap: 3px; }
 .mo-fxhead { display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .mo-fxhead .ibtn { width: 20px; height: 20px; }
+.mo-trk-run { color: var(--blue-hi); }
 .mo-color { width: 34px; height: 20px; padding: 0; border: 1px solid var(--line-2); background: none; }
 .mo-vals { display: inline-flex; gap: 8px; color: var(--blue-hi); }
 .mo-keys { display: inline-flex; gap: 1px; flex: none; }
