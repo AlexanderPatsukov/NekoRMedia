@@ -7,7 +7,8 @@ import { anyFxDef as fxDef } from "./mfx";
 import { getLang, t, type I18nKey as Key } from "../i18n";
 import type { Interp, Prop } from "../model";
 import { h, icon, showMenu, timecode, type MenuItem } from "../ui";
-import { defLabel, defOf, isBusy, keyControls, toggleExpr, valueEditor, type ValueEl } from "./controls";
+import { currentValue, defLabel, defOf, isBusy, keyControls, toggleExpr, valueEditor, type ValueEl } from "./controls";
+import { particleShown } from "./particles";
 import { exprError, syntaxError } from "./expr";
 import { buildGraph, drawGraph, graphPick, graphPicked, showGraph } from "./graph";
 import { animated, ensure, moveKeys, propOf, removeKeys, setInterp, setValue } from "./keys";
@@ -309,7 +310,8 @@ function layerRows(c: Comp, l: Layer, i: number) {
         const ek = `${l.id}/fx/${e.id}`;
         const on = h("input", { type: "checkbox", checked: e.on, onchange: () => edit(() => (e.on = !e.on)) });
         row("mo-group", [twirl(ek), on, h("span", {}, d ? (getLang() === "ru" ? d.labelRu : d.label) : e.type)], null, 2);
-        if (M.open.has(ek)) for (const k of Object.keys(e.params)) propRow(c, l, `fx:${e.id}:${k}`, 3);
+        const shown = e.type === "m.particles" ? (key: string) => particleShown(key, (q) => currentValue(c, l, `fx:${e.id}:${q}`)[0] ?? 0) : () => true;
+        if (M.open.has(ek)) for (const k of Object.keys(e.params)) if (shown(k)) propRow(c, l, `fx:${e.id}:${k}`, 3);
       }
   }
 }

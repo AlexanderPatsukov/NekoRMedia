@@ -1,7 +1,7 @@
 // The Graphics tab: compositions of layers, animated with keyframes, as in After Effects. The bar on top (the
 // composition, the tools, new layers, playback, sending to the video), the viewer, the panel on the right (the
 // selected layer's settings and effects) and the layer timeline under them.
-import { t, type I18nKey as Key } from "../i18n";
+import { getLang, t, type I18nKey as Key } from "../i18n";
 import { S } from "../store";
 import { askName, dialog, field, h, icon, iconButton, select, showMenu, timecode, toast, type MenuItem } from "../ui";
 import { buildTimeline, deleteSelectedKeys, interpSelected, toggleGraph } from "./timeline";
@@ -25,6 +25,8 @@ import {
   type Layer,
 } from "./model";
 import { buildProps } from "./props";
+import { particlePreset } from "./mfx";
+import { PRESETS } from "./particles";
 import { liveState, onLiveState, renderToVideo, setLive } from "./output";
 import { M, changed, comp, compById, comps, edit, onChange, primary, project, redo, resetHistory, selLayers, setTime, undo, type Tool } from "./state";
 import { buildViewer, deleteVertices, endPen, nudge, requestDraw, setSpace, setZoom } from "./viewer";
@@ -306,6 +308,22 @@ function addMenu(): MenuItem[] {
   const others = comps().filter((x) => x.id !== c.id && !contains(x, c.id));
   return [
     { label: t("mo.add.solid"), shortcut: "Ctrl+Y", run: () => addLayer(solidLayer(c, 0, randomColor(), `${t("mo.solid")} ${count(c, "solid")}`)) },
+    {
+      label: t("mo.add.particles"),
+      sub: () =>
+        // "layer into particles" needs a picture of its own: it is an effect for an existing layer
+        PRESETS.filter((pr) => pr.id !== "shatter").map((pr) => ({
+          label: getLang() === "ru" ? pr.labelRu : pr.label,
+          run: () => {
+            // a layer the size of the composition, its own picture hidden: only the particles show
+            const l = solidLayer(c, 0, "#000000", getLang() === "ru" ? pr.labelRu : pr.label);
+            l.fx.push(particlePreset(pr.id, [c.width, c.height]));
+            addLayer(l);
+            M.open.add(l.id);
+            M.open.add(`${l.id}/fx`);
+          },
+        })),
+    },
     { label: t("mo.add.text"), run: () => void addText(c) },
     { label: t("mo.add.shape"), run: () => addLayer(shapeLayer(c, 0, `${t("mo.shapeLayer")} ${count(c, "shape")}`)) },
     { label: t("mo.add.null"), run: () => addLayer(nullLayer(c, 0, `${t("mo.null")} ${count(c, "null")}`)) },

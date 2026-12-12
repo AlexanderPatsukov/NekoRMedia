@@ -118,6 +118,14 @@ export function valueEditor(c: Comp, l: Layer, path: string): ValueEl {
     refresh();
     return { el: inp, refresh };
   }
+  if (kind === "choice") {
+    const ru = getLang() === "ru";
+    const sel = h("select", { class: "sel mo-choice" }, ...((d as ParamDef).options ?? []).map((o, i) => h("option", { value: String(i) }, ru ? o[1] : o[0]))) as HTMLSelectElement;
+    sel.addEventListener("change", () => edit(() => writeValue(c, l, path, [Number(sel.value)])));
+    const refresh = () => (sel.value = String(Math.round(currentValue(c, l, path)[0] ?? 0)));
+    refresh();
+    return { el: sel, refresh };
+  }
   if (kind === "bool") {
     const cb = h("input", { type: "checkbox" }) as HTMLInputElement;
     cb.addEventListener("change", () => edit(() => writeValue(c, l, path, [cb.checked ? 1 : 0])));
