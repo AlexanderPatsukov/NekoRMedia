@@ -29,7 +29,7 @@ import { particlePreset } from "./mfx";
 import { PRESETS } from "./particles";
 import { liveState, onLiveState, renderToVideo, setLive } from "./output";
 import { M, changed, comp, compById, comps, edit, onChange, primary, project, redo, resetHistory, selLayers, setTime, undo, type Tool } from "./state";
-import { buildViewer, deleteVertices, endPen, nudge, requestDraw, setSpace, setZoom } from "./viewer";
+import { buildViewer, deletePin, deleteVertices, endPen, nudge, requestDraw, setSpace, setZoom } from "./viewer";
 import { uid } from "../model";
 
 let root: HTMLElement;
@@ -116,6 +116,9 @@ const TOOLS: [Tool, Parameters<typeof icon>[0], Key, string][] = [
   ["pen", "distort", "mo.tool.pen", "G"],
   ["text", "type", "mo.tool.text", "Ctrl+T"],
   ["roto", "brush", "mo.tool.roto", "Alt+W"],
+  ["puppet", "bone", "mo.tool.puppet", "Ctrl+P"],
+  ["pstarch", "squircle", "mo.tool.pstarch", "Ctrl+P"],
+  ["poverlap", "layers", "mo.tool.poverlap", "Ctrl+P"],
 ];
 
 export function setTool(tl: Tool) {
@@ -733,6 +736,8 @@ export function keyMotion(e: KeyboardEvent): boolean {
   if (ctrl && e.altKey && k === "t") return done(), toggleRemap(), true;
   if (ctrl && e.altKey && k === "r") return done(), reverseLayers(), true;
   if (ctrl && k === "t") return done(), setTool("text"), true;
+  // the puppet tools in turn: deform pins, starch, overlap
+  if (ctrl && k === "p" && !e.shiftKey && !e.altKey) return done(), setTool(M.tool === "puppet" ? "pstarch" : M.tool === "pstarch" ? "poverlap" : "puppet"), true;
   if (ctrl && k === "a" && c) return done(), (M.sel = new Set(c.layers.map((l) => l.id))), changed("sel", "view"), true;
   if (ctrl && k === "n" && e.altKey) return done(), void newCompDialog(), true;
   if (ctrl) return false;
@@ -748,7 +753,7 @@ export function keyMotion(e: KeyboardEvent): boolean {
       return done();
     case "Delete":
     case "Backspace":
-      if (deleteVertices() || deleteSelectedKeys()) return done();
+      if (deleteVertices() || deletePin() || deleteSelectedKeys()) return done();
       deleteLayers();
       return done();
     case "Escape":

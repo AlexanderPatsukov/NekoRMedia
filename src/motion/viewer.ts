@@ -3,14 +3,16 @@
 // outlines with their points and bezier handles, and the tools that draw (rectangle, ellipse, star, polygon, pen,
 // text). Wheel zooms around the pointer, the hand tool or the middle button or Space pans.
 import { GLRenderer } from "../gl";
-import { t } from "../i18n";
+import { getLang, t } from "../i18n";
 import { askName, h, toast } from "../ui";
 import { tangents } from "./curves";
-import { mfxDef } from "./mfx";
-import type { Effect } from "../model";
+import { mfxDef, newMfx } from "./mfx";
+import { uid, type Effect } from "../model";
+import { bend, bentPoint, pinKey, pinsOf, restPoint, writePins, type PinInfo, type PinKind } from "./puppet";
+import { meshOf, pinsNow } from "./puppetgl";
 import { particleShown } from "./particles";
 import { buildShapes, drawnBounds, drawnPoints, type Drawn } from "./shapeops";
-import { ensure, propOf, setValue } from "./keys";
+import { ensure, propOf, putKey, setValue } from "./keys";
 import {
   apply,
   ellipsePath,
@@ -21,8 +23,11 @@ import {
   is3D,
   isSpace,
   mul,
+  layerLocal,
   layerOn,
   newMask,
+  prop,
+  propValue,
   newShape,
   pathBounds,
   rectPath,
@@ -381,6 +386,7 @@ function drawOverlay(c: Comp) {
     else {
       drawMotionPath(c, l);
       drawFxPoints(l, m);
+      drawPuppet(c, l, m);
     }
     // the outlines of a shape layer's shapes
     if (l.kind === "shape" && !path)
@@ -909,6 +915,10 @@ function down(e: PointerEvent) {
       return void textAt(c, x, y);
     case "roto":
       return rotoDown(e, c, x, y);
+    case "puppet":
+    case "pstarch":
+    case "poverlap":
+      return puppetDown(e, c, sx, sy, x, y);
   }
 }
 
@@ -1682,4 +1692,212 @@ function rotoHover(e: PointerEvent) {
   if (M.tool !== "roto") return;
   rotoAt = toComp(...local(e));
   requestDraw();
+}
+
+// ------------------------------------------------------------ puppet
+
+const PIN_COLOR: Record<PinKind, string> = { d: "#f2c94c", s: "#e5534b", o: "#4ea0f0" };
+/** The selected pin of a Puppet effect (Delete removes it). */
+let pinSel: { layer: string; fx: string; pin: string } | null = null;
+
+const isPuppetTool = (tl: Tool) => tl === "puppet" || tl === "pstarch" || tl === "poverlap";
+const puppetOf = (l: Layer): Effect | undefined => l.fx.find((e) => e.type === "m.puppet");
+
+/** A Puppet effect now: its values, mesh (once drawn), pins and the mesh bent by them. */
+function puppetNow(c: Comp, l: Layer, e: Effect) {
+  const k = layerLocal(l, M.time);
+  const v: Record<string, number[]> = {};
+  for (const [key, p] of Object.entries(e.params)) v[key] = propValue(p, k, p.v, c, l, `fx:${e.id}:${key}`);
+  const size = naturalOf(c, l);
+  const mesh = meshOf(v, e.data, size);
+  const pins = pinsOf(e.data);
+  const now = pinsNow(v, e.data);
+  const bent = mesh && e.on ? bend(mesh, now) : null;
+  /** where a pin shows: a deform pin at its position, the others where their point of the layer went */
+  const at = (i: number): [number, number] => {
+    const p = now[i];
+    if (p.kind === "d" || !mesh || !bent) return p.pos;
+    return bentPoint(mesh, bent, p.rest[0], p.rest[1]) ?? p.pos;
+  };
+  return { v, size, mesh, pins, now, bent, at };
+}
+
+/** The mesh (when shown) and the pins of the selected layers' Puppet. */
+function drawPuppet(c: Comp, l: Layer, m: M2) {
+  const e = puppetOf(l);
+  if (!e) return;
+  const pn = puppetNow(c, l, e);
+  const g = ctx;
+  g.save();
+  if (pn.mesh && (e.data?.showMesh === "1" || isPuppetTool(M.tool))) {
+    const pos = pn.bent?.pos ?? pn.mesh.v;
+    g.strokeStyle = e.data?.showMesh === "1" ? "rgba(242,201,76,0.55)" : "rgba(242,201,76,0.18)";
+    g.lineWidth = 1;
+    g.beginPath();
+    const tri = pn.mesh.t;
+    for (let k = 0; k < tri.length; k += 3) {
+      const a = toScreen(...apply(m, pos[tri[k] * 2], pos[tri[k] * 2 + 1]));
+      const b = toScreen(...apply(m, pos[tri[k + 1] * 2], pos[tri[k + 1] * 2 + 1]));
+      const cc = toScreen(...apply(m, pos[tri[k + 2] * 2], pos[tri[k + 2] * 2 + 1]));
+      g.moveTo(...a);
+      g.lineTo(...b);
+      g.lineTo(...cc);
+      g.closePath();
+    }
+    g.stroke();
+  }
+  const sc = view.s * layerScale(m);
+  pn.pins.forEach((p, i) => {
+    const [sx, sy] = toScreen(...apply(m, ...pn.at(i)));
+    const sel = pinSel?.fx === e.id && pinSel.pin === p.id;
+    if (p.kind === "o") {
+      g.setLineDash([4, 3]);
+      g.strokeStyle = "rgba(78,160,240,0.7)";
+      g.beginPath();
+      g.arc(sx, sy, Math.max(2, (pn.now[i].ext ?? 0) * sc), 0, Math.PI * 2);
+      g.stroke();
+      g.setLineDash([]);
+    }
+    g.fillStyle = PIN_COLOR[p.kind];
+    g.strokeStyle = sel ? "#fff" : "rgba(0,0,0,0.7)";
+    g.lineWidth = sel ? 2 : 1;
+    g.beginPath();
+    g.arc(sx, sy, 5, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+  });
+  g.restore();
+}
+
+/** The pin of a selected layer's Puppet under a screen point. */
+function pinHit(c: Comp, sx: number, sy: number): { l: Layer; e: Effect; pin: PinInfo } | null {
+  for (const l of selLayers()) {
+    const e = puppetOf(l);
+    if (!e || !layerOn(l, M.time) || l.hidden) continue;
+    const m = matOf(c, l);
+    const pn = puppetNow(c, l, e);
+    for (let i = pn.pins.length - 1; i >= 0; i--) {
+      const [px, py] = toScreen(...apply(m, ...pn.at(i)));
+      if (Math.hypot(px - sx, py - sy) < 8) return { l, e, pin: pn.pins[i] };
+    }
+  }
+  return null;
+}
+
+/** The layer a puppet tool works on: the selected one under the pointer, else the top one there. */
+function puppetLayer(c: Comp, x: number, y: number): Layer | undefined {
+  const ok = (l: Layer | undefined) => !!l && !is3D(l) && ["footage", "solid", "text", "shape", "comp"].includes(l.kind) && layerOn(l, M.time) && !l.hidden && !l.locked;
+  const p = primary();
+  if (ok(p)) {
+    const inv = invert(matOf(c, p!));
+    const n = naturalOf(c, p!);
+    if (inv) {
+      const [lx, ly] = apply(inv, x, y);
+      if (lx >= 0 && ly >= 0 && lx <= n[0] && ly <= n[1]) return p;
+    }
+  }
+  const l = pick(c, x, y);
+  return ok(l) ? l : undefined;
+}
+
+function puppetDown(e: PointerEvent, c: Comp, sx: number, sy: number, x: number, y: number) {
+  const hit = pinHit(c, sx, sy);
+  if (hit) {
+    pinSel = { layer: hit.l.id, fx: hit.e.id, pin: hit.pin.id };
+    changed("view");
+    return pinDrag(e, c, hit.l, hit.e, hit.pin);
+  }
+  const l = puppetLayer(c, x, y);
+  if (!l) return void toast(t("mo.puppet.needLayer"));
+  if (!M.sel.has(l.id)) selectLayer(l.id);
+  const inv = invert(matOf(c, l));
+  if (!inv) return;
+  const lp = apply(inv, x, y);
+  const old = puppetOf(l);
+  const pn = old ? puppetNow(c, l, old) : null;
+  // a pin goes on the mesh: where the point under the pointer was on the unbent layer
+  let rest: [number, number] = lp;
+  if (pn?.mesh) {
+    const r = restPoint(pn.mesh, pn.bent, lp[0], lp[1]);
+    if (!r) return void toast(t("mo.puppet.offMesh"));
+    rest = r;
+  }
+  const kind: PinKind = M.tool === "pstarch" ? "s" : M.tool === "poverlap" ? "o" : "d";
+  let made: { e: Effect; pin: PinInfo } | null = null;
+  edit(() => {
+    let fx = puppetOf(l);
+    if (!fx) {
+      fx = newMfx("m.puppet", naturalOf(c, l));
+      l.fx.push(fx);
+    }
+    const data = (fx.data ??= {});
+    const pins = pinsOf(data);
+    const id = uid("p");
+    const n = pins.filter((p) => p.kind === kind).length + 1;
+    const ru = getLang() === "ru";
+    const base = kind === "d" ? (ru ? "Булавка" : "Puppet Pin") : kind === "s" ? (ru ? "Жёсткость" : "Starch Pin") : ru ? "Перекрытие" : "Overlap Pin";
+    const pin: PinInfo = { id, kind, name: `${base} ${n}`, rest };
+    if (kind === "d") {
+      // a deform pin is keyed where it is put, as After Effects does
+      const p = prop(lp);
+      putKey(p, layerLocal(l, M.time), lp, c.fps);
+      fx.params[pinKey.pos(id)] = p;
+    } else fx.params[pinKey.pos(id)] = prop(rest);
+    if (kind === "s") fx.params[pinKey.amt(id)] = prop([0.5]);
+    if (kind === "o") {
+      const cell = pn?.mesh ? Math.max(pn.mesh.w / pn.mesh.cols, pn.mesh.h / pn.mesh.rows) : 30;
+      fx.params[pinKey.front(id)] = prop([50]);
+      fx.params[pinKey.ext(id)] = prop([Math.round(Math.max(15, cell * 1.5))]);
+    }
+    writePins(data, [...pins, pin]);
+    M.open.add(l.id);
+    M.open.add(`${l.id}/fx`);
+    M.open.add(`${l.id}/fx/${fx.id}`);
+    made = { e: fx, pin };
+  });
+  if (!made) return;
+  const { e: fx, pin } = made as { e: Effect; pin: PinInfo };
+  pinSel = { layer: l.id, fx: fx.id, pin: pin.id };
+  changed("view");
+  pinDrag(e, c, l, fx, pin);
+}
+
+/** Drags a pin: a deform pin's position follows the pointer; a starch or overlap pin moves on the unbent layer. */
+function pinDrag(e: PointerEvent, c: Comp, l: Layer, fx: Effect, pin: PinInfo) {
+  const before = snap();
+  const path = `fx:${fx.id}:${pinKey.pos(pin.id)}`;
+  startDrag(
+    e,
+    (_ev, x, y) => {
+      const inv = invert(matOf(c, l));
+      const p = propOf(l, path);
+      if (!inv || !p) return;
+      let at = apply(inv, x, y);
+      if (pin.kind !== "d") {
+        const pn = puppetNow(c, l, fx);
+        const r = pn.mesh ? restPoint(pn.mesh, pn.bent, at[0], at[1]) : at;
+        if (!r) return;
+        at = r;
+      }
+      setValue(c, l, p, at, M.time);
+      changed("doc");
+    },
+    () => commit(before),
+  );
+}
+
+/** Removes the selected Puppet pin with its values; false when none is selected. */
+export function deletePin(): boolean {
+  const c = comp();
+  const l = layerById(c, pinSel?.layer);
+  const fx = l?.fx.find((e) => e.id === pinSel?.fx);
+  if (!c || !l || !fx?.data || !pinSel || !isPuppetTool(M.tool) || !M.sel.has(l.id)) return false;
+  const id = pinSel.pin;
+  edit(() => {
+    writePins(fx.data!, pinsOf(fx.data).filter((p) => p.id !== id));
+    for (const key of [pinKey.pos(id), pinKey.amt(id), pinKey.front(id), pinKey.ext(id)]) delete fx.params[key];
+    M.selKeys = M.selKeys.filter((r) => !(r.layer === l.id && r.prop.startsWith(`fx:${fx.id}:`) && r.prop.endsWith(`_${id}`)));
+  });
+  pinSel = null;
+  return true;
 }

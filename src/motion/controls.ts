@@ -2,7 +2,7 @@
 // value (scrubbable numbers, a colour, a switch). Each control reads the value at the current time and writes it the
 // After Effects way: with the stopwatch on, into a key at the current time.
 import type { ParamDef } from "../fx";
-import { anyFxDef as fxDef } from "./mfx";
+import { fxParamDef } from "./mfx";
 import { getLang, t } from "../i18n";
 import type { Prop } from "../model";
 import { h, icon, scrub } from "../ui";
@@ -27,7 +27,7 @@ export function defOf(c: Comp, l: Layer, path: string): { def: Def; value: numbe
   }
   if (kind === "fx") {
     const e = l.fx.find((x) => x.id === id);
-    const d = e ? fxDef(e.type)?.params.find((p) => p.key === key) : undefined;
+    const d = e ? fxParamDef(e, key) : undefined;
     return d ? { def: d, value: d.def } : null;
   }
   if (kind === "mask") {

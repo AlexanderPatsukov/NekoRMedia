@@ -2,8 +2,9 @@
 // footage and nested compositions' timing, a shape layer's shapes, the masks) and its Effect Controls; with nothing
 // selected, the composition's own settings.
 import { FX, newEffect } from "../fx";
-import { MFX, anyFxDef as fxDef, mfxDef, newMfx, particlePreset } from "./mfx";
+import { MFX, anyFxDef as fxDef, fxParamDef, mfxDef, newMfx, particlePreset } from "./mfx";
 import { PRESETS, particleShown } from "./particles";
+import { pinKey, pinsOf, writePins } from "./puppet";
 import { fontFamilies } from "../fonts";
 import { getLang, t, type I18nKey as Key } from "../i18n";
 import { h, icon, iconButton, showMenu, type MenuItem } from "../ui";
@@ -562,10 +563,68 @@ function effectsSection(c: Comp, l: Layer): HTMLElement {
       return [heading, row, extra].filter((x): x is HTMLElement => !!x);
     });
     const hasPoints = !!md?.params.some((p) => p.point);
-    const hint = e.type === "m.particles" ? t("mo.particles.hint") : hasPoints ? t("mo.fxPointsHint") : "";
-    return h("div", { class: "mo-fx" }, head, ...params, hint ? h("p", { class: "mo-hint" }, hint) : null);
+    const hint = e.type === "m.particles" ? t("mo.particles.hint") : e.type === "m.puppet" ? t("mo.puppet.hint") : hasPoints ? t("mo.fxPointsHint") : "";
+    const extra = e.type === "m.puppet" ? puppetRows(c, l, e) : [];
+    return h("div", { class: "mo-fx" }, head, ...params, ...extra, hint ? h("p", { class: "mo-hint" }, hint) : null);
   });
   return sec(t("mo.effects"), ...blocks, add);
+}
+
+/** A Puppet's mesh switches and its pins, each with its values (named after the pin). */
+function puppetRows(c: Comp, l: Layer, e: Effect): HTMLElement[] {
+  const show = h("label", { class: "mo-line" }, h("span", { class: "mo-keys" }), h("input", {
+    type: "checkbox",
+    checked: e.data?.showMesh === "1",
+    onchange: () =>
+      edit(() => {
+        const d = (e.data ??= {});
+        if (d.showMesh === "1") delete d.showMesh;
+        else d.showMesh = "1";
+      }),
+  }), h("span", { class: "mo-lbl" }, t("mo.puppet.showMesh")));
+  const rebuild = h("button", {
+    class: "btn sm",
+    title: t("mo.puppet.rebuildHint"),
+    onclick: () =>
+      edit(() => {
+        if (!e.data) return;
+        delete e.data.mesh;
+        delete e.data.meshKey;
+      }),
+  }, icon("refresh", 12), t("mo.puppet.rebuild"));
+  const out: HTMLElement[] = [show, h("div", { class: "mo-line" }, h("span", { class: "mo-keys" }), rebuild), h("div", { class: "mo-fxgroup" }, t("mo.puppet.pins"))];
+  const pins = pinsOf(e.data);
+  if (!pins.length) out.push(h("p", { class: "mo-hint" }, t("mo.puppet.noPins")));
+  const color: Record<string, string> = { d: "#f2c94c", s: "#e5534b", o: "#4ea0f0" };
+  for (const pin of pins) {
+    out.push(
+      h(
+        "div",
+        { class: "mo-item" },
+        h("span", { class: "mo-chip", style: `background:${color[pin.kind]}` }),
+        h("span", { class: "mo-iname" }, pin.name),
+        iconButton("trash", t("mo.delete"), () =>
+          edit(() => {
+            writePins((e.data ??= {}), pinsOf(e.data).filter((p) => p.id !== pin.id));
+            for (const key of [pinKey.pos(pin.id), pinKey.amt(pin.id), pinKey.front(pin.id), pinKey.ext(pin.id)]) delete e.params[key];
+          }),
+        ),
+      ),
+    );
+    const keys = [pinKey.pos(pin.id), ...(pin.kind === "s" ? [pinKey.amt(pin.id)] : pin.kind === "o" ? [pinKey.front(pin.id), pinKey.ext(pin.id)] : [])];
+    for (const key of keys) {
+      if (!e.params[key]) continue;
+      const path = `fx:${e.id}:${key}`;
+      const def = fxParamDef(e, key);
+      if (!def) continue;
+      const k = keyControls(c, l, path);
+      const v = valueEditor(c, l, path);
+      refreshers.push(k.refresh, v.refresh);
+      const label = defLabel(def).slice(pin.name.length + 2);
+      out.push(h("div", { class: "mo-line" }, k.el, h("span", { class: "mo-lbl" }, label), v.el));
+    }
+  }
+  return out;
 }
 
 /** Which composition a Composition particle shows (not this one: it would draw itself). */
