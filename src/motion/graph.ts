@@ -9,7 +9,7 @@ import { defLabel, defOf } from "./controls";
 import { easeOf, keyedValue, segmentHandles, setEase, speedAt } from "./curves";
 import { animated, moveKeys, propOf } from "./keys";
 import { isSpatial, type Comp, type Layer } from "./model";
-import { M, changed, comp, commit, layerById, onChange, setTime, snap, type KeyRef } from "./state";
+import { begin, M, changed, comp, commit, layerById, onChange, setTime, type KeyRef } from "./state";
 
 export interface GraphHost {
   /** composition seconds -> x in the graph (the timeline's scale and scroll) */
@@ -398,7 +398,7 @@ function keyDrag(e: PointerEvent, c: Comp, cv: Curve, k: Keyframe) {
   const on = isSel(cv.l, cv.path, k.id);
   if (e.shiftKey) M.selKeys = on ? M.selKeys.filter((q) => q.key !== k.id) : [...M.selKeys, { layer: cv.l.id, prop: cv.path, key: k.id }];
   else if (!on) M.selKeys = [{ layer: cv.l.id, prop: cv.path, key: k.id }];
-  const before = snap();
+  const before = begin();
   const [x0, y0] = at(e);
   const v0 = new Map<Keyframe, number>();
   // the picked keys on this property move in value with the dragged one
@@ -450,7 +450,7 @@ function keyDrag(e: PointerEvent, c: Comp, cv: Curve, k: Keyframe) {
 
 /** Drags a speed handle: its distance along time is the influence, its height the speed on that side of the key. */
 function handleDrag(e: PointerEvent, c: Comp, hd: HandleHit) {
-  const before = snap();
+  const before = begin();
   const { cv, key, side, other } = hd;
   const [a, b] = side === "out" ? [key, other] : [other, key];
   const dt = Math.max(1e-9, b.t - a.t);
@@ -498,7 +498,7 @@ function dbl(e: MouseEvent) {
   for (const cv of curves) {
     const local = host.tOf(x) - cv.l.start;
     if (Math.abs(yOf(cv, sample(cv, local)) - y) > 5) continue;
-    const before = snap();
+    const before = begin();
     const tt = Math.round(local * c.fps) / c.fps;
     const p = cv.p;
     if (!p.anim) break;

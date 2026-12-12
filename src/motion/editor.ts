@@ -28,7 +28,7 @@ import { buildProps } from "./props";
 import { particlePreset } from "./mfx";
 import { PRESETS } from "./particles";
 import { liveState, onLiveState, renderToVideo, setLive } from "./output";
-import { M, changed, comp, compById, comps, edit, onChange, primary, project, redo, resetHistory, selLayers, setTime, undo, type Tool } from "./state";
+import { M, changed, comp, compById, comps, edit, onChange, primary, project, redo, resetHistory, selLayers, setStopper, setTime, undo, type Tool } from "./state";
 import { buildViewer, deletePin, deleteVertices, endPen, nudge, requestDraw, setSpace, setZoom } from "./viewer";
 import { uid } from "../model";
 
@@ -710,6 +710,7 @@ function togglePlay() {
   };
   playRaf = requestAnimationFrame(tick);
 }
+setStopper(stop);
 function stop() {
   if (!M.playing) return;
   M.playing = false;

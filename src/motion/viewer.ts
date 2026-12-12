@@ -45,7 +45,7 @@ import {
 } from "./model";
 import { beginFrame, drawComp, framesReady, layerMatrix, naturalOf, prepare } from "./render";
 import { cameraAt, corners, dir, local4, planeOf, project, pt, screenMove, unproject, world4, type V3 } from "./three";
-import { M, changed, comp, commit, edit, layerById, onChange, primary, selLayers, selectLayer, setTime, snap, type Tool } from "./state";
+import { begin, M, changed, comp, commit, edit, layerById, onChange, primary, selLayers, selectLayer, setTime, type Tool } from "./state";
 import { rotoBrush } from "./tracker";
 import type { RotoStroke } from "./track";
 
@@ -519,7 +519,7 @@ function drawFxPoints(l: Layer, m: M2) {
 
 /** Drags an effect's point (in the layer's own pixels). */
 function fxPointDrag(e: PointerEvent, c: Comp, l: Layer, path: string) {
-  const before = snap();
+  const before = begin();
   startDrag(
     e,
     (_ev, x, y) => {
@@ -637,7 +637,7 @@ function motionDrag(e: PointerEvent, c: Comp, hit: Hit, x0: number, y0: number) 
     else if (!posKeySel(l, k.id)) M.selKeys = [{ layer: l.id, prop: "xf:position", key: k.id }];
     changed("doc");
   }
-  const before = snap();
+  const before = begin();
   const v0 = k.v.slice();
   const tg0 = tangents(p.keys, hit.i);
   let moved = false;
@@ -1006,7 +1006,7 @@ function spacePoint(c: Comp, l: Layer): V3 | null {
 }
 
 function moveDrag(e: PointerEvent, c: Comp, x0: number, y0: number) {
-  const before = snap();
+  const before = begin();
   const layers = selLayers().filter((l) => !l.locked);
   const start = layers.map((l) => ({ l, pos: xfAt(l, M.time, naturalOf(c, l), c).position.slice(), inv: parentInv(c, l), at: spacePoint(c, l) }));
   // a layer whose parent is also selected moves with it
@@ -1038,7 +1038,7 @@ function moveDrag(e: PointerEvent, c: Comp, x0: number, y0: number) {
 }
 
 function scaleDrag(e: PointerEvent, c: Comp, l: Layer, i: number) {
-  const before = snap();
+  const before = begin();
   const nat = naturalOf(c, l);
   const x0 = xfAt(l, M.time, nat, c);
   const b = layerBox(c, l, M.time);
@@ -1074,7 +1074,7 @@ function scaleDrag(e: PointerEvent, c: Comp, l: Layer, i: number) {
 }
 
 function rotateDrag(e: PointerEvent, c: Comp, l: Layer, x: number, y: number) {
-  const before = snap();
+  const before = begin();
   const nat = naturalOf(c, l);
   const x0 = xfAt(l, M.time, nat, c);
   const [cx, cy] = apply(matOf(c, l), x0.anchor[0], x0.anchor[1]);
@@ -1101,7 +1101,7 @@ function rotateDrag(e: PointerEvent, c: Comp, l: Layer, x: number, y: number) {
 
 /** Moves the anchor point; the position follows so the layer stays where it is. */
 function anchorDrag(e: PointerEvent, c: Comp, l: Layer) {
-  const before = snap();
+  const before = begin();
   startDrag(
     e,
     (_ev, x, y) => {
@@ -1130,7 +1130,7 @@ function anchorDrag(e: PointerEvent, c: Comp, l: Layer) {
 function vertexDrag(e: PointerEvent, c: Comp, hit: Hit, x0: number, y0: number) {
   const l = hit.layer;
   const path = partPath(l)!;
-  const before = snap();
+  const before = begin();
   if (hit.kind === "vertex") {
     if (e.shiftKey) M.vsel.has(hit.i) ? M.vsel.delete(hit.i) : M.vsel.add(hit.i);
     else if (!M.vsel.has(hit.i)) (M.vsel.clear(), M.vsel.add(hit.i));
@@ -1275,7 +1275,7 @@ function shapeDown(e: PointerEvent, c: Comp, x0: number, y0: number) {
 }
 
 function penDown(e: PointerEvent, c: Comp, x: number, y: number) {
-  const before = snap();
+  const before = begin();
   let l = penTarget ? layerById(c, penTarget.layer) : undefined;
   let path = l && penTarget ? penTarget.path : null;
   let pr = l && path ? propOf(l, path) : undefined;
@@ -1553,7 +1553,7 @@ function trackHit(c: Comp, l: Layer, sx: number, sy: number): TrackHit | null {
 
 /** Drags a track point (moving it keys its centre at the current frame), its boxes' corners or its attach point. */
 function trackDrag(e: PointerEvent, c: Comp, l: Layer, hit: TrackHit) {
-  const before = snap();
+  const before = begin();
   const inv = invert(matOf(c, l));
   const p = l.trackers?.find((x) => x.id === hit.tr)?.points.find((x) => x.id === hit.pt);
   if (!inv || !p) return;
@@ -1637,7 +1637,7 @@ async function rotoUp(c: Comp, l: Layer) {
   roto.strokes.push({ pts: live.pts, r, bg: live.bg || undefined });
   roto.busy = true;
   requestDraw();
-  const before = snap();
+  const before = begin();
   try {
     const id = await rotoBrush(c, l, roto.strokes, roto.mask);
     if (roto) roto.mask = id;
@@ -1864,7 +1864,7 @@ function puppetDown(e: PointerEvent, c: Comp, sx: number, sy: number, x: number,
 
 /** Drags a pin: a deform pin's position follows the pointer; a starch or overlap pin moves on the unbent layer. */
 function pinDrag(e: PointerEvent, c: Comp, l: Layer, fx: Effect, pin: PinInfo) {
-  const before = snap();
+  const before = begin();
   const path = `fx:${fx.id}:${pinKey.pos(pin.id)}`;
   startDrag(
     e,

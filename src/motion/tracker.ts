@@ -11,7 +11,7 @@ import { putKey } from "./keys";
 import { naturalOf, footageFrame, layerMatrix } from "./render";
 import { apply, flatten, invert, layerLocal, newMask, propValue, xfAt, type Comp, type Layer, type Mask, type PathData, type Tracker } from "./model";
 import { newMfx } from "./mfx";
-import { M, changed, commit, compById, setTime, snap } from "./state";
+import { begin, M, changed, commit, compById, setTime } from "./state";
 import {
   fitMoved,
   goodFeatures,
@@ -91,7 +91,7 @@ async function run<T>(j: Job, body: () => Promise<T>): Promise<T | undefined> {
   job = j;
   tell();
   changed("doc");
-  const before = snap();
+  const before = begin();
   try {
     return await body();
   } finally {
