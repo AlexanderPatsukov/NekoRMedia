@@ -6,6 +6,8 @@ import type { Effect, Prop } from "../model";
 import { uid } from "../model";
 import { PRESETS } from "./particles";
 import { ParticleGL, type SimIn } from "./particlesgl";
+import { MAX_TRIANGLES, pinOfKey, pinsOf } from "./puppet";
+import { PuppetGL } from "./puppetgl";
 
 export interface MfxParam extends ParamDef {
   /** a place on the layer: the default is a fraction of the layer's size */
@@ -19,8 +21,9 @@ export interface MfxParam extends ParamDef {
 
 export interface MfxDef extends FxDef {
   params: MfxParam[];
-  /** gen: a generator; warp: a distortion; sim: particles (drawn by particlesgl.ts, not a shader of its own) */
-  kind: "gen" | "warp" | "sim";
+  /** gen: a generator; warp: a distortion; sim: particles (drawn by particlesgl.ts, not a shader of its own); mesh:
+   * the Puppet (a mesh bent by pins, puppetgl.ts) */
+  kind: "gen" | "warp" | "sim" | "mesh";
   /** generators: drawn over the picture (over) or added to it (add) */
   mode?: "over" | "add";
   /** distortions: what lies past the layer's edge (clear, clamp, repeat, mirror) */
@@ -361,6 +364,14 @@ export const MFX: (MfxDef & { grp: Grp })[] = [
 }`,
   }),
   // ------------------------------------------------------------ simulate
+  def("puppet", "Puppet", "Марионетка", "bone", "distort", {
+    kind: "mesh",
+    params: [
+      P("triangles", "Triangles", "Треугольники", [350], 10, 20, MAX_TRIANGLES),
+      P("expansion", "Expansion", "Расширение", [3], 0.5, 0, 200, " px", 1),
+    ],
+    glsl: "",
+  }),
   def("particles", "Particles", "Частицы", "sparkle", "simulate", {
     kind: "sim",
     glsl: "",
@@ -433,7 +444,34 @@ export function newMfx(type: string, size: [number, number]): Effect {
     const v = p.point || p.scaled ? [p.def[0] * size[0], p.def[1] * size[1]] : p.def.slice();
     params[p.key] = { v, anim: false, keys: [] };
   }
-  return { id: uid("e"), type, on: true, params };
+  const e: Effect = { id: uid("e"), type, on: true, params };
+  // the Puppet keeps its pins and mesh in its data
+  if (d.kind === "mesh") e.data = {};
+  return e;
+}
+
+/**
+ * The definition of an effect's value `key`: the effect's own settings, or one of a Puppet's pins (named after the
+ * pin), which come and go with the pins.
+ */
+export function fxParamDef(e: Effect, key: string): ParamDef | undefined {
+  const d = anyFxDef(e.type);
+  const own = d?.params.find((p) => p.key === key);
+  if (own || e.type !== "m.puppet") return own;
+  const pk = pinOfKey(key);
+  const pin = pk && pinsOf(e.data).find((p) => p.id === pk.id);
+  if (!pk || !pin) return undefined;
+  const of = (en: string, ru: string) => ({ label: `${pin.name}: ${en}`, labelRu: `${pin.name}: ${ru}` });
+  switch (pk.what) {
+    case "pos":
+      return { key, ...of("Position", "Положение"), def: pin.rest.slice(), step: 1, decimals: 1, kind: "num" };
+    case "amt":
+      return { key, ...of("Amount", "Жёсткость"), def: [0.5], step: 0.01, min: 0, max: 10, decimals: 2, kind: "num" };
+    case "front":
+      return { key, ...of("In front", "Спереди"), def: [50], step: 1, min: -100, max: 100, decimals: 0, kind: "num" };
+    case "ext":
+      return { key, ...of("Extent", "Охват"), def: [40], step: 1, min: 0, max: 5000, unit: " px", decimals: 0, kind: "num" };
+  }
 }
 
 /** A particle effect with a ready-made look: positions and sizes in the preset are fractions of the layer. */
@@ -658,8 +696,10 @@ export class MfxRunner {
    */
   private parts: ParticleGL | null = null;
   private partsBroken = false;
+  private puppet: PuppetGL | null = null;
+  private puppetBroken = false;
 
-  run(targets: Targets, src: PassTex, size: [number, number], fx: { type: string; v: Record<string, number[]>; sim?: SimIn }[], time: number): { out: PassTex; taken: number } {
+  run(targets: Targets, src: PassTex, size: [number, number], fx: { type: string; v: Record<string, number[]>; data?: Record<string, string>; sim?: SimIn }[], time: number): { out: PassTex; taken: number } {
     const gl = this.gl;
     let cur = src;
     let taken = 0;
@@ -679,6 +719,20 @@ export class MfxRunner {
           continue;
         }
         const r = this.parts.run((w, h) => targets.takeSlot(w, h, false), cur, size, f.v, f.sim, time);
+        taken += r.taken;
+        cur = r.out;
+        continue;
+      }
+      if (d?.kind === "mesh") {
+        if (this.puppetBroken) continue;
+        try {
+          this.puppet ??= new PuppetGL(gl);
+        } catch (err) {
+          console.error("puppet", err);
+          this.puppetBroken = true;
+          continue;
+        }
+        const r = this.puppet.run((w, h) => targets.takeSlot(w, h, false), cur, size, f.v, f.data);
         taken += r.taken;
         cur = r.out;
         continue;
