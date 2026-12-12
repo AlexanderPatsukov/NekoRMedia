@@ -106,6 +106,14 @@ mod imp {
   /// PKEY_FX_EndpointEffectClsid and PKEY_CompositeFX_EndpointEffectClsid (in FxProperties)
   const EFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7";
   const CEFX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15";
+  /// PKEY_FX_Association (in FxProperties): without it the engine runs no effect from FxProperties at all, so on a
+  /// microphone that never had one (a plain USB one) ours would never load; KSNODETYPE_ANY, as drivers' INFs set it
+  const ASSOC: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0";
+  const KSNODETYPE_ANY: &str = "{00000000-0000-0000-0000-000000000000}";
+  /// PKEY_EFX_ProcessingModes_Supported_For_Streaming (in FxProperties): the modes the endpoint effect runs in; with
+  /// none listed the engine puts it in no stream's graph. AUDIO_SIGNALPROCESSINGMODE_DEFAULT, as drivers' INFs list it
+  const EFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},7";
+  const MODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
   /// PKEY_AudioEndpoint_Disable_SysFx (in Properties): 1 would switch every effect off, ours too
   const NOFX: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
 
@@ -474,6 +482,19 @@ mod imp {
       keep(&saved, "efx", &fx, EFX)?;
       keep(&saved, "cefx", &fx, CEFX)?;
       keep(&saved, "nofx", &props, NOFX)?;
+      keep(&saved, "assoc", &fx, ASSOC)?;
+      if get(&fx, ASSOC).is_none() {
+        put_str(&fx, ASSOC, KSNODETYPE_ANY)?;
+      }
+      keep(&saved, "modes", &fx, EFX_MODES)?;
+      let mut modes: Vec<String> = match get(&fx, EFX_MODES) {
+        Some((ty, data)) if ty == REG_MULTI_SZ.0 => multi_sz(&utf16(&data)),
+        _ => Vec::new(),
+      };
+      if !modes.iter().any(|m| m.eq_ignore_ascii_case(MODE_DEFAULT)) {
+        modes.push(MODE_DEFAULT.to_string());
+        put(&fx, EFX_MODES, REG_MULTI_SZ, &wide_bytes(&to_multi_sz(&modes)))?;
+      }
       // the effects the microphone had stay, ours last (so its own noise removal does not take the music out)
       let mut list: Vec<String> = match get(&fx, CEFX) {
         Some((ty, data)) if ty == REG_MULTI_SZ.0 => multi_sz(&utf16(&data)),
@@ -504,6 +525,13 @@ mod imp {
           restore(&saved, "efx", &fx, EFX);
           restore(&saved, "cefx", &fx, CEFX);
           restore(&saved, "nofx", &props, NOFX);
+          // an install from before the association was set kept none: leave what is there
+          if get(&saved, "assoc.t").is_some() {
+            restore(&saved, "assoc", &fx, ASSOC);
+          }
+          if get(&saved, "modes.t").is_some() {
+            restore(&saved, "modes", &fx, EFX_MODES);
+          }
         }
         None => {
           strip(&fx, EFX);

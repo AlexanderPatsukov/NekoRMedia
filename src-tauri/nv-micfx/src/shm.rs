@@ -54,7 +54,13 @@ impl Shm {
       let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
       let map = CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&sa), PAGE_READWRITE, 0, SIZE as u32, w!("Global\\NekoRMediaMicFx"));
       let _ = LocalFree(Some(HLOCAL(sd.0)));
-      let map = map.ok()?;
+      let map = match map {
+        Ok(m) => m,
+        Err(e) => {
+          crate::log(&format!("CreateFileMapping failed: {e}"));
+          return None;
+        }
+      };
       let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, SIZE);
       if view.Value.is_null() {
         let _ = CloseHandle(map);
