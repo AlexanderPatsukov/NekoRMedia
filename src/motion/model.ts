@@ -11,7 +11,12 @@ import { defaultText, uid } from "../model";
 export type LayerKind = "footage" | "solid" | "text" | "shape" | "null" | "adjust" | "comp";
 export type TrackMatte = "alpha" | "alphaInv" | "luma" | "lumaInv";
 export type MaskMode = "add" | "subtract" | "intersect" | "difference" | "none";
-export type ShapeType = "rect" | "ellipse" | "star" | "polygon" | "path";
+export type ShapeType = "rect" | "ellipse" | "star" | "polygon" | "path" | ShapeOp;
+/** Operators in a shape layer's contents (After Effects' Repeater, Offset Paths, Pucker & Bloat, Twist, Zig Zag,
+ * Wiggle Paths, Round Corners): each one changes every shape listed above it. */
+export type ShapeOp = "repeater" | "offset" | "pucker" | "twist" | "zigzag" | "roughen" | "round";
+export const SHAPE_OPS: ShapeOp[] = ["repeater", "offset", "pucker", "twist", "zigzag", "roughen", "round"];
+export const isShapeOp = (t: ShapeType): t is ShapeOp => (SHAPE_OPS as string[]).includes(t);
 export type XfName = "anchor" | "position" | "scale" | "rotation" | "opacity";
 
 /**
@@ -48,6 +53,14 @@ export interface ShapeItem {
   stroke: boolean;
   join?: CanvasLineJoin;
   cap?: CanvasLineCap;
+  /** the fill: one colour (absent), or a gradient from fillColor to fillColor2 between gradStart and gradEnd */
+  grad?: "linear" | "radial";
+  /** the stroke is dashed (dash, gap, dashOffset params) */
+  dashed?: boolean;
+  /** repeater: copies stack below the original (After Effects' default) or above it */
+  composite?: "above" | "below";
+  /** zig zag: sharp corners or smooth waves */
+  smooth?: boolean;
   /** size, position, roundness, points, inner/outer radius, rotation, path; fillColor, fillOpacity, strokeColor,
    * strokeWidth, strokeOpacity (see SHAPE_PARAMS) */
   params: Record<string, Prop>;
@@ -71,6 +84,10 @@ export interface Layer {
   masks?: Mask[];
   shapes?: ShapeItem[];
   text?: TextStyle;
+  /** text layers: animators that move, scale, turn, fade or colour a range of the letters, words or lines */
+  textAnims?: TextAnimator[];
+  /** text layers: the letters set along one of the layer's masks */
+  textPath?: TextPath;
   /** solids */
   color?: string;
   /** solids: size in pixels (absent: the composition's) */
@@ -94,6 +111,36 @@ export interface Layer {
   locked?: boolean;
   /** the label colour in the Timeline */
   label?: string;
+}
+
+/** What a text animator's range counts in. */
+export type TextBasis = "chars" | "charsNoSpace" | "words" | "lines";
+/** How the range selects: fully inside it (square), rising or falling across it, or peaking in its middle. */
+export type SelShape = "square" | "rampUp" | "rampDown" | "triangle" | "round" | "smooth";
+
+export interface TextAnimator {
+  id: string;
+  name: string;
+  on: boolean;
+  basis: TextBasis;
+  shape: SelShape;
+  /** units in a random order (fixed by `seed`) */
+  random?: boolean;
+  seed?: number;
+  /** a square range takes whole units only (typewriter) */
+  step?: boolean;
+  /** the range (start, end, offset, amount: TA_RANGE) and the animated properties it uses (TA_PROPS) */
+  props: Record<string, Prop>;
+}
+
+export interface TextPath {
+  /** the mask whose outline the letters follow */
+  mask: string;
+  reverse?: boolean;
+  /** letters turn with the path */
+  perpendicular: boolean;
+  /** px along the path where the text begins */
+  first: Prop;
 }
 
 export interface Comp {
@@ -177,8 +224,28 @@ export function newShape(type: ShapeType, at: [number, number], n: number, extra
   const params: Record<string, Prop> = {};
   for (const d of SHAPE_PARAMS[type]) params[d.key] = prop(extra[d.key] ?? d.def);
   for (const d of PAINT_PARAMS) params[d.key] = prop(extra[d.key] ?? d.def);
-  if (params.position) params.position = prop(extra.position ?? at);
-  const names: Record<ShapeType, string> = { rect: "Rectangle", ellipse: "Ellipse", star: "Star", polygon: "Polygon", path: "Path" };
+  // a repeater's position is the step between copies, not a place; a twist turns around the shapes' middle
+  if (params.position && !isShapeOp(type)) params.position = prop(extra.position ?? at);
+  if (type === "twist") params.center = prop(extra.center ?? at);
+  const names: Record<ShapeType, string> = {
+    rect: "Rectangle",
+    ellipse: "Ellipse",
+    star: "Star",
+    polygon: "Polygon",
+    path: "Path",
+    repeater: "Repeater",
+    offset: "Offset Paths",
+    pucker: "Pucker & Bloat",
+    twist: "Twist",
+    zigzag: "Zig Zag",
+    roughen: "Wiggle Paths",
+    round: "Round Corners",
+  };
+  if (isShapeOp(type)) {
+    // operators have no paint of their own
+    for (const d of PAINT_PARAMS) delete params[d.key];
+    return { id: uid("sh"), name: `${names[type]} ${n}`, type, on: true, fill: false, stroke: false, composite: type === "repeater" ? "below" : undefined, params };
+  }
   return { id: uid("sh"), name: `${names[type]} ${n}`, type, on: true, fill: type !== "path", stroke: type === "path", closed: type === "path" ? false : undefined, join: "round", cap: "round", params };
 }
 
@@ -213,7 +280,69 @@ export const SHAPE_PARAMS: Record<ShapeType, NumDef[]> = {
     N("rotation", "Rotation", "Поворот", [0], 0.5, undefined, undefined, "°", 1),
   ],
   path: [N("path", "Path", "Контур", [], 1, undefined, undefined, "", 0, "path")],
+  repeater: [
+    N("copies", "Copies", "Копий", [3], 0.1, 0, 500, "", 1),
+    N("offset", "Offset", "Сдвиг копий", [0], 0.1, -500, 500, "", 1),
+    N("anchor", "Anchor point", "Опорная точка", [0, 0], 1),
+    N("position", "Position", "Положение", [100, 0], 1),
+    N("scale", "Scale", "Масштаб", [100, 100], 0.5, undefined, undefined, "%", 1),
+    N("rotation", "Rotation", "Поворот", [0], 0.5, undefined, undefined, "°", 1),
+    N("startOpacity", "Start opacity", "Непрозрачность первой", [100], 0.5, 0, 100, "%", 1),
+    N("endOpacity", "End opacity", "Непрозрачность последней", [100], 0.5, 0, 100, "%", 1),
+  ],
+  offset: [N("amount", "Amount", "Величина", [10], 0.5, -1000, 1000, " px", 1), N("miter", "Miter limit", "Предел острого угла", [4], 0.1, 1, 100, "", 1)],
+  pucker: [N("amount", "Amount", "Величина", [0], 0.5, -300, 300, "%", 1)],
+  twist: [N("angle", "Angle", "Угол", [0], 0.5, undefined, undefined, "°", 1), N("center", "Center", "Центр", [0, 0], 1)],
+  zigzag: [N("size", "Size", "Размер", [10], 0.5, -1000, 1000, " px", 1), N("ridges", "Ridges per segment", "Зубцов на сегмент", [5], 1, 0, 500, "", 0)],
+  roughen: [
+    N("size", "Size", "Размер", [10], 0.5, 0, 1000, " px", 1),
+    N("detail", "Detail", "Детали", [10], 0.5, 0, 200, "", 1),
+    N("speed", "Wiggles/second", "Колебаний в секунду", [2], 0.1, 0, 100, "", 1),
+    N("seed", "Random seed", "Случайное число", [0], 1, 0, 100000, "", 0),
+  ],
+  round: [N("radius", "Radius", "Радиус", [20], 0.5, 0, 10000, " px", 1)],
 };
+
+/** Gradient fills, added to a shape when its fill becomes a gradient (points relative to the shape's centre). */
+export const GRAD_PARAMS: NumDef[] = [
+  N("fillColor2", "Gradient end color", "Второй цвет градиента", [255, 255, 255], 1, 0, 255, "", 0, "color"),
+  N("gradStart", "Gradient start", "Начало градиента", [-100, 0], 1),
+  N("gradEnd", "Gradient end", "Конец градиента", [100, 0], 1),
+];
+/** Dashed strokes, added when a shape's stroke becomes dashed. */
+export const DASH_PARAMS: NumDef[] = [
+  N("dash", "Dash", "Штрих", [20], 0.5, 0, 10000, " px", 1),
+  N("gap", "Gap", "Промежуток", [12], 0.5, 0, 10000, " px", 1),
+  N("dashOffset", "Dash offset", "Сдвиг штрихов", [0], 0.5, undefined, undefined, " px", 1),
+];
+
+/** A text animator's range: percent of the units (letters, words or lines), moved by offset; amount scales it. */
+export const TA_RANGE: NumDef[] = [
+  N("start", "Start", "Начало", [0], 0.5, 0, 100, "%", 1),
+  N("end", "End", "Конец", [100], 0.5, 0, 100, "%", 1),
+  N("offset", "Offset", "Сдвиг", [0], 0.5, -100, 100, "%", 1),
+  N("amount", "Amount", "Сила", [100], 0.5, -100, 100, "%", 1),
+];
+/** What a text animator can change, each one added on its own (values at full selection). */
+export const TA_PROPS: NumDef[] = [
+  N("position", "Position", "Положение", [0, 0], 1, undefined, undefined, "", 1),
+  N("scale", "Scale", "Масштаб", [100, 100], 0.5, undefined, undefined, "%", 1),
+  N("rotation", "Rotation", "Поворот", [0], 0.5, undefined, undefined, "°", 1),
+  N("skew", "Skew", "Наклон", [0], 0.5, -85, 85, "°", 1),
+  N("opacity", "Opacity", "Непрозрачность", [100], 0.5, 0, 100, "%", 1),
+  N("fillColor", "Fill color", "Цвет заливки", [255, 255, 255], 1, 0, 255, "", 0, "color"),
+  N("tracking", "Tracking", "Трекинг", [0], 0.5, -1000, 1000, " px", 1),
+  N("blur", "Blur", "Размытие", [0], 0.5, 0, 500, " px", 1),
+];
+export const TP_FIRST: NumDef = N("first", "First margin", "Отступ от начала", [0], 1, undefined, undefined, " px", 1);
+
+/** A new text animator with its range and the given properties at their defaults. */
+export function newTextAnimator(n: number, use: string[] = []): TextAnimator {
+  const props: Record<string, Prop> = {};
+  for (const d of TA_RANGE) props[d.key] = prop(d.def);
+  for (const d of TA_PROPS) if (use.includes(d.key)) props[d.key] = prop(d.def);
+  return { id: uid("ta"), name: `Animator ${n}`, on: true, basis: "chars", shape: "square", props };
+}
 
 export const PAINT_PARAMS: NumDef[] = [
   N("fillColor", "Fill color", "Цвет заливки", [45, 140, 235], 1, 0, 255, "", 0, "color"),
@@ -493,6 +622,9 @@ export function shapePath(s: ShapeItem, v: Record<string, number[]>): { path: Pa
       return { path: starPath(pos[0], pos[1], v.points[0], v.outer[0], -1, v.rotation[0]), closed: true };
     case "path":
       return { path: v.path ?? [], closed: !!s.closed };
+    default:
+      // operators draw nothing themselves
+      return { path: [], closed: false };
   }
 }
 

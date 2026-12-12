@@ -1,7 +1,8 @@
 // Keyframes of the Graphics tab. Keys are kept in layer seconds (composition time minus the layer's start), so a
 // layer moved in time takes its animation along. A property is named by a path string, so the timeline, the panel
 // and the viewer can point at the same one: "xf:position", "fx:<effect id>:<param>", "mask:<mask id>:<path|feather|
-// opacity|expansion>", "shape:<shape id>:<param>".
+// opacity|expansion>", "shape:<shape id>:<param>", "ta:<text animator id>:<param>", "tp:first" (text on a path),
+// "remap".
 import type { Interp, Keyframe, Prop } from "../model";
 import { uid } from "../model";
 import { clearEase, keyedValue } from "./curves";
@@ -23,6 +24,10 @@ export function propOf(l: Layer, path: string): Prop | undefined {
       return l.shapes?.find((s) => s.id === id)?.params[key];
     case "remap":
       return l.remap;
+    case "ta":
+      return l.textAnims?.find((a) => a.id === id)?.props[key];
+    case "tp":
+      return l.textPath?.first;
   }
   return undefined;
 }
@@ -41,6 +46,8 @@ export function animated(l: Layer): { path: string; p: Prop }[] {
   for (const s of l.shapes ?? []) for (const [k, p] of Object.entries(s.params)) add(`shape:${s.id}:${k}`, p);
   for (const m of l.masks ?? []) for (const k of ["path", "feather", "opacity", "expansion"]) add(`mask:${m.id}:${k}`, (m as unknown as Record<string, Prop>)[k]);
   for (const e of l.fx) for (const [k, p] of Object.entries(e.params)) add(`fx:${e.id}:${k}`, p);
+  for (const a of l.textAnims ?? []) for (const [k, p] of Object.entries(a.props)) add(`ta:${a.id}:${k}`, p);
+  add("tp:first", l.textPath?.first);
   for (const [k, p] of Object.entries(l.props)) add(`xf:${k}`, p);
   add("remap", l.remap);
   return out;

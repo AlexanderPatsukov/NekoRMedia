@@ -6,7 +6,7 @@ import { getLang, t } from "../i18n";
 import type { Prop } from "../model";
 import { h, icon, scrub } from "../ui";
 import { addOrRemoveKey, ensure, keyAt, propOf, setValue, toggleAnim } from "./keys";
-import { PAINT_PARAMS, SHAPE_PARAMS, XF_DEFS, evalAt, hasExpr, layerLocal, propValue, xfDefault, type Comp, type Layer, type NumDef, type XfName } from "./model";
+import { DASH_PARAMS, GRAD_PARAMS, PAINT_PARAMS, SHAPE_PARAMS, TA_PROPS, TA_RANGE, TP_FIRST, XF_DEFS, evalAt, hasExpr, layerLocal, propValue, xfDefault, type Comp, type Layer, type NumDef, type XfName } from "./model";
 import { naturalOf } from "./render";
 import { M, changed, commit, edit, snap } from "./state";
 
@@ -40,9 +40,15 @@ export function defOf(c: Comp, l: Layer, path: string): { def: Def; value: numbe
   }
   if (kind === "shape") {
     const s = l.shapes?.find((x) => x.id === id);
-    const d = s ? [...SHAPE_PARAMS[s.type], ...PAINT_PARAMS].find((p) => p.key === key) : undefined;
+    const d = s ? [...SHAPE_PARAMS[s.type], ...PAINT_PARAMS, ...GRAD_PARAMS, ...DASH_PARAMS].find((p) => p.key === key) : undefined;
     return d ? { def: d, value: d.def } : null;
   }
+  if (kind === "ta") {
+    const a = l.textAnims?.find((x) => x.id === id);
+    const d = a ? [...TA_RANGE, ...TA_PROPS].find((p) => p.key === key) : undefined;
+    return d ? { def: d, value: d.def } : null;
+  }
+  if (kind === "tp") return l.textPath ? { def: TP_FIRST, value: TP_FIRST.def } : null;
   if (kind === "remap") {
     const d: NumDef = { key: "remap", label: "Time Remap", labelRu: "Перераспределение времени", def: [l.in], step: 1 / c.fps, min: 0, unit: " s", decimals: 3 };
     return { def: d, value: [l.in] };

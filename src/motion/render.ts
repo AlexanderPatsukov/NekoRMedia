@@ -19,8 +19,8 @@ import {
   layerOn,
   localMatrix,
   mul,
+  pathBounds,
   propValue,
-  shapePath,
   shapeValues,
   sourceTime,
   tracePath,
@@ -32,6 +32,8 @@ import {
   type Mask,
 } from "./model";
 import { setNaturalSize, setWorldOf } from "./expr";
+import { buildShapes, type Drawn } from "./shapeops";
+import { animatorValues, drawPlaced, layoutText, pathPoints, placeGlyphs, placedBounds, type PathIn } from "./textanim";
 import { compById, project } from "./state";
 
 const NO_TX: TxLayer = { draw: true, opacity: 1, dx: 0, dy: 0, scale: 1, blur: 0, mask: null, dip: [0, 0, 0, 0] };
@@ -236,40 +238,96 @@ function cachedCanvas(slot: string, key: string, w: number, h: number, draw: (g:
 
 /** A shape layer's picture at layer seconds `k`, `r` canvas pixels a layer pixel. */
 function shapeCanvas(slot: string, c: Comp, l: Layer, nat: [number, number], k: number, r: number): HTMLCanvasElement {
-  const items = (l.shapes ?? []).filter((s) => s.on);
-  const vals = items.map((s) => shapeValues(s, k, c, l));
-  const key = JSON.stringify([r, nat, items.map((s) => [s.type, s.fill, s.stroke, s.closed, s.join, s.cap]), vals]);
+  const items = l.shapes ?? [];
+  const vals = items.map((s) => (s.on ? shapeValues(s, k, c, l) : {}));
+  // wiggling outlines change with time by themselves
+  const moving = items.some((s) => s.on && s.type === "roughen" && (vals[items.indexOf(s)].speed?.[0] ?? 0) !== 0);
+  const key = JSON.stringify([r, nat, items.map((s) => [s.on, s.type, s.fill, s.stroke, s.closed, s.join, s.cap, s.grad, s.dashed, s.composite, s.smooth]), vals, moving ? k : 0]);
   return cachedCanvas(slot, key, nat[0] * r, nat[1] * r, (g) => {
+    const ds = buildShapes(items, vals, k);
     // the list is top first: draw from the bottom up
-    for (let i = items.length - 1; i >= 0; i--) {
-      const s = items[i],
-        v = vals[i];
-      const { path, closed } = shapePath(s, v);
-      const t0 = (v.trimStart?.[0] ?? 0) / 100,
-        t1 = (v.trimEnd?.[0] ?? 100) / 100;
-      const trimmed = t0 > 0.0005 || t1 < 0.9995;
-      const p = new Path2D();
-      if (trimmed) {
-        const pts = trimPolyline(flatten(path, closed, 24), t0, t1);
-        pts.forEach(([x, y], j) => (j ? p.lineTo(x * r, y * r) : p.moveTo(x * r, y * r)));
-      } else if (s.type === "rect" && (v.roundness?.[0] ?? 0) > 0) {
-        const [w, h] = v.size;
-        const pos = v.position;
-        p.roundRect((pos[0] - w / 2) * r, (pos[1] - h / 2) * r, w * r, h * r, Math.min(v.roundness[0], Math.abs(w) / 2, Math.abs(h) / 2) * r);
-      } else tracePath(p, path, closed, r);
-      if (s.fill && (v.fillOpacity?.[0] ?? 100) > 0) {
-        g.fillStyle = rgba(v.fillColor, v.fillOpacity[0] / 100);
-        g.fill(p);
-      }
-      if (s.stroke && (v.strokeWidth?.[0] ?? 0) > 0 && (v.strokeOpacity?.[0] ?? 100) > 0) {
-        g.strokeStyle = rgba(v.strokeColor, v.strokeOpacity[0] / 100);
-        g.lineWidth = v.strokeWidth[0] * r;
-        g.lineJoin = s.join ?? "round";
-        g.lineCap = s.cap ?? "round";
-        g.stroke(p);
-      }
-    }
+    for (let i = ds.length - 1; i >= 0; i--) drawShape(g, ds[i], r);
   });
+}
+
+function drawShape(g: CanvasRenderingContext2D, d: Drawn, r: number) {
+  const { s, v, path, closed, m } = d;
+  g.setTransform(r * m.a, r * m.b, r * m.c, r * m.d, r * m.e, r * m.f);
+  const t0 = (v.trimStart?.[0] ?? 0) / 100,
+    t1 = (v.trimEnd?.[0] ?? 100) / 100;
+  const trimmed = t0 > 0.0005 || t1 < 0.9995;
+  const p = new Path2D();
+  if (trimmed) {
+    const pts = trimPolyline(flatten(path, closed, 24), t0, t1);
+    pts.forEach(([x, y], j) => (j ? p.lineTo(x, y) : p.moveTo(x, y)));
+  } else if (!d.changed && s.type === "rect" && (v.roundness?.[0] ?? 0) > 0) {
+    const [w, h] = v.size;
+    const pos = v.position;
+    p.roundRect(pos[0] - w / 2, pos[1] - h / 2, w, h, Math.min(v.roundness[0], Math.abs(w) / 2, Math.abs(h) / 2));
+  } else tracePath(p, path, closed, 1);
+  const fa = (v.fillOpacity?.[0] ?? 100) / 100;
+  if (s.fill && fa > 0 && v.fillColor) {
+    if (s.grad && v.gradStart && v.gradEnd) {
+      const b = pathBounds(path);
+      const cx = b ? (b[0] + b[2]) / 2 : 0,
+        cy = b ? (b[1] + b[3]) / 2 : 0;
+      const x0 = cx + v.gradStart[0],
+        y0 = cy + v.gradStart[1],
+        x1 = cx + v.gradEnd[0],
+        y1 = cy + v.gradEnd[1];
+      const gr = s.grad === "radial" ? g.createRadialGradient(x0, y0, 0, x0, y0, Math.max(1e-3, Math.hypot(x1 - x0, y1 - y0))) : g.createLinearGradient(x0, y0, x1, y1);
+      gr.addColorStop(0, rgba(v.fillColor, fa * d.alpha));
+      gr.addColorStop(1, rgba(v.fillColor2 ?? [255, 255, 255], fa * d.alpha));
+      g.fillStyle = gr;
+    } else g.fillStyle = rgba(v.fillColor, fa * d.alpha);
+    g.fill(p);
+  }
+  const sa = (v.strokeOpacity?.[0] ?? 100) / 100;
+  if (s.stroke && (v.strokeWidth?.[0] ?? 0) > 0 && sa > 0 && v.strokeColor) {
+    g.strokeStyle = rgba(v.strokeColor, sa * d.alpha);
+    g.lineWidth = v.strokeWidth[0];
+    g.lineJoin = s.join ?? "round";
+    g.lineCap = s.cap ?? "round";
+    if (s.dashed && (v.dash?.[0] ?? 0) > 0) {
+      g.setLineDash([v.dash[0], Math.max(0, v.gap?.[0] ?? 0)]);
+      g.lineDashOffset = -(v.dashOffset?.[0] ?? 0);
+    } else g.setLineDash([]);
+    g.stroke(p);
+    g.setLineDash([]);
+  }
+}
+
+/**
+ * A text layer with animators or a path: its letters drawn one by one on a canvas that covers wherever they went.
+ * `off`: the layer point at the canvas' top left; `size`: the layer pixels it covers. Null: plain text will do.
+ */
+function animatedText(slot: string, c: Comp, l: Layer, k: number, r: number): { canvas: HTMLCanvasElement; off: [number, number]; size: [number, number] } | null {
+  const s = l.text;
+  const anims = (l.textAnims ?? []).filter((a) => a.on);
+  const pm = l.textPath ? l.masks?.find((m) => m.id === l.textPath!.mask) : undefined;
+  if (!s || (!anims.length && !pm)) return null;
+  const vals = anims.map((a) => ({ a, v: animatorValues(c, l, a, k) }));
+  let path: PathIn | null = null;
+  if (pm && l.textPath) {
+    const data = propValue(pm.path, k, pm.path.v, c, l, `mask:${pm.id}:path`);
+    const first = propValue(l.textPath.first, k, l.textPath.first.v, c, l, "tp:first")[0];
+    path = { pts: pathPoints(data, !!l.textPath.reverse), perpendicular: l.textPath.perpendicular, first };
+  }
+  const nat = naturalOf(c, l);
+  const placed = placeGlyphs(s, layoutText(s), vals, path);
+  const b = placedBounds(s, placed);
+  // the plain text's box stays inside, so masks and the anchor keep their place
+  const x0 = Math.floor(Math.min(0, b[0])),
+    y0 = Math.floor(Math.min(0, b[1])),
+    x1 = Math.ceil(Math.max(nat[0], b[2])),
+    y1 = Math.ceil(Math.max(nat[1], b[3]));
+  const size: [number, number] = [Math.max(1, x1 - x0), Math.max(1, y1 - y0)];
+  // keep the canvas within what the graphics card takes
+  const rr = Math.min(r, 8192 / Math.max(size[0], size[1]));
+  const off: [number, number] = [x0, y0];
+  const key = JSON.stringify([rr, s, anims.map((a) => [a.basis, a.shape, a.random, a.seed, a.step]), vals.map((x) => x.v), path, off, size]);
+  const canvas = cachedCanvas(`${slot}#text`, key, size[0] * rr, size[1] * rr, (g) => drawPlaced(g, s, placed, rr, off, nat, !!path));
+  return { canvas, off, size };
 }
 
 const activeMasks = (l: Layer) => (l.masks ?? []).filter((m) => m.mode !== "none");
@@ -279,12 +337,12 @@ const activeMasks = (l: Layer) => (l.masks ?? []).filter((m) => m.mode !== "none
  * Masks are combined top to bottom: Add puts its area in, Subtract takes it out, Intersect keeps only the overlap,
  * Difference keeps what only one of them covers. A list that starts with Subtract starts from the whole layer.
  */
-function maskCanvas(slot: string, c: Comp, l: Layer, nat: [number, number], k: number, w: number, h: number): HTMLCanvasElement | null {
+function maskCanvas(slot: string, c: Comp, l: Layer, nat: [number, number], k: number, w: number, h: number, off: [number, number] = [0, 0]): HTMLCanvasElement | null {
   const masks = activeMasks(l);
   if (!masks.length) return null;
   const mv = (m: Mask, key: "path" | "feather" | "opacity" | "expansion") => propValue(m[key], k, m[key].v, c, l, `mask:${m.id}:${key}`);
   const vals = masks.map((m) => [mv(m, "path"), mv(m, "feather")[0], mv(m, "opacity")[0], mv(m, "expansion")[0]] as const);
-  const key = JSON.stringify([w, h, nat, masks.map((m) => [m.mode, m.inverted]), vals]);
+  const key = JSON.stringify([w, h, nat, off, masks.map((m) => [m.mode, m.inverted]), vals]);
   return cachedCanvas(`${slot}#mask`, key, w, h, (g) => {
     const sx = w / nat[0],
       sy = h / nat[1];
@@ -304,7 +362,7 @@ function maskCanvas(slot: string, c: Comp, l: Layer, nat: [number, number], k: n
       o.filter = feather > 0.05 ? `blur(${(feather / 2) * Math.min(sx, sy)}px)` : "none";
       const p = new Path2D();
       tracePath(p, path, true);
-      o.setTransform(sx, 0, 0, sy, 0, 0);
+      o.setTransform(sx, 0, 0, sy, -off[0] * sx, -off[1] * sy);
       o.fillStyle = "#fff";
       o.strokeStyle = "#fff";
       o.lineJoin = "round";
@@ -711,13 +769,25 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
   let src: TexImageSource | GLTex | null = null;
   let solid: string | null = null;
   let dynamic = false;
+  // animated text covers more than the plain text's box: its canvas and where it sits
+  let drawNat = nat,
+    drawM = m,
+    off: [number, number] = [0, 0];
   switch (l.kind) {
     case "solid":
       solid = l.color ?? "#ffffff";
       break;
-    case "text":
-      if (l.text) src = renderText(l.text, vr).canvas;
+    case "text": {
+      if (!l.text) break;
+      const at = animatedText(slot, c, l, layerLocal(l, xt), vr);
+      if (at) {
+        src = at.canvas;
+        off = at.off;
+        drawNat = at.size;
+        drawM = mul(m, { a: 1, b: 0, c: 0, d: 1, e: off[0], f: off[1] });
+      } else src = renderText(l.text, vr).canvas;
       break;
+    }
     case "shape":
       src = shapeCanvas(slot, c, l, nat, layerLocal(l, xt), vr);
       break;
@@ -752,14 +822,14 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
         h = (pic as HTMLCanvasElement).height;
       base = { tex: comb.upload(pic), w, h, flip: true, premul: false };
     }
-    const mc = maskCanvas(slot, c, l, nat, k, base.w, base.h);
+    const mc = maskCanvas(slot, c, l, drawNat, k, base.w, base.h, off);
     if (mc) {
       src = comb.run(base, { tex: comb.upload(mc), flip: true }, 1);
       solid = null;
       took = true;
     }
   }
-  g.drawLayer(src, solid, nat, m, x.opacity, fx, NO_TX, dynamic, [W, H], blend);
+  g.drawLayer(src, solid, drawNat, drawM, x.opacity, fx, NO_TX, dynamic, [W, H], blend);
   if (took) comb.give();
 }
 

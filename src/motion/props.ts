@@ -6,7 +6,30 @@ import { fontFamilies } from "../fonts";
 import { getLang, t, type I18nKey as Key } from "../i18n";
 import { h, icon, iconButton, showMenu, type MenuItem } from "../ui";
 import { defLabel, isBusy, keyControls, valueEditor } from "./controls";
-import { newMask, newShape, rectPath, type Comp, type Layer, type ShapeType } from "./model";
+import { uid, type Interp, type Prop } from "../model";
+import {
+  DASH_PARAMS,
+  GRAD_PARAMS,
+  SHAPE_OPS,
+  TA_PROPS,
+  TA_RANGE as TA_RANGE_DEFS,
+  TP_FIRST,
+  isShapeOp,
+  layerLocal,
+  newMask,
+  newShape,
+  newTextAnimator,
+  prop,
+  rectPath,
+  type Comp,
+  type Layer,
+  type NumDef,
+  type SelShape,
+  type ShapeItem,
+  type ShapeType,
+  type TextAnimator,
+  type TextBasis,
+} from "./model";
 import { layerBox } from "./viewer";
 import { M, changed, comp, compById, edit, onChange, primary } from "./state";
 
@@ -50,6 +73,7 @@ function render() {
   root.append(h("div", { class: "mo-ptitle" }, icon("layers", 13), h("span", {}, l.name)));
   const kind = kindSettings(c, l);
   if (kind) root.append(kind);
+  if (l.kind === "text" && l.text) root.append(textAnimSection(c, l), textPathSection(c, l));
   root.append(masksSection(c, l), effectsSection(c, l));
 }
 
@@ -144,36 +168,83 @@ function textSettings(l: Layer): HTMLElement {
 
 const SHAPE_KINDS: ShapeType[] = ["rect", "ellipse", "star", "polygon"];
 
+/** Adds the lazily made params (gradient, dashes) a shape needs, or takes them away. */
+function setParams(s: ShapeItem, defs: NumDef[], on: boolean) {
+  for (const d of defs) {
+    if (on) s.params[d.key] ??= prop(d.def);
+    else delete s.params[d.key];
+  }
+}
+
 function shapesSection(c: Comp, l: Layer): HTMLElement {
-  const add = h("button", {
-    class: "btn sm",
-    onclick: (e: MouseEvent) =>
-      showMenu(
-        e.clientX,
-        e.clientY,
-        SHAPE_KINDS.map((k) => ({
-          label: t(`mo.shape.${k}` as Key),
-          run: () =>
-            edit(() => {
-              const b = layerBox(c, l, M.time);
-              const at: [number, number] = b[2] > b[0] ? [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2] : [c.width / 2, c.height / 2];
-              const s = newShape(k, at, (l.shapes?.length ?? 0) + 1);
-              (l.shapes ??= []).unshift(s);
-              M.part = { layer: l.id, kind: "shape", id: s.id };
-            }),
-        })),
-      ),
-  }, icon("plus", 12), t("mo.addShape"));
+  const make = (k: ShapeType) => () =>
+    edit(() => {
+      const b = layerBox(c, l, M.time);
+      const at: [number, number] = b[2] > b[0] ? [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2] : [c.width / 2, c.height / 2];
+      const s = newShape(k, at, (l.shapes?.length ?? 0) + 1);
+      // a shape goes on top; an operator at the bottom, where it changes every shape above it
+      if (isShapeOp(k)) (l.shapes ??= []).push(s);
+      else (l.shapes ??= []).unshift(s);
+      M.part = isShapeOp(k) ? null : { layer: l.id, kind: "shape", id: s.id };
+      M.open.add(l.id);
+      M.open.add(`${l.id}/shapes`);
+      M.open.add(`${l.id}/sh/${s.id}`);
+    });
+  const add = h(
+    "button",
+    {
+      class: "btn sm",
+      onclick: (e: MouseEvent) =>
+        showMenu(e.clientX, e.clientY, [
+          ...SHAPE_KINDS.map((k) => ({ label: t(`mo.shape.${k}` as Key), run: make(k) })),
+          { sep: true },
+          ...SHAPE_OPS.map((k) => ({ label: t(`mo.shape.${k}` as Key), run: make(k) })),
+        ]),
+    },
+    icon("plus", 12),
+    t("mo.addShape"),
+  );
+  const n = l.shapes?.length ?? 0;
   const rows = (l.shapes ?? []).map((s, i) => {
-    const r = h(
+    const op = isShapeOp(s.type);
+    const check = (label: string, on: boolean, flip: () => void) => h("label", { class: "mo-check" }, h("input", { type: "checkbox", checked: on, onchange: () => edit(flip) }), label);
+    const opts: (HTMLElement | null)[] = [];
+    if (!op) {
+      const fill = h(
+        "select",
+        {
+          class: "mo-mini",
+          title: t("mo.fill"),
+          onchange: (e: Event) =>
+            edit(() => {
+              const v = (e.target as HTMLSelectElement).value;
+              s.fill = v !== "none";
+              s.grad = v === "linear" || v === "radial" ? v : undefined;
+              setParams(s, GRAD_PARAMS, !!s.grad);
+            }),
+        },
+        ...(["none", "solid", "linear", "radial"] as const).map((k) => h("option", { value: k }, t(`mo.fill.${k}` as Key))),
+      ) as HTMLSelectElement;
+      fill.value = !s.fill ? "none" : (s.grad ?? "solid");
+      opts.push(
+        fill,
+        check(t("mo.strokeOn"), s.stroke, () => (s.stroke = !s.stroke)),
+        s.stroke ? check(t("mo.dashed"), !!s.dashed, () => ((s.dashed = !s.dashed || undefined), setParams(s, DASH_PARAMS, !!s.dashed))) : null,
+        s.type === "path" ? check(t("mo.closed"), !!s.closed, () => (s.closed = !s.closed)) : null,
+      );
+    } else if (s.type === "repeater") {
+      const comp = h("select", { class: "mo-mini", title: t("mo.composite"), onchange: (e: Event) => edit(() => (s.composite = (e.target as HTMLSelectElement).value as "above" | "below")) }, h("option", { value: "below" }, t("mo.below")), h("option", { value: "above" }, t("mo.above"))) as HTMLSelectElement;
+      comp.value = s.composite ?? "below";
+      opts.push(comp);
+    } else if (s.type === "zigzag") opts.push(check(t("mo.smooth"), !!s.smooth, () => (s.smooth = !s.smooth || undefined)));
+    return h(
       "div",
-      { class: `mo-item${M.part?.id === s.id ? " on" : ""}` },
+      { class: `mo-item${M.part?.id === s.id ? " on" : ""}${op ? " op" : ""}` },
       h("input", { type: "checkbox", checked: s.on, title: t("mo.visible"), onchange: () => edit(() => (s.on = !s.on)) }),
-      h("span", { class: "mo-iname", onclick: () => ((M.part = { layer: l.id, kind: "shape", id: s.id }), changed("sel", "view")) }, s.name),
-      h("label", { class: "mo-check" }, h("input", { type: "checkbox", checked: s.fill, onchange: () => edit(() => (s.fill = !s.fill)) }), t("mo.fill")),
-      h("label", { class: "mo-check" }, h("input", { type: "checkbox", checked: s.stroke, onchange: () => edit(() => (s.stroke = !s.stroke)) }), t("mo.strokeOn")),
-      s.type === "path" ? h("label", { class: "mo-check" }, h("input", { type: "checkbox", checked: !!s.closed, onchange: () => edit(() => (s.closed = !s.closed)) }), t("mo.closed")) : null,
+      h("span", { class: "mo-iname", onclick: () => (op ? ((M.open.add(l.id), M.open.add(`${l.id}/shapes`), M.open.add(`${l.id}/sh/${s.id}`)), changed("doc")) : ((M.part = { layer: l.id, kind: "shape", id: s.id }), changed("sel", "view"))) }, s.name),
+      ...opts,
       iconButton("arrowUp", t("mo.up"), () => edit(() => i > 0 && l.shapes!.splice(i - 1, 0, ...l.shapes!.splice(i, 1)))),
+      iconButton("arrowDown", t("mo.down"), () => edit(() => i < n - 1 && l.shapes!.splice(i + 1, 0, ...l.shapes!.splice(i, 1)))),
       iconButton("trash", t("mo.delete"), () =>
         edit(() => {
           l.shapes = l.shapes!.filter((x) => x !== s);
@@ -181,9 +252,177 @@ function shapesSection(c: Comp, l: Layer): HTMLElement {
         }),
       ),
     );
-    return r;
   });
-  return sec(t("mo.contents"), h("div", { class: "mo-items" }, ...rows), add, h("p", { class: "mo-hint" }, t("mo.shapeHint")));
+  return sec(t("mo.contents"), h("div", { class: "mo-items" }, ...rows), add, h("p", { class: "mo-hint" }, t("mo.shapeHint")), h("p", { class: "mo-hint" }, t("mo.opsHint")));
+}
+
+// ------------------------------------------------------------ text animators and text on a path
+
+const BASES: TextBasis[] = ["chars", "charsNoSpace", "words", "lines"];
+const SEL_SHAPES: SelShape[] = ["square", "rampUp", "rampDown", "triangle", "round", "smooth"];
+
+/** Keys at layer seconds `t0` and `t0 + dur` going from `a` to `b` (eased). */
+function keyed(a: number[], b: number[], t0: number, dur: number, interp: Interp = "ease"): Prop {
+  const id = () => uid("k");
+  return { v: a.slice(), anim: true, keys: [{ id: id(), t: t0, v: a.slice(), interp }, { id: id(), t: t0 + dur, v: b.slice(), interp }] };
+}
+
+/** Ready-made animators, animated from the current time. */
+function textPresets(c: Comp, l: Layer): MenuItem[] {
+  const t0 = Math.max(0, Math.round(layerLocal(l, M.time) * c.fps) / c.fps);
+  const size = l.text?.size ?? 100;
+  const add = (label: string, make: (a: TextAnimator) => void) => ({
+    label,
+    run: () =>
+      edit(() => {
+        const a = newTextAnimator((l.textAnims?.length ?? 0) + 1);
+        a.name = label;
+        make(a);
+        (l.textAnims ??= []).push(a);
+        M.open.add(l.id);
+        M.open.add(`${l.id}/text`);
+        M.open.add(`${l.id}/ta/${a.id}`);
+      }),
+  });
+  return [
+    add(t("mo.ta.fadeIn"), (a) => {
+      // letters after the range are hidden; moving it right reveals them one by one
+      a.props.opacity = prop([0]);
+      a.shape = "rampUp";
+      a.props.end = prop([10]);
+      a.props.offset = keyed([-10], [100], t0, 1, "linear");
+    }),
+    add(t("mo.ta.typewriter"), (a) => {
+      a.props.opacity = prop([0]);
+      a.step = true;
+      a.props.start = keyed([0], [100], t0, 1.5, "linear");
+    }),
+    add(t("mo.ta.flyUp"), (a) => {
+      a.props.position = prop([0, size]);
+      a.props.opacity = prop([0]);
+      a.shape = "rampUp";
+      a.props.end = prop([30]);
+      a.props.offset = keyed([-30], [100], t0, 1.2);
+    }),
+    add(t("mo.ta.wave"), (a) => {
+      a.props.position = prop([0, -size * 0.4]);
+      a.shape = "smooth";
+      a.props.end = prop([25]);
+      a.props.offset = keyed([-25], [100], t0, 2, "linear");
+      a.props.offset.expr = 'loopOut("cycle")';
+      a.props.offset.exprOn = true;
+    }),
+    add(t("mo.ta.empty"), () => {}),
+  ];
+}
+
+function textAnimSection(c: Comp, l: Layer): HTMLElement {
+  const anims = l.textAnims ?? [];
+  const blocks = anims.map((a, i) => {
+    const sel = <T extends string>(title: string, list: T[], key: (v: T) => Key, cur: T, set: (v: T) => void) => {
+      const el = h("select", { class: "mo-mini", title, onchange: (e: Event) => edit(() => set((e.target as HTMLSelectElement).value as T)) }, ...list.map((v) => h("option", { value: v }, t(key(v))))) as HTMLSelectElement;
+      el.value = cur;
+      return el;
+    };
+    const name = h("input", { class: "mo-text mo-iname", value: a.name, onchange: (e: Event) => edit(() => (a.name = (e.target as HTMLInputElement).value.trim() || a.name)) });
+    name.addEventListener("keydown", (e) => e.stopPropagation());
+    const head = h(
+      "div",
+      { class: "mo-fxhead" },
+      h("input", { type: "checkbox", checked: a.on, onchange: () => edit(() => (a.on = !a.on)) }),
+      name,
+      iconButton("arrowUp", t("mo.up"), () => edit(() => i > 0 && anims.splice(i - 1, 0, ...anims.splice(i, 1)))),
+      iconButton("arrowDown", t("mo.down"), () => edit(() => i < anims.length - 1 && anims.splice(i + 1, 0, ...anims.splice(i, 1)))),
+      iconButton("trash", t("mo.delete"), () => edit(() => (l.textAnims = anims.filter((x) => x !== a)))),
+    );
+    const check = (label: string, on: boolean, flip: () => void) => h("label", { class: "mo-check" }, h("input", { type: "checkbox", checked: on, onchange: () => edit(flip) }), label);
+    const opts = h(
+      "div",
+      { class: "mo-line mo-wrap" },
+      sel(t("mo.basis"), BASES, (v) => `mo.basis.${v}` as Key, a.basis, (v) => (a.basis = v)),
+      sel(t("mo.selShape"), SEL_SHAPES, (v) => `mo.sel.${v}` as Key, a.shape, (v) => (a.shape = v)),
+      check(t("mo.random"), !!a.random, () => ((a.random = !a.random || undefined), (a.seed ??= 1 + Math.floor(Math.random() * 9999)))),
+      a.shape === "square" ? check(t("mo.wholeUnits"), !!a.step, () => (a.step = !a.step || undefined)) : h("span"),
+    );
+    const missing = TA_PROPS.filter((d) => !a.props[d.key]);
+    const addProp = h(
+      "button",
+      {
+        class: "btn sm",
+        disabled: !missing.length,
+        onclick: (e: MouseEvent) =>
+          showMenu(
+            e.clientX,
+            e.clientY,
+            missing.map((d) => ({ label: defLabel(d), run: () => edit(() => (a.props[d.key] = prop(d.def))) })),
+          ),
+      },
+      icon("plus", 12),
+      t("mo.addProp"),
+    );
+    const params = Object.keys(a.props).map((key) => {
+      const path = `ta:${a.id}:${key}`;
+      const k = keyControls(c, l, path);
+      const v = valueEditor(c, l, path);
+      refreshers.push(k.refresh, v.refresh);
+      const removable = TA_PROPS.some((d) => d.key === key);
+      return h(
+        "div",
+        { class: "mo-line" },
+        k.el,
+        h("span", { class: "mo-lbl" }, defLabelOf(key)),
+        v.el,
+        removable ? iconButton("x", t("mo.delete"), () => edit(() => delete a.props[key])) : h("span"),
+      );
+    });
+    return h("div", { class: "mo-fx" }, head, opts, ...params, addProp);
+  });
+  const add = h("button", { class: "btn sm", onclick: (e: MouseEvent) => showMenu(e.clientX, e.clientY, textPresets(c, l)) }, icon("plus", 12), t("mo.addAnimator"));
+  return sec(t("mo.textAnims"), ...blocks, add, anims.length ? null : h("p", { class: "mo-hint" }, t("mo.textAnimHint")));
+}
+
+/** Label of an animator's range or property. */
+function defLabelOf(key: string): string {
+  const d = [...TA_RANGE_DEFS, ...TA_PROPS].find((x) => x.key === key);
+  return d ? defLabel(d) : key;
+}
+
+function textPathSection(c: Comp, l: Layer): HTMLElement {
+  const masks = l.masks ?? [];
+  const tp = l.textPath;
+  const pick = h(
+    "select",
+    {
+      class: "sel",
+      onchange: (e: Event) =>
+        edit(() => {
+          const id = (e.target as HTMLSelectElement).value;
+          if (!id) return void (l.textPath = undefined);
+          l.textPath = { mask: id, reverse: tp?.reverse, perpendicular: tp?.perpendicular ?? true, first: tp?.first ?? prop(TP_FIRST.def) };
+          // the outline only guides the letters: it no longer cuts the layer
+          const m = masks.find((x) => x.id === id);
+          if (m) m.mode = "none";
+          M.open.add(l.id);
+          M.open.add(`${l.id}/text`);
+          M.open.add(`${l.id}/tp`);
+        }),
+    },
+    h("option", { value: "" }, t("mo.pathNone")),
+    ...masks.map((m) => h("option", { value: m.id }, m.name)),
+  ) as HTMLSelectElement;
+  pick.value = tp && masks.some((m) => m.id === tp.mask) ? tp.mask : "";
+  const body: (HTMLElement | null)[] = [line(t("mo.pathMask"), pick)];
+  if (tp && pick.value) {
+    const check = (label: string, on: boolean, flip: () => void) => h("label", { class: "mo-check" }, h("input", { type: "checkbox", checked: on, onchange: () => edit(flip) }), label);
+    const k = keyControls(c, l, "tp:first");
+    const v = valueEditor(c, l, "tp:first");
+    refreshers.push(k.refresh, v.refresh);
+    body.push(
+      h("div", { class: "mo-line mo-wrap" }, check(t("mo.reversePath"), !!tp.reverse, () => (tp.reverse = !tp.reverse || undefined)), check(t("mo.perpendicular"), tp.perpendicular, () => (tp.perpendicular = !tp.perpendicular))),
+      h("div", { class: "mo-line" }, k.el, h("span", { class: "mo-lbl" }, defLabel(TP_FIRST)), v.el),
+    );
+  } else body.push(h("p", { class: "mo-hint" }, t("mo.textPathHint")));
+  return sec(t("mo.textPath"), ...body);
 }
 
 function masksSection(c: Comp, l: Layer): HTMLElement {

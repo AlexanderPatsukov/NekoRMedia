@@ -237,6 +237,24 @@ function layerRows(c: Comp, l: Layer, i: number) {
   const xfKey = `${l.id}/xf`;
   row("mo-group", [twirl(xfKey), h("span", {}, t("mo.transform"))], null, 1);
   if (M.open.has(xfKey)) for (const n of XF_ORDER) propRow(c, l, `xf:${n}`, 2);
+  // Text: its animators and the path it follows
+  if (l.kind === "text" && (l.textAnims?.length || l.textPath)) {
+    const key = `${l.id}/text`;
+    row("mo-group", [twirl(key), h("span", {}, t("mo.text"))], null, 1);
+    if (M.open.has(key)) {
+      if (l.textPath) {
+        const tk = `${l.id}/tp`;
+        row("mo-group", [twirl(tk), h("span", {}, t("mo.textPath"))], null, 2);
+        if (M.open.has(tk)) propRow(c, l, "tp:first", 3);
+      }
+      for (const a of l.textAnims ?? []) {
+        const ak = `${l.id}/ta/${a.id}`;
+        const on = h("input", { type: "checkbox", checked: a.on, title: t("mo.visible"), onchange: () => edit(() => (a.on = !a.on)) });
+        row("mo-group", [twirl(ak), on, h("span", {}, a.name)], null, 2);
+        if (M.open.has(ak)) for (const k of Object.keys(a.props)) propRow(c, l, `ta:${a.id}:${k}`, 3);
+      }
+    }
+  }
   // Contents of a shape layer
   if (l.kind === "shape" && l.shapes?.length) {
     const key = `${l.id}/shapes`;

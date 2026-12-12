@@ -2591,6 +2591,9 @@ button.gb-check { padding: 0; cursor: default; }
 .mo-item.on { background: var(--blue-dim); }
 .mo-item .ibtn { width: 20px; height: 20px; }
 .mo-iname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.mo-item.op .mo-iname { font-style: italic; color: var(--text-2); }
+.mo-line.mo-wrap { flex-wrap: wrap; row-gap: 4px; }
+.mo-fxhead input.mo-text { flex: 1; min-width: 0; height: 20px; font-weight: 600; }
 .mo-chip { width: 10px; height: 10px; border-radius: 2px; flex: none; }
 .mo-check { display: inline-flex; align-items: center; gap: 3px; color: var(--text-2); font-size: 11px; }
 .mo-fx { border: 1px solid var(--line); border-radius: var(--r); padding: 4px 6px; display: flex; flex-direction: column; gap: 3px; }
