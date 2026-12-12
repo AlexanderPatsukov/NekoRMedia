@@ -8,7 +8,6 @@
 import { fileUrl } from "../backend";
 import { fxActive, shakeOffset, type ResolvedFx, type TxLayer } from "../fx";
 import { GLRenderer, type BlendMode, type GLTex } from "../gl";
-import { evalProp } from "../keyframes";
 import { rt } from "../media";
 import type { MediaItem } from "../model";
 import { renderText } from "../text";
@@ -20,6 +19,7 @@ import {
   layerOn,
   localMatrix,
   mul,
+  propValue,
   shapePath,
   shapeValues,
   sourceTime,
@@ -31,6 +31,7 @@ import {
   type M2,
   type Mask,
 } from "./model";
+import { setNaturalSize, setWorldOf } from "./expr";
 import { compById, project } from "./state";
 
 const NO_TX: TxLayer = { draw: true, opacity: 1, dx: 0, dy: 0, scale: 1, blur: 0, mask: null, dip: [0, 0, 0, 0] };
@@ -119,7 +120,7 @@ function sourceOf(key: string, m: MediaItem): FrameSource | null {
 }
 
 /** Source seconds for footage at composition time `t` (a still is always its one picture). */
-const footTime = (l: Layer, m: MediaItem, t: number) => (m.kind === "image" ? 0 : Math.max(0, Math.min(m.duration - 1e-3, sourceTime(l, t))));
+const footTime = (l: Layer, m: MediaItem, t: number, c: Comp) => (m.kind === "image" ? 0 : Math.max(0, Math.min(m.duration - 1e-3, sourceTime(l, t, c))));
 
 /**
  * Fetches the footage frames a composition shows at time `t` (nested ones too). The viewer does not wait for it;
@@ -134,7 +135,7 @@ export async function prepare(c: Comp, t: number, maxW: number, chain = "", dept
       const key = chain + l.id;
       const src = m ? sourceOf(key, m) : null;
       if (!m || !src) continue;
-      const st = footTime(l, m, t);
+      const st = footTime(l, m, t, c);
       const fk = `${key}@${maxW}`;
       const have = frames.get(fk);
       if (have && Math.abs(have.t - st) < 1e-6) continue;
@@ -142,7 +143,7 @@ export async function prepare(c: Comp, t: number, maxW: number, chain = "", dept
       jobs.push(src.frame(st, maxW, canvas).then(() => frames.set(fk, { t: st, canvas }), () => {}));
     } else if (l.kind === "comp" && depth + 1 < MAX_DEPTH) {
       const sub = compById(l.compId);
-      if (sub) jobs.push(prepare(sub, sourceTime(l, t), maxW, `${chain}${l.id}/`, depth + 1));
+      if (sub) jobs.push(prepare(sub, sourceTime(l, t, c), maxW, `${chain}${l.id}/`, depth + 1));
     }
   }
   await Promise.all(jobs);
@@ -156,10 +157,10 @@ export function framesReady(c: Comp, t: number, maxW: number, chain = "", depth 
       const m = mediaOf(l);
       if (!m) continue;
       const have = frames.get(`${chain}${l.id}@${maxW}`);
-      if (!have || Math.abs(have.t - footTime(l, m, t)) > 1e-6) return false;
+      if (!have || Math.abs(have.t - footTime(l, m, t, c)) > 1e-6) return false;
     } else if (l.kind === "comp" && depth + 1 < MAX_DEPTH) {
       const sub = compById(l.compId);
-      if (sub && !framesReady(sub, sourceTime(l, t), maxW, `${chain}${l.id}/`, depth + 1)) return false;
+      if (sub && !framesReady(sub, sourceTime(l, t, c), maxW, `${chain}${l.id}/`, depth + 1)) return false;
     }
   }
   return true;
@@ -193,13 +194,13 @@ export function naturalOf(c: Comp, l: Layer): [number, number] {
 }
 
 /** The layer's effects that are on at composition time `t`, with their values. */
-export function layerFx(l: Layer, t: number): ResolvedFx[] {
+export function layerFx(l: Layer, t: number, c?: Comp): ResolvedFx[] {
   const k = layerLocal(l, t);
   return l.fx
     .filter((e) => fxActive(e, k))
     .map((e) => {
       const v: Record<string, number[]> = {};
-      for (const [key, p] of Object.entries(e.params)) v[key] = evalProp(p, k);
+      for (const [key, p] of Object.entries(e.params)) v[key] = propValue(p, k, p.v, c, l, `fx:${e.id}:${key}`);
       if (e.type === "grain") v.seed = [Math.floor(k * 24)];
       return { type: e.type, v, data: e.data };
     });
@@ -234,9 +235,9 @@ function cachedCanvas(slot: string, key: string, w: number, h: number, draw: (g:
 }
 
 /** A shape layer's picture at layer seconds `k`, `r` canvas pixels a layer pixel. */
-function shapeCanvas(slot: string, l: Layer, nat: [number, number], k: number, r: number): HTMLCanvasElement {
+function shapeCanvas(slot: string, c: Comp, l: Layer, nat: [number, number], k: number, r: number): HTMLCanvasElement {
   const items = (l.shapes ?? []).filter((s) => s.on);
-  const vals = items.map((s) => shapeValues(s, k));
+  const vals = items.map((s) => shapeValues(s, k, c, l));
   const key = JSON.stringify([r, nat, items.map((s) => [s.type, s.fill, s.stroke, s.closed, s.join, s.cap]), vals]);
   return cachedCanvas(slot, key, nat[0] * r, nat[1] * r, (g) => {
     // the list is top first: draw from the bottom up
@@ -278,10 +279,11 @@ const activeMasks = (l: Layer) => (l.masks ?? []).filter((m) => m.mode !== "none
  * Masks are combined top to bottom: Add puts its area in, Subtract takes it out, Intersect keeps only the overlap,
  * Difference keeps what only one of them covers. A list that starts with Subtract starts from the whole layer.
  */
-function maskCanvas(slot: string, l: Layer, nat: [number, number], k: number, w: number, h: number): HTMLCanvasElement | null {
+function maskCanvas(slot: string, c: Comp, l: Layer, nat: [number, number], k: number, w: number, h: number): HTMLCanvasElement | null {
   const masks = activeMasks(l);
   if (!masks.length) return null;
-  const vals = masks.map((m) => [evalProp(m.path, k), evalProp(m.feather, k)[0], evalProp(m.opacity, k)[0], evalProp(m.expansion, k)[0]] as const);
+  const mv = (m: Mask, key: "path" | "feather" | "opacity" | "expansion") => propValue(m[key], k, m[key].v, c, l, `mask:${m.id}:${key}`);
+  const vals = masks.map((m) => [mv(m, "path"), mv(m, "feather")[0], mv(m, "opacity")[0], mv(m, "expansion")[0]] as const);
   const key = JSON.stringify([w, h, nat, masks.map((m) => [m.mode, m.inverted]), vals]);
   return cachedCanvas(`${slot}#mask`, key, w, h, (g) => {
     const sx = w / nat[0],
@@ -347,6 +349,7 @@ uniform int u_srcPremul;
 uniform sampler2D u_m;
 uniform int u_mFlip;
 uniform int u_mode;       // 0 copy, 1 mask alpha, 2 alpha matte, 3 inverted alpha, 4 luma matte, 5 inverted luma
+uniform float u_gain;     // 1, or the weight of one motion blur sample
 out vec4 o;
 void main() {
   vec4 c = texture(u_src, u_srcFlip == 1 ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv);
@@ -361,7 +364,7 @@ void main() {
     else if (u_mode == 4) f = l;
     else f = 1.0 - l;
   }
-  o = c * clamp(f, 0.0, 1.0);
+  o = c * clamp(f, 0.0, 1.0) * u_gain;
 }`;
 
 interface Slot {
@@ -369,6 +372,8 @@ interface Slot {
   tex: WebGLTexture;
   w: number;
   h: number;
+  /** half floats: motion blur sums many faint samples */
+  float: boolean;
 }
 
 /** Masks and mattes for one GL context: a small program and a stack of render targets. */
@@ -429,17 +434,19 @@ class Comb {
     return t;
   }
   /** Takes a render target `w`×`h` from the stack; give() returns the latest one. */
-  private take(w: number, h: number): Slot {
+  private take(w: number, h: number, float = false): Slot {
     const gl = this.gl;
     let s = this.slots[this.top];
     if (!s) {
-      s = { fb: gl.createFramebuffer()!, tex: this.texture(), w: 0, h: 0 };
+      s = { fb: gl.createFramebuffer()!, tex: this.texture(), w: 0, h: 0, float: false };
       this.slots[this.top] = s;
     }
     this.top++;
-    if (s.w !== w || s.h !== h) {
+    if (s.w !== w || s.h !== h || s.float !== float) {
       gl.bindTexture(gl.TEXTURE_2D, s.tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      if (float) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      s.float = float;
       gl.bindFramebuffer(gl.FRAMEBUFFER, s.fb);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, s.tex, 0);
       s.w = w;
@@ -449,6 +456,30 @@ class Comb {
   }
   give() {
     this.top = Math.max(0, this.top - 1);
+  }
+  /** A render target off the stack, for the motion blur sum (give() it back). */
+  takeSlot(w: number, h: number, float: boolean): Slot {
+    return this.take(w, h, float);
+  }
+  /** Draws a premultiplied, bottom-up texture times `gain` into the bound target with the current blending. */
+  drawCopy(tex: WebGLTexture, gain: number) {
+    const gl = this.gl;
+    gl.useProgram(this.prog);
+    gl.bindVertexArray(this.vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(this.u("u_src"), 0);
+    gl.uniform1i(this.u("u_srcFlip"), 0);
+    gl.uniform1i(this.u("u_srcPremul"), 1);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(this.u("u_m"), 1);
+    gl.uniform1i(this.u("u_mFlip"), 0);
+    gl.uniform1i(this.u("u_mode"), 0);
+    gl.uniform1f(this.u("u_gain"), gain);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindVertexArray(null);
   }
   reset() {
     this.top = 0;
@@ -479,6 +510,7 @@ class Comb {
     gl.uniform1i(this.u("u_m"), 1);
     gl.uniform1i(this.u("u_mFlip"), m?.flip ? 1 : 0);
     gl.uniform1i(this.u("u_mode"), m ? mode : 0);
+    gl.uniform1f(this.u("u_gain"), 1);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(null);
@@ -488,6 +520,47 @@ class Comb {
     gl.enable(gl.BLEND);
     return { glTex: s.tex, w: src.w, h: src.h, rect: [0, 0, src.w, src.h], premul: true };
   }
+}
+
+/** Half-float targets can be drawn into (WebGL 2 needs an extension for that). */
+const floatOk = new WeakMap<WebGL2RenderingContext, boolean>();
+
+/**
+ * Motion blur: the average of `n` pictures (each drawn by `frames` into an offscreen target, then added here at
+ * 1/n). Returns the sum as a premultiplied picture; the caller give()s it back.
+ */
+function accumulate(comb: Comb, frames: () => Iterable<GLTex>, n: number): GLTex | null {
+  const gl = comb.gl;
+  if (!floatOk.has(gl)) floatOk.set(gl, !!gl.getExtension("EXT_color_buffer_float"));
+  let acc: Slot | null = null;
+  for (const f of frames()) {
+    const prevFb = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+    const vp = gl.getParameter(gl.VIEWPORT) as Int32Array;
+    const scissor = gl.isEnabled(gl.SCISSOR_TEST);
+    const blendOn = gl.isEnabled(gl.BLEND);
+    const bf = [gl.BLEND_SRC_RGB, gl.BLEND_DST_RGB, gl.BLEND_SRC_ALPHA, gl.BLEND_DST_ALPHA].map((q) => gl.getParameter(q) as number);
+    if (!acc) {
+      acc = comb.takeSlot(f.w, f.h, floatOk.get(gl)!);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, acc.fb);
+      const cc = gl.getParameter(gl.COLOR_CLEAR_VALUE) as Float32Array;
+      gl.clearColor(0, 0, 0, 0);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.clearColor(cc[0], cc[1], cc[2], cc[3]);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, acc.fb);
+    gl.viewport(0, 0, acc.w, acc.h);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
+    comb.drawCopy(f.glTex, 1 / n);
+    gl.blendFuncSeparate(bf[0], bf[1], bf[2], bf[3]);
+    if (!blendOn) gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, prevFb);
+    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+    if (scissor) gl.enable(gl.SCISSOR_TEST);
+  }
+  return acc ? { glTex: acc.tex, w: acc.w, h: acc.h, rect: [0, 0, acc.w, acc.h], premul: true } : null;
 }
 
 const combs = new WeakMap<GLRenderer, Comb>();
@@ -529,16 +602,16 @@ export function drawComp(g: GLRenderer, c: Comp, t: number, o: DrawOpts, chain =
     if (l.hidden || (anySolo && !l.solo) || l.kind === "null" || !layerOn(l, t) || isMatteSource(c, i)) continue;
     const matteLayer = l.matte ? c.layers[i - 1] : undefined;
     if (!matteLayer) {
-      drawLayer(g, c, l, t, o, chain, depth, (l.blend ?? "normal") as BlendMode);
+      drawBlurred(g, c, l, t, o, chain, depth, (l.blend ?? "normal") as BlendMode);
       continue;
     }
     // track matte: the matte layer and this one each on their own, then this one times the matte
     g.beginOffscreen(W, H);
-    if (layerOn(matteLayer, t) && matteLayer.kind !== "null") drawLayer(g, c, matteLayer, t, { ...o, bg: false }, chain, depth, "normal");
+    if (layerOn(matteLayer, t) && matteLayer.kind !== "null") drawBlurred(g, c, matteLayer, t, { ...o, bg: false }, chain, depth, "normal");
     const mt = g.endOffscreen();
     const keep = comb.run({ tex: mt.glTex, w: mt.w, h: mt.h, flip: false, premul: true }, null, 0);
     g.beginOffscreen(W, H);
-    drawLayer(g, c, l, t, { ...o, bg: false }, chain, depth, "normal");
+    drawBlurred(g, c, l, t, { ...o, bg: false }, chain, depth, "normal");
     const lt = g.endOffscreen();
     const mode = { alpha: 2, alphaInv: 3, luma: 4, lumaInv: 5 }[l.matte!];
     const out = comb.run({ tex: lt.glTex, w: lt.w, h: lt.h, flip: false, premul: true }, { tex: keep.glTex, flip: false }, mode);
@@ -548,13 +621,70 @@ export function drawComp(g: GLRenderer, c: Comp, t: number, o: DrawOpts, chain =
   }
 }
 
-/** Draws one layer: its picture, masks, effects, transform (with parents), opacity and blend mode. */
-function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain: string, depth: number, blend: BlendMode) {
+/** The moments a frame's shutter is open for, when the layer is drawn with motion blur (else null). */
+export function shutterTimes(c: Comp, l: Layer, t: number): number[] | null {
+  const mb = c.mb;
+  if (!mb?.on || !l.mb || l.kind === "adjust" || l.kind === "null") return null;
+  const n = Math.max(2, Math.min(64, Math.round(mb.samples || 16)));
+  const fr = 1 / c.fps;
+  const ang = Math.max(0, Math.min(720, mb.angle ?? 180)) / 360,
+    ph = (mb.phase ?? -90) / 360;
+  if (ang <= 0) return null;
+  return Array.from({ length: n }, (_, i) => t + (ph + ang * ((i + 0.5) / n)) * fr);
+}
+
+const sameM = (a: M2, b: M2) => Math.abs(a.a - b.a) + Math.abs(a.b - b.b) + Math.abs(a.c - b.c) + Math.abs(a.d - b.d) + Math.abs(a.e - b.e) + Math.abs(a.f - b.f) < 1e-4;
+
+/**
+ * Draws a layer with motion blur when it has it on: the average of the layer drawn at moments across the open
+ * shutter (its transform and a shape layer's shapes move; footage, nested compositions and effects stay at the frame).
+ * A layer that does not move during the shutter is drawn once.
+ */
+function drawBlurred(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain: string, depth: number, blend: BlendMode) {
+  const times = shutterTimes(c, l, t);
+  if (times) {
+    const first = times[0],
+      last = times[times.length - 1];
+    let moves = !sameM(layerMatrix(c, l, first), layerMatrix(c, l, last)) || !sameM(layerMatrix(c, l, first), layerMatrix(c, l, t));
+    if (!moves && l.kind === "shape") {
+      const sv = (ts: number) => JSON.stringify((l.shapes ?? []).map((s) => shapeValues(s, layerLocal(l, ts), c, l)));
+      moves = sv(first) !== sv(last);
+    }
+    if (moves) {
+      const comb = combFor(g);
+      const W = c.width,
+        H = c.height;
+      const sum = accumulate(
+        comb,
+        function* () {
+          for (const ts of times) {
+            g.beginOffscreen(W, H);
+            drawLayer(g, c, l, t, { ...o, bg: false }, chain, depth, "normal", ts);
+            yield g.endOffscreen();
+          }
+        },
+        times.length,
+      );
+      if (sum) {
+        g.drawLayer(sum, null, [W, H], IDENT, 1, [], NO_TX, false, [W, H], blend);
+        comb.give();
+      }
+      return;
+    }
+  }
+  drawLayer(g, c, l, t, o, chain, depth, blend);
+}
+
+/**
+ * Draws one layer: its picture, masks, effects, transform (with parents), opacity and blend mode. `xt`: the moment
+ * its transform (and shapes) are taken from, other than `t` for a motion blur sample.
+ */
+function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain: string, depth: number, blend: BlendMode, xt = t) {
   const W = c.width,
     H = c.height;
   const k = layerLocal(l, t);
-  const fx = layerFx(l, t);
-  const x = xfAt(l, t, naturalOf(c, l), c);
+  const fx = layerFx(l, t, c);
+  const x = xfAt(l, xt, naturalOf(c, l), c);
   if (x.opacity <= 0) return;
   const comb = combFor(g);
   const masked = activeMasks(l).length > 0;
@@ -565,14 +695,14 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
     if (!fx.length && !masked) return;
     const snap = g.snapshot(W, H);
     let src: GLTex = snap;
-    const mc = masked ? maskCanvas(slot, l, [W, H], k, Math.min(snap.w, 2048), Math.min(snap.h, 2048)) : null;
+    const mc = masked ? maskCanvas(slot, c, l, [W, H], k, Math.min(snap.w, 2048), Math.min(snap.h, 2048)) : null;
     if (mc) src = comb.run({ tex: snap.glTex, w: snap.w, h: snap.h, flip: false, premul: !!snap.premul }, { tex: comb.upload(mc), flip: true }, 1);
     g.drawLayer(src, null, [W, H], IDENT, x.opacity, fx, NO_TX, false, [W, H], blend);
     if (mc) comb.give();
     return;
   }
 
-  const m = layerMatrix(c, l, t, fx);
+  const m = layerMatrix(c, l, xt, fx);
   const nat = naturalOf(c, l);
   // canvas pixels a layer pixel for vector layers: the view's scale times the layer's own (crisp when scaled up)
   const sc = Math.max(Math.hypot(m.a, m.b), Math.hypot(m.c, m.d));
@@ -589,7 +719,7 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
       if (l.text) src = renderText(l.text, vr).canvas;
       break;
     case "shape":
-      src = shapeCanvas(slot, l, nat, k, vr);
+      src = shapeCanvas(slot, c, l, nat, layerLocal(l, xt), vr);
       break;
     case "footage": {
       const f = frames.get(`${slot}@${o.maxW}`);
@@ -603,7 +733,7 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
       const sub = compById(l.compId);
       if (!sub || depth + 1 >= MAX_DEPTH || sub.id === c.id) return;
       g.beginOffscreen(sub.width, sub.height);
-      drawComp(g, sub, sourceTime(l, t), { ...o, bg: false }, `${slot}/`, depth + 1);
+      drawComp(g, sub, sourceTime(l, t, c), { ...o, bg: false }, `${slot}/`, depth + 1);
       src = g.endOffscreen();
       break;
     }
@@ -622,7 +752,7 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
         h = (pic as HTMLCanvasElement).height;
       base = { tex: comb.upload(pic), w, h, flip: true, premul: false };
     }
-    const mc = maskCanvas(slot, l, nat, k, base.w, base.h);
+    const mc = maskCanvas(slot, c, l, nat, k, base.w, base.h);
     if (mc) {
       src = comb.run(base, { tex: comb.upload(mc), flip: true }, 1);
       solid = null;
@@ -632,6 +762,10 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
   g.drawLayer(src, solid, nat, m, x.opacity, fx, NO_TX, dynamic, [W, H], blend);
   if (took) comb.give();
 }
+
+// expressions see layer sizes and matrices through these (expr.ts does not import this file)
+setNaturalSize(naturalOf);
+setWorldOf((c, l, t) => layerMatrix(c, l, t));
 
 /** Starts a frame: the stack of mask and matte targets is empty again (after an error midway, too). */
 export function beginFrame(g: GLRenderer) {

@@ -3,10 +3,10 @@
 // After Effects way: with the stopwatch on, into a key at the current time.
 import { fxDef, type ParamDef } from "../fx";
 import { getLang, t } from "../i18n";
-import { evalProp } from "../keyframes";
+import type { Prop } from "../model";
 import { h, icon, scrub } from "../ui";
 import { addOrRemoveKey, ensure, keyAt, propOf, setValue, toggleAnim } from "./keys";
-import { PAINT_PARAMS, SHAPE_PARAMS, XF_DEFS, layerLocal, xfDefault, type Comp, type Layer, type NumDef, type XfName } from "./model";
+import { PAINT_PARAMS, SHAPE_PARAMS, XF_DEFS, evalAt, hasExpr, layerLocal, propValue, xfDefault, type Comp, type Layer, type NumDef, type XfName } from "./model";
 import { naturalOf } from "./render";
 import { M, changed, commit, edit, snap } from "./state";
 
@@ -43,19 +43,30 @@ export function defOf(c: Comp, l: Layer, path: string): { def: Def; value: numbe
     const d = s ? [...SHAPE_PARAMS[s.type], ...PAINT_PARAMS].find((p) => p.key === key) : undefined;
     return d ? { def: d, value: d.def } : null;
   }
+  if (kind === "remap") {
+    const d: NumDef = { key: "remap", label: "Time Remap", labelRu: "Перераспределение времени", def: [l.in], step: 1 / c.fps, min: 0, unit: " s", decimals: 3 };
+    return { def: d, value: [l.in] };
+  }
   return null;
 }
 
-/** The value of a property at the current time. */
+/** The value of a property at the current time, its expression's result when it has one. */
 export function currentValue(c: Comp, l: Layer, path: string): number[] {
   const p = propOf(l, path);
-  if (p) return evalProp(p, layerLocal(l, M.time));
+  if (p) return propValue(p, layerLocal(l, M.time), p.v, c, l, path);
+  return defOf(c, l, path)?.value ?? [0];
+}
+
+/** The keyed value at the current time (what an edit changes, under an expression too). */
+export function keyedNow(c: Comp, l: Layer, path: string): number[] {
+  const p = propOf(l, path);
+  if (p) return evalAt(p, layerLocal(l, M.time), p.v, path);
   return defOf(c, l, path)?.value ?? [0];
 }
 
 /** Writes a value at the current time (one step of a drag: the caller records the undo step). */
 export function writeValue(c: Comp, l: Layer, path: string, v: number[]) {
-  const p = ensure(l, path, currentValue(c, l, path));
+  const p = ensure(l, path, keyedNow(c, l, path));
   if (p) setValue(c, l, p, v, M.time);
 }
 
@@ -117,7 +128,7 @@ export function valueEditor(c: Comp, l: Layer, path: string): ValueEl {
         busy++;
       },
       onInput: (v) => {
-        const val = currentValue(c, l, path).slice();
+        const val = keyedNow(c, l, path).slice();
         // scale keeps its proportions with Shift-free dragging of the first number when both are equal
         val[i] = v;
         writeValue(c, l, path, val);
@@ -130,27 +141,34 @@ export function valueEditor(c: Comp, l: Layer, path: string): ValueEl {
       },
     }),
   );
+  const box = h("span", { class: "mo-vals" }, ...scrubs);
   const refresh = () => {
     const v = currentValue(c, l, path);
     scrubs.forEach((s, i) => s.set(v[i] ?? 0));
+    // a value an expression works out is shown in its colour, as in After Effects
+    box.classList.toggle("expr", hasExpr(propOf(l, path)));
   };
-  return { el: h("span", { class: "mo-vals" }, ...scrubs), refresh };
+  refresh();
+  return { el: box, refresh };
 }
 
 /** The stopwatch (animate this property) and, while it is on, the diamond that adds or removes a key here. */
 export function keyControls(c: Comp, l: Layer, path: string): ValueEl {
   const watch = h("button", { class: "mo-watch", title: t("mo.stopwatch") }, icon("clock", 12));
   const diamond = h("button", { class: "mo-kbtn", title: t("mo.keyHere") }, icon("diamond", 11));
-  watch.addEventListener("click", () =>
+  watch.addEventListener("click", (e) =>
     edit(() => {
-      const p = ensure(l, path, currentValue(c, l, path));
-      if (p) toggleAnim(c, l, p, M.time);
+      const p = ensure(l, path, keyedNow(c, l, path));
+      if (!p) return;
+      // Alt+click: add or remove an expression, as in After Effects
+      if (e.altKey) toggleExpr(p);
+      else toggleAnim(c, l, p, M.time, path);
     }),
   );
   diamond.addEventListener("click", () =>
     edit(() => {
-      const p = ensure(l, path, currentValue(c, l, path));
-      if (p) addOrRemoveKey(c, l, p, M.time);
+      const p = ensure(l, path, keyedNow(c, l, path));
+      if (p) addOrRemoveKey(c, l, p, M.time, path);
     }),
   );
   const refresh = () => {
@@ -161,4 +179,15 @@ export function keyControls(c: Comp, l: Layer, path: string): ValueEl {
   };
   refresh();
   return { el: h("span", { class: "mo-keys" }, watch, diamond), refresh };
+}
+
+/** Adds an expression (that keeps the value as it is) or takes it away. */
+export function toggleExpr(p: Prop) {
+  if (p.expr !== undefined) {
+    delete p.expr;
+    delete p.exprOn;
+  } else {
+    p.expr = "value";
+    p.exprOn = true;
+  }
 }

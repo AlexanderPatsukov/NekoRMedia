@@ -2,10 +2,10 @@
 // layer moved in time takes its animation along. A property is named by a path string, so the timeline, the panel
 // and the viewer can point at the same one: "xf:position", "fx:<effect id>:<param>", "mask:<mask id>:<path|feather|
 // opacity|expansion>", "shape:<shape id>:<param>".
-import { evalProp, segmentProgress } from "../keyframes";
 import type { Interp, Keyframe, Prop } from "../model";
 import { uid } from "../model";
-import { layerLocal, prop, type Comp, type Layer, type XfName } from "./model";
+import { clearEase, keyedValue } from "./curves";
+import { isSpatial, layerLocal, prop, type Comp, type Layer, type XfName } from "./model";
 
 /** The property a path names, or undefined (an `xf:` property the layer never set). */
 export function propOf(l: Layer, path: string): Prop | undefined {
@@ -21,6 +21,8 @@ export function propOf(l: Layer, path: string): Prop | undefined {
     }
     case "shape":
       return l.shapes?.find((s) => s.id === id)?.params[key];
+    case "remap":
+      return l.remap;
   }
   return undefined;
 }
@@ -40,6 +42,7 @@ export function animated(l: Layer): { path: string; p: Prop }[] {
   for (const m of l.masks ?? []) for (const k of ["path", "feather", "opacity", "expansion"]) add(`mask:${m.id}:${k}`, (m as unknown as Record<string, Prop>)[k]);
   for (const e of l.fx) for (const [k, p] of Object.entries(e.params)) add(`fx:${e.id}:${k}`, p);
   for (const [k, p] of Object.entries(l.props)) add(`xf:${k}`, p);
+  add("remap", l.remap);
   return out;
 }
 
@@ -48,8 +51,8 @@ const snapT = (t: number, fps: number) => Math.round(t * fps) / fps;
 export const keyAt = (p: Prop, local: number, fps: number) => p.keys.find((k) => Math.abs(k.t - local) < eps(fps));
 const sortKeys = (p: Prop) => p.keys.sort((a, b) => a.t - b.t);
 
-/** The value at composition time `t`. */
-export const valueAt = (l: Layer, p: Prop, t: number) => evalProp(p, layerLocal(l, t));
+/** The keyed value at layer seconds `local` (a position along its motion path). */
+const keyed = (p: Prop, local: number, path: string) => keyedValue(p, local, isSpatial(path));
 
 /** Sets a value: with the stopwatch on, at a key at the current time (a new one when there is none). */
 export function setValue(c: Comp, l: Layer, p: Prop, v: number[], t: number) {
@@ -68,10 +71,10 @@ export function setValue(c: Comp, l: Layer, p: Prop, v: number[], t: number) {
 }
 
 /** The stopwatch: on, the first key at the current time; off, the current value stays and the keys go. */
-export function toggleAnim(c: Comp, l: Layer, p: Prop, t: number) {
+export function toggleAnim(c: Comp, l: Layer, p: Prop, t: number, path = "") {
   const local = layerLocal(l, t);
   if (p.anim) {
-    p.v = evalProp(p, local).slice();
+    p.v = keyed(p, local, path).slice();
     p.anim = false;
     p.keys = [];
   } else {
@@ -81,8 +84,8 @@ export function toggleAnim(c: Comp, l: Layer, p: Prop, t: number) {
 }
 
 /** The diamond beside a property: adds a key at the current time, or takes away the one there. */
-export function addOrRemoveKey(c: Comp, l: Layer, p: Prop, t: number) {
-  if (!p.anim) return toggleAnim(c, l, p, t);
+export function addOrRemoveKey(c: Comp, l: Layer, p: Prop, t: number, path = "") {
+  if (!p.anim) return toggleAnim(c, l, p, t, path);
   const local = layerLocal(l, t);
   const k = keyAt(p, local, c.fps);
   if (k) {
@@ -92,7 +95,7 @@ export function addOrRemoveKey(c: Comp, l: Layer, p: Prop, t: number) {
       p.v = k.v.slice();
     }
   } else {
-    p.keys.push({ id: uid("k"), t: snapT(local, c.fps), v: evalProp(p, local).slice(), interp: "linear" });
+    p.keys.push({ id: uid("k"), t: snapT(local, c.fps), v: keyed(p, local, path).slice(), interp: "linear" });
     sortKeys(p);
   }
 }
@@ -115,8 +118,13 @@ export function moveKeys(p: Prop, ids: Set<string>, dt: number, fps: number) {
   sortKeys(p);
 }
 
+/** The right-click interpolations: they also drop the keys' own speed curves from the graph editor. */
 export function setInterp(p: Prop, ids: Set<string>, interp: Interp) {
-  for (const k of p.keys) if (ids.has(k.id)) k.interp = interp;
+  for (const k of p.keys)
+    if (ids.has(k.id)) {
+      k.interp = interp;
+      clearEase(k);
+    }
 }
 
 /** The next or previous key time of the layer's animated properties (composition seconds), from `t`. */
@@ -132,11 +140,26 @@ export function nextKeyTime(l: Layer, t: number, dir: 1 | -1, only?: string): nu
   return best;
 }
 
-/** Copies keys (with their times relative to the first) for pasting at another time. */
+/** Keys copied with Ctrl+C: their property path and times relative to the earliest copied key. */
 export interface KeyClip {
   path: string;
   keys: Keyframe[];
 }
 
-/** The curve between two keys (0..1), for the timeline's speed hint. */
-export const progress = (a: Keyframe, b: Keyframe, x: number) => segmentProgress(a.interp, b.interp, x);
+/** Puts copied keys into `p` from layer seconds `at` on (the first one lands there); returns the new keys' ids. */
+export function pasteKeys(c: Comp, p: Prop, keys: Keyframe[], at: number): string[] {
+  if (!p.anim) {
+    p.anim = true;
+    p.keys = [];
+  }
+  const ids: string[] = [];
+  for (const k of keys) {
+    const t = snapT(at + k.t, c.fps);
+    p.keys = p.keys.filter((x) => Math.abs(x.t - t) >= eps(c.fps));
+    const nk: Keyframe = { ...structuredClone(k), id: uid("k"), t };
+    p.keys.push(nk);
+    ids.push(nk.id);
+  }
+  sortKeys(p);
+  return ids;
+}

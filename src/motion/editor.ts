@@ -4,8 +4,8 @@
 import { t, type I18nKey as Key } from "../i18n";
 import { S } from "../store";
 import { askName, dialog, field, h, icon, iconButton, select, showMenu, timecode, toast, type MenuItem } from "../ui";
-import { buildTimeline, deleteSelectedKeys, interpSelected } from "./timeline";
-import { nextKeyTime } from "./keys";
+import { buildTimeline, deleteSelectedKeys, interpSelected, toggleGraph } from "./timeline";
+import { animated, ensure, nextKeyTime, pasteKeys, propOf, type KeyClip } from "./keys";
 import {
   LABELS,
   adjustLayer,
@@ -13,7 +13,9 @@ import {
   footageLayer,
   newComp,
   nullLayer,
+  prop,
   shapeLayer,
+  sourceTime,
   solidLayer,
   textLayer,
   type Comp,
@@ -366,9 +368,175 @@ function layerMenu(): MenuItem[] {
     { label: t("mo.splitLayer"), shortcut: "Ctrl+Shift+D", run: splitLayers },
     { label: t("mo.trimIn"), shortcut: "Alt+[", run: () => trimTo("in") },
     { label: t("mo.trimOut"), shortcut: "Alt+]", run: () => trimTo("out") },
+    { label: t("mo.time"), sub: timeMenu },
     { sep: true },
     { label: t("mo.delete"), shortcut: "Del", run: deleteLayers },
   ];
+}
+
+// ------------------------------------------------------------ time
+
+/** Layers that play a source in time: footage and nested compositions. */
+const timeLayers = () => selLayers().filter((l) => l.kind === "footage" || l.kind === "comp");
+
+function timeMenu(): MenuItem[] {
+  const tl = timeLayers();
+  const remapOn = tl.length > 0 && tl.every((l) => l.remap);
+  return [
+    { label: t(remapOn ? "mo.remapOff" : "mo.remapOn"), shortcut: "Ctrl+Alt+T", disabled: !tl.length, run: toggleRemap },
+    { label: t("mo.freezeFrame"), disabled: !tl.length, run: freezeFrame },
+    { label: t("mo.reverseLayer"), shortcut: "Ctrl+Alt+R", disabled: !tl.length, run: reverseLayers },
+    { label: t("mo.timeStretch"), run: () => void stretchDialog() },
+  ];
+}
+
+const frameSnap = (c: Comp, x: number) => Math.round(x * c.fps) / c.fps;
+
+/** Time remapping on: a key at the layer's start and its end with the source seconds shown there (the layer plays
+ * as before until the keys change); off: the source plays from its in point at its speed again. */
+function toggleRemap() {
+  const c = comp();
+  const ls = timeLayers();
+  if (!c || !ls.length) return;
+  const on = ls.some((l) => !l.remap);
+  edit(() => {
+    for (const l of ls) {
+      if (!on) {
+        delete l.remap;
+        continue;
+      }
+      if (l.remap) continue;
+      const r = prop([l.in]);
+      r.anim = true;
+      r.keys = [
+        { id: uid("k"), t: 0, v: [l.in], interp: "linear" },
+        { id: uid("k"), t: frameSnap(c, l.dur), v: [l.in + l.dur * (l.speed || 1)], interp: "linear" },
+      ];
+      l.remap = r;
+      M.open.add(l.id);
+    }
+  });
+}
+
+/** Freeze frame: the frame under the playhead for the whole layer (a single held time remap key). */
+function freezeFrame() {
+  const c = comp();
+  const ls = timeLayers();
+  if (!c || !ls.length) return;
+  edit(() => {
+    for (const l of ls) {
+      const src = sourceTime(l, M.time, c);
+      const r = prop([src]);
+      r.anim = true;
+      r.keys = [{ id: uid("k"), t: frameSnap(c, Math.max(0, Math.min(l.dur, M.time - l.start))), v: [src], interp: "hold" }];
+      l.remap = r;
+      M.open.add(l.id);
+    }
+  });
+}
+
+/** Plays the layers backwards (their time remapping turned around). */
+function reverseLayers() {
+  const c = comp();
+  const ls = timeLayers();
+  if (!c || !ls.length) return;
+  edit(() => {
+    for (const l of ls) {
+      if (!l.remap) {
+        const a = l.in,
+          b = l.in + l.dur * (l.speed || 1);
+        const r = prop([b]);
+        r.anim = true;
+        r.keys = [
+          { id: uid("k"), t: 0, v: [b], interp: "linear" },
+          { id: uid("k"), t: frameSnap(c, l.dur), v: [a], interp: "linear" },
+        ];
+        l.remap = r;
+        continue;
+      }
+      const ks = l.remap.keys;
+      // the values run the other way through the same key times
+      const vals = ks.map((k) => k.v).reverse();
+      ks.forEach((k, i) => {
+        k.v = vals[i];
+        delete k.ei;
+        delete k.eo;
+      });
+    }
+  });
+}
+
+/** Time stretch: the layer longer or shorter by a percentage, its source and keys with it. */
+async function stretchDialog() {
+  const c = comp();
+  const ls = selLayers();
+  if (!c || !ls.length) return;
+  const pct = h("input", { type: "number", class: "mo-num-in", value: "100", min: "1", max: "10000", step: "5" }) as HTMLInputElement;
+  const body = h("div", { class: "mo-dlg" }, field(t("mo.stretchFactor"), h("span", { class: "mo-line" }, pct, "%")));
+  const ok = h("button", { class: "btn primary" }, t("dlg.ok"));
+  const d = dialog(t("mo.timeStretch"), body, [h("button", { class: "btn", onclick: () => d.close() }, t("dlg.cancel")), ok]);
+  pct.select();
+  const go = () => {
+    const f = clampN(pct.value, 1, 10000, 100) / 100;
+    d.close();
+    if (f === 1) return;
+    edit(() => {
+      for (const l of ls) {
+        l.dur = Math.max(1 / c.fps, l.dur * f);
+        l.speed = (l.speed || 1) / f;
+        for (const { p } of animated(l)) for (const k of p.keys) k.t = frameSnap(c, k.t * f);
+      }
+    });
+  };
+  ok.addEventListener("click", go);
+  body.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") go();
+  });
+}
+
+// ------------------------------------------------------------ copy and paste of keys
+
+let keyClip: { layer: string; clips: KeyClip[] } | null = null;
+
+/** Copies the picked keys, by property, with their times from the first one. */
+function copyKeys(): boolean {
+  const c = comp();
+  if (!c || !M.selKeys.length) return false;
+  const by = new Map<string, KeyClip>();
+  let first = Infinity;
+  for (const ref of M.selKeys) {
+    const l = c.layers.find((q) => q.id === ref.layer);
+    const k = l ? propOf(l, ref.prop)?.keys.find((q) => q.id === ref.key) : undefined;
+    if (!l || !k) continue;
+    first = Math.min(first, l.start + k.t);
+    const clip = by.get(ref.prop) ?? by.set(ref.prop, { path: ref.prop, keys: [] }).get(ref.prop)!;
+    clip.keys.push({ ...structuredClone(k), t: l.start + k.t });
+  }
+  if (!by.size) return false;
+  for (const clip of by.values()) for (const k of clip.keys) k.t -= first;
+  keyClip = { layer: M.selKeys[0].layer, clips: [...by.values()] };
+  toast(t("mo.keysCopied"));
+  return true;
+}
+
+/** Pastes copied keys at the playhead into the selected layer (the same properties). */
+function pasteKeysHere(): boolean {
+  const c = comp();
+  const l = primary();
+  if (!c || !l || !keyClip) return false;
+  edit(() => {
+    const ids: { layer: string; prop: string; key: string }[] = [];
+    for (const clip of keyClip!.clips) {
+      const p = clip.path.startsWith("xf:") ? ensure(l, clip.path, clip.keys[0].v) : propOf(l, clip.path);
+      if (!p) continue;
+      for (const id of pasteKeys(c, p, clip.keys, M.time - l.start)) ids.push({ layer: l.id, prop: clip.path, key: id });
+    }
+    M.selKeys = ids;
+    M.open.add(l.id);
+    M.open.add(`${l.id}/xf`);
+  });
+  return true;
 }
 
 function duplicateLayers() {
@@ -453,7 +621,7 @@ function trimTo(side: "in" | "out") {
         l.start = M.time;
         l.dur -= d;
         l.in = Math.max(0, l.in + d * (l.speed || 1));
-        for (const p of [...Object.values(l.props), ...l.fx.flatMap((e) => Object.values(e.params)), ...(l.masks ?? []).flatMap((m) => [m.path, m.feather, m.opacity, m.expansion]), ...(l.shapes ?? []).flatMap((s) => Object.values(s.params))]) if (p) for (const k of p.keys) k.t -= d;
+        for (const p of [l.remap, ...Object.values(l.props), ...l.fx.flatMap((e) => Object.values(e.params)), ...(l.masks ?? []).flatMap((m) => [m.path, m.feather, m.opacity, m.expansion]), ...(l.shapes ?? []).flatMap((s) => Object.values(s.params))]) if (p) for (const k of p.keys) k.t -= d;
       }
     }
   });
@@ -533,6 +701,10 @@ export function keyMotion(e: KeyboardEvent): boolean {
   if (ctrl && k === "d" && e.shiftKey) return done(), splitLayers(), true;
   if (ctrl && k === "d") return done(), duplicateLayers(), true;
   if (ctrl && k === "c" && e.shiftKey) return done(), void precompose(), true;
+  if (ctrl && k === "c" && !e.altKey) return copyKeys() ? done() : false;
+  if (ctrl && k === "v" && !e.altKey) return pasteKeysHere() ? done() : false;
+  if (ctrl && e.altKey && k === "t") return done(), toggleRemap(), true;
+  if (ctrl && e.altKey && k === "r") return done(), reverseLayers(), true;
   if (ctrl && k === "t") return done(), setTool("text"), true;
   if (ctrl && k === "a" && c) return done(), (M.sel = new Set(c.layers.map((l) => l.id))), changed("sel", "view"), true;
   if (ctrl && k === "n" && e.altKey) return done(), void newCompDialog(), true;
@@ -560,6 +732,10 @@ export function keyMotion(e: KeyboardEvent): boolean {
     case "Enter":
       if (M.tool === "pen") return endPen(), done();
       return false;
+    case "F3":
+      if (!e.shiftKey) return false;
+      toggleGraph();
+      return done();
     case "F9":
       interpSelected(e.shiftKey ? "easeIn" : "ease");
       return done();
@@ -623,6 +799,20 @@ export function keyMotion(e: KeyboardEvent): boolean {
       }
       changed("doc");
       return done();
+    case "e":
+      // the properties with an expression (EE in After Effects)
+      for (const l of selLayers()) {
+        M.open.add(l.id);
+        for (const { path } of withExpr(l)) {
+          const [kind, id] = path.split(":");
+          if (kind === "xf") M.open.add(`${l.id}/xf`);
+          if (kind === "fx") (M.open.add(`${l.id}/fx`), M.open.add(`${l.id}/fx/${id}`));
+          if (kind === "mask") (M.open.add(`${l.id}/masks`), M.open.add(`${l.id}/mk/${id}`));
+          if (kind === "shape") (M.open.add(`${l.id}/shapes`), M.open.add(`${l.id}/sh/${id}`));
+        }
+      }
+      changed("doc");
+      return done();
     case "m":
       if (primary()) {
         M.open.add(primary()!.id);
@@ -642,3 +832,15 @@ export function keyUpMotion(e: KeyboardEvent) {
   if (performance.now() - spaceAt < 250) togglePlay();
 }
 
+
+/** Every property of a layer with an expression. */
+function withExpr(l: Layer): { path: string }[] {
+  const out: { path: string }[] = [];
+  const add = (path: string, p: { expr?: string } | undefined) => p?.expr !== undefined && out.push({ path });
+  for (const [k, p] of Object.entries(l.props)) add(`xf:${k}`, p);
+  for (const e of l.fx) for (const [k, p] of Object.entries(e.params)) add(`fx:${e.id}:${k}`, p);
+  for (const m of l.masks ?? []) for (const k of ["feather", "opacity", "expansion"]) add(`mask:${m.id}:${k}`, (m as unknown as Record<string, { expr?: string }>)[k]);
+  for (const s of l.shapes ?? []) for (const [k, p] of Object.entries(s.params)) add(`shape:${s.id}:${k}`, p);
+  add("remap", l.remap);
+  return out;
+}

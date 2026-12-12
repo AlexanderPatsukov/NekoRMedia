@@ -7,9 +7,11 @@ import { fxDef } from "../fx";
 import { getLang, t, type I18nKey as Key } from "../i18n";
 import type { Interp, Prop } from "../model";
 import { h, icon, showMenu, timecode, type MenuItem } from "../ui";
-import { defLabel, defOf, isBusy, keyControls, valueEditor, type ValueEl } from "./controls";
+import { defLabel, defOf, isBusy, keyControls, toggleExpr, valueEditor, type ValueEl } from "./controls";
+import { exprError, syntaxError } from "./expr";
+import { buildGraph, drawGraph, graphPick, graphPicked, showGraph } from "./graph";
 import { animated, ensure, moveKeys, propOf, removeKeys, setInterp, setValue } from "./keys";
-import { IDENT, LABELS, XF_ORDER, decompose, invert, layerEnd, mul, wouldLoop, xfAt, type Comp, type Layer, type TrackMatte } from "./model";
+import { IDENT, LABELS, XF_ORDER, decompose, invert, isSpatial, layerEnd, mul, wouldLoop, xfAt, type Comp, type Layer, type TrackMatte } from "./model";
 import { layerMatrix, naturalOf } from "./render";
 import { M, changed, comp, commit, edit, layerById, onChange, selectLayer, setTime, snap } from "./state";
 
@@ -24,13 +26,45 @@ let playhead: HTMLElement;
 let pxs = 0;
 let refreshers: (() => void)[] = [];
 let pending = false;
+let graphBtn: HTMLElement;
+let mbBtn: HTMLElement;
+let graphEl: HTMLElement;
+
+/** The graph editor in place of the layer bars (Shift+F3). */
+export function toggleGraph(v = !M.graph) {
+  M.graph = v;
+  graphBtn.classList.toggle("on", v);
+  showGraph(v);
+}
+
+/** The composition's motion blur switch (the layers' own switches pick which layers blur). */
+function toggleCompBlur() {
+  const c = comp();
+  if (!c) return;
+  edit(() => (c.mb = { angle: 180, phase: -90, samples: 16, ...c.mb, on: !c.mb?.on }));
+}
 
 export function buildTimeline(): HTMLElement {
   ruler = h("canvas", { class: "mo-ruler" });
-  headEl = h("div", { class: "mo-tl-head" }, h("div", { class: "mo-tl-corner", style: `width:${NAME_W}px` }), h("div", { class: "mo-tl-rulerwrap" }, ruler));
+  graphBtn = h("button", { class: "mo-sw", title: `${t("mo.graphEditor")} (Shift+F3)`, onclick: () => toggleGraph() }, icon("spline", 13));
+  mbBtn = h("button", { class: "mo-sw", title: t("mo.compBlur"), onclick: toggleCompBlur }, icon("liquify", 13));
+  headEl = h("div", { class: "mo-tl-head" }, h("div", { class: "mo-tl-corner", style: `width:${NAME_W}px` }, mbBtn, graphBtn), h("div", { class: "mo-tl-rulerwrap" }, ruler));
   playhead = h("div", { class: "mo-playhead" });
   scroller = h("div", { class: "mo-tl-rows" });
-  root = h("div", { class: "mo-tl" }, headEl, h("div", { class: "mo-tl-body" }, scroller, playhead));
+  graphEl = buildGraph({
+    xOf: (time) => xOf(time) - scroller.scrollLeft,
+    tOf: (x) => (x + scroller.scrollLeft) / scale(),
+    spp: () => 1 / scale(),
+    zoomAt: (x, f) => {
+      const at = (x + scroller.scrollLeft) / scale();
+      pxs = Math.max(4, Math.min(2000, scale() * f));
+      rebuild();
+      scroller.scrollLeft = Math.max(0, at * scale() - x);
+    },
+    scrollBy: (dx) => (scroller.scrollLeft += dx),
+  });
+  graphEl.style.left = `${NAME_W}px`;
+  root = h("div", { class: "mo-tl" }, headEl, h("div", { class: "mo-tl-body" }, scroller, graphEl, playhead));
   ruler.addEventListener("pointerdown", rulerDown);
   scroller.addEventListener("wheel", (e) => {
     if (!(e.ctrlKey || e.metaKey)) return;
@@ -38,7 +72,7 @@ export function buildTimeline(): HTMLElement {
     pxs = Math.max(4, Math.min(2000, scale() * Math.pow(1.0015, -e.deltaY)));
     rebuild();
   }, { passive: false });
-  scroller.addEventListener("scroll", () => drawRuler());
+  scroller.addEventListener("scroll", () => (drawRuler(), drawGraph()));
   new ResizeObserver(() => rebuild()).observe(root);
   onChange("doc", rebuild);
   onChange("sel", rebuild);
@@ -79,6 +113,7 @@ function rebuild() {
   }
   pending = false;
   const c = comp();
+  mbBtn.classList.toggle("on", !!c?.mb?.on);
   refreshers = [];
   const top = scroller.scrollTop;
   scroller.replaceChildren();
@@ -92,6 +127,7 @@ function rebuild() {
   if (!c.layers.length) scroller.append(h("div", { class: "mo-empty" }, t("mo.noLayers")));
   scroller.scrollTop = top;
   placePlayhead();
+  drawGraph();
 }
 // after a drag, the rows wait for the next change; this catches the last one
 setInterval(() => pending && !isBusy() && rebuild(), 300);
@@ -166,6 +202,7 @@ function layerRows(c: Comp, l: Layer, i: number) {
     switchBtn(!l.hidden, l.hidden ? "eyeOff" : "eye", t("mo.visible"), () => edit(() => (l.hidden = !l.hidden || undefined))),
     switchBtn(!!l.solo, "target", t("mo.solo"), () => edit(() => (l.solo = !l.solo || undefined))),
     switchBtn(!!l.locked, l.locked ? "lock" : "unlock", t("mo.lock"), () => edit(() => (l.locked = !l.locked || undefined))),
+    switchBtn(!!l.mb, "liquify", t("mo.layerBlur"), () => edit(() => (l.mb = !l.mb || undefined))),
     twirl(l.id),
     icon(KIND_ICON[l.kind], 12),
     name,
@@ -194,6 +231,8 @@ function layerRows(c: Comp, l: Layer, i: number) {
   layerDrag(r, c, l);
   if (!M.open.has(l.id)) return;
 
+  // Time remapping, above the transform as in After Effects
+  if (l.remap) propRow(c, l, "remap", 1);
   // Transform
   const xfKey = `${l.id}/xf`;
   row("mo-group", [twirl(xfKey), h("span", {}, t("mo.transform"))], null, 1);
@@ -325,7 +364,86 @@ function propRow(c: Comp, l: Layer, path: string, depth: number) {
   const lane = h("div", { class: "mo-lane" });
   const p = propOf(l, path);
   if (p?.anim) for (const k of p.keys) lane.append(keyDot(c, l, path, p, k.id, k.t, k.interp));
-  row("mo-prop", [keys.el, h("span", { class: "mo-pname" }, defLabel(info.def)), val.el], lane, depth);
+  const name = h("span", { class: `mo-pname${graphPicked(l, path) ? " gsel" : ""}`, title: t("mo.pickGraph") }, defLabel(info.def));
+  // a click puts the property in the graph editor (Ctrl or Shift: beside the ones there)
+  name.addEventListener("click", (e) => (e.stopPropagation(), graphPick(l, path, e.ctrlKey || e.metaKey || e.shiftKey)));
+  const r = row("mo-prop", [keys.el, name, val.el], lane, depth);
+  r.addEventListener("contextmenu", (e) => {
+    if ((e.target as HTMLElement).closest(".mo-kdot")) return;
+    e.preventDefault();
+    showMenu(e.clientX, e.clientY, propMenu(c, l, path, info.value));
+  });
+  if (p?.expr !== undefined) exprRow(l, path, p, depth + 1);
+}
+
+/** Expression snippets offered from a property's menu (After Effects' expression language menu, the common ones). */
+const SNIPPETS: [Key, string][] = [
+  ["mo.snipWiggle", "wiggle(2, 30)"],
+  ["mo.snipLoop", 'loopOut("cycle")'],
+  ["mo.snipPingpong", 'loopOut("pingpong")'],
+  ["mo.snipTime", "value + time * 90"],
+  ["mo.snipLinear", "linear(time, 0, 1, value, value * 2)"],
+  ["mo.snipParent", 'thisComp.layer(1).transform.position'],
+];
+
+function propMenu(c: Comp, l: Layer, path: string, def: number[]): MenuItem[] {
+  const p = propOf(l, path);
+  const setExpr = (src: string) =>
+    edit(() => {
+      const q = ensure(l, path, def);
+      if (q) ((q.expr = src), (q.exprOn = true));
+    });
+  return [
+    { label: t("mo.showInGraph"), run: () => (graphPick(l, path, false), toggleGraph(true)) },
+    { sep: true },
+    p?.expr !== undefined
+      ? { label: t("mo.removeExpr"), shortcut: "Alt+⏱", run: () => edit(() => p && toggleExpr(p)) }
+      : { label: t("mo.addExpr"), shortcut: "Alt+⏱", run: () => setExpr("value") },
+    { label: t("mo.exprSnippets"), sub: () => SNIPPETS.map(([k, src]) => ({ label: `${t(k)}  ·  ${src}`, run: () => setExpr(src) })) },
+  ];
+  void c;
+}
+
+/** The expression under a property: its on/off switch, its text (Ctrl+Enter or leaving the box applies it, Esc
+ * drops the edit) and the error that stops it, if any (the keyed value is used meanwhile). */
+function exprRow(l: Layer, path: string, p: Prop, depth: number) {
+  const err = h("span", { class: "mo-expr-err" });
+  const ta = h("textarea", { class: "mo-expr-text", spellcheck: false, rows: 1 }) as HTMLTextAreaElement;
+  ta.value = p.expr ?? "";
+  const fit = () => (ta.rows = Math.min(8, Math.max(1, ta.value.split("\n").length)));
+  fit();
+  const showErr = () => {
+    const e = syntaxError(ta.value) ?? (p.exprOn !== false ? exprError(p) : undefined);
+    err.textContent = e ? `⚠ ${e}` : "";
+    err.title = e ?? "";
+  };
+  showErr();
+  refreshers.push(showErr);
+  let done = false;
+  const apply = () => {
+    if (done || ta.value === p.expr) return;
+    done = true;
+    const v = ta.value;
+    edit(() => {
+      p.expr = v;
+      p.exprOn = true;
+    });
+  };
+  ta.addEventListener("input", fit);
+  ta.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) (e.preventDefault(), apply());
+    if (e.key === "Escape") ((ta.value = p.expr ?? ""), fit(), ta.blur());
+  });
+  ta.addEventListener("blur", apply);
+  const sw = h(
+    "button",
+    { class: `mo-sw mo-expr-on${p.exprOn !== false ? " on" : ""}`, title: t("mo.exprOn"), onclick: (e: MouseEvent) => (e.stopPropagation(), edit(() => (p.exprOn = p.exprOn === false))) },
+    "=",
+  );
+  const r = row("mo-expr", [sw, h("span", { class: "mo-pname" }, t("mo.expression")), err], h("div", { class: "mo-expr-box" }, ta), depth);
+  r.dataset.path = path;
+  void l;
 }
 
 // ------------------------------------------------------------ bars and keys
@@ -432,6 +550,13 @@ export function keyMenu(): MenuItem[] {
     { label: t("mo.easeOut"), run: set("easeOut") },
     { label: t("mo.linear"), run: set("linear") },
     { label: t("mo.hold"), run: set("hold") },
+    ...(M.selKeys.some((k) => isSpatial(k.prop))
+      ? [
+          { sep: true } as MenuItem,
+          { label: t("mo.pathSmooth"), run: () => pathSelected(false) },
+          { label: t("mo.pathCorner"), run: () => pathSelected(true) },
+        ]
+      : []),
     { sep: true },
     { label: t("mo.deleteKeys"), shortcut: "Del", run: deleteSelectedKeys },
   ];
@@ -445,6 +570,21 @@ function eachSelected(f: (p: Prop, ids: Set<string>) => void) {
     if (p) (by.get(p) ?? by.set(p, new Set()).get(p)!).add(ref.key);
   }
   for (const [p, ids] of by) f(p, ids);
+}
+
+/** The motion path through the picked position keys: smooth (auto tangents) or a corner (straight lines). */
+function pathSelected(corner: boolean) {
+  edit(() => {
+    const c = comp();
+    for (const ref of M.selKeys) {
+      if (!isSpatial(ref.prop)) continue;
+      const l = layerById(c, ref.layer);
+      const k = l ? propOf(l, ref.prop)?.keys.find((q) => q.id === ref.key) : undefined;
+      if (!k) continue;
+      if (corner) ((k.si = k.v.map(() => 0)), (k.so = k.v.map(() => 0)));
+      else (delete k.si, delete k.so);
+    }
+  });
 }
 
 export function interpSelected(i: Interp) {

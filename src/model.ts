@@ -10,12 +10,24 @@ export interface Keyframe {
   t: number;
   v: number[];
   interp: Interp;
+  /** Graphics tab only: the speed curve leaving this key, [influence 0..1 of the segment, slope (1: steady)] */
+  eo?: [number, number];
+  /** Graphics tab only: the speed curve arriving at this key */
+  ei?: [number, number];
+  /** Graphics tab only, positions: the motion path's handles out of and into this key, relative to its value
+   * (absent: smooth, worked out from the neighbours; [0, 0]: a corner) */
+  so?: number[];
+  si?: number[];
 }
 
 export interface Prop {
   v: number[];
   anim: boolean;
   keys: Keyframe[];
+  /** Graphics tab only: an expression that works out the value from the keyed one (see motion/expr.ts) */
+  expr?: string;
+  /** the expression is used (off: kept but ignored) */
+  exprOn?: boolean;
 }
 
 export type PropName = "position" | "scale" | "scaleWidth" | "rotation" | "anchor" | "opacity" | "volume";
