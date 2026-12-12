@@ -1,4 +1,5 @@
 mod audio;
+mod audiodsp;
 mod avatarws;
 mod capaudio;
 mod capture;
@@ -512,11 +513,11 @@ async fn extract_frame(app: AppHandle, path: String, time: f64) -> Result<String
         .map_err(err)
 }
 
-/// Builds (or reuses) a noise-reduced copy of a source's audio.
+/// Builds (or reuses) a copy of a source's audio with the clip's repair effects (noise, clicks, clipping, sibilance).
 #[tauri::command]
-async fn denoise_media(app: AppHandle, path: String, amount: f64) -> Result<String, String> {
+async fn repair_media(app: AppHandle, path: String, clip: model::Clip) -> Result<String, String> {
     let cache = dir(&app, "cache")?;
-    tauri::async_runtime::spawn_blocking(move || audio::denoised(&path, amount, &cache))
+    tauri::async_runtime::spawn_blocking(move || audio::repaired(&path, &export::repair_filters(&clip), &cache))
         .await
         .map_err(err)?
         .map_err(err)
@@ -899,7 +900,7 @@ pub fn run() {
             export_cancel,
             render_still,
             detect_silences,
-            denoise_media,
+            repair_media,
             extract_frame,
             list_fonts,
             font_bytes,

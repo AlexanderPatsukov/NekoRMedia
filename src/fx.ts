@@ -26,6 +26,11 @@ export interface FxDef {
   labelRu: string;
   icon: string;
   params: ParamDef[];
+  /** audio effects: the add menu's submenu (repair, tone, dynamics, space) */
+  group?: "repair" | "tone" | "dynamics" | "space";
+  /** a line under the effect's name in the panel */
+  hint?: string;
+  hintRu?: string;
 }
 
 const P = (key: string, label: string, labelRu: string, def: number, min: number, max: number, step: number, unit = "", decimals = 0): ParamDef => ({
@@ -98,12 +103,42 @@ export const FX: FxDef[] = [
 ];
 
 /**
- * Audio effects (audio clips). Static values (no keyframes). Twin: audio_fx_filters in src-tauri/src/export.rs;
- * the preview builds the same chain with WebAudio (audiofx.ts). Noise reduction plays a cached processed copy.
+ * Audio effects (audio clips). Static values (no keyframes). Three kinds, by where they run:
+ * - repair (declip, declick, denoise, deess): ffmpeg once over the whole source into a cached copy the clip then plays
+ *   and exports from (repair_filters in src-tauri/src/export.rs, audiofx.ts's processedSource);
+ * - filters (voice, hum, filter, compressor, eq): Web Audio nodes in the preview, twins of the exporter's ffmpeg
+ *   filters (audio_fx_filters in export.rs);
+ * - the rest (gate … limiter): the same code in an AudioWorklet and in the exporter (audiodsp.ts / audiodsp.rs).
+ * Each kind runs in a fixed order whatever the order in the clip's list.
  */
 export const AUDIO_FX: FxDef[] = [
   {
-    type: "voice", label: "Voice enhance", labelRu: "Улучшение голоса", icon: "volume",
+    type: "denoise", label: "Noise reduction", labelRu: "Шумоподавление", icon: "volume", group: "repair",
+    hint: "Hiss, hum of fans and room noise", hintRu: "Шипение, шум вентиляторов и комнаты",
+    params: [P("amount", "Reduction", "Подавление", 12, 1, 40, 1, " dB", 0)],
+  },
+  {
+    type: "declick", label: "Click removal", labelRu: "Удаление щелчков", icon: "volume", group: "repair",
+    hint: "Clicks, pops and mouth noises", hintRu: "Щелчки, треск и причмокивания",
+    params: [P("strength", "Strength", "Сила", 50, 0, 100, 1, "%", 0)],
+  },
+  {
+    type: "declip", label: "Declip", labelRu: "Удаление перегруза", icon: "volume", group: "repair",
+    hint: "Restores peaks cut off by a too loud recording", hintRu: "Восстанавливает пики, срезанные слишком громкой записью",
+    params: [P("strength", "Strength", "Сила", 50, 0, 100, 1, "%", 0)],
+  },
+  {
+    type: "deess", label: "De-esser", labelRu: "Де-эссер", icon: "volume", group: "repair",
+    hint: "Softens harsh S and SH sounds", hintRu: "Смягчает резкие «с» и «ш»",
+    params: [P("strength", "Strength", "Сила", 50, 0, 100, 1, "%", 0)],
+  },
+  {
+    type: "hum", label: "Hum removal", labelRu: "Удаление гула", icon: "volume", group: "repair",
+    hint: "Mains hum: 50 Hz in Europe, 60 Hz in America", hintRu: "Гул сети: 50 Гц в Европе, 60 Гц в Америке",
+    params: [P("freq", "Frequency", "Частота", 50, 50, 60, 10, " Hz", 0), P("harmonics", "Harmonics", "Гармоники", 4, 1, 8, 1, "", 0), P("q", "Narrowness", "Узость", 30, 5, 100, 1, "", 0)],
+  },
+  {
+    type: "voice", label: "Voice enhance", labelRu: "Улучшение голоса", icon: "volume", group: "tone",
     params: [
       P("highpass", "Low cut", "Срез низов", 80, 0, 300, 1, " Hz", 0),
       P("presence", "Presence", "Разборчивость", 3, -6, 9, 0.1, " dB", 1),
@@ -111,11 +146,89 @@ export const AUDIO_FX: FxDef[] = [
     ],
   },
   {
-    type: "eq", label: "Equalizer", labelRu: "Эквалайзер", icon: "volume",
+    type: "eq", label: "Equalizer", labelRu: "Эквалайзер", icon: "volume", group: "tone",
     params: [P("low", "Low", "Низы", 0, -15, 15, 0.1, " dB", 1), P("mid", "Mid", "Середина", 0, -15, 15, 0.1, " dB", 1), P("high", "High", "Верхи", 0, -15, 15, 0.1, " dB", 1)],
   },
-  { type: "denoise", label: "Noise reduction", labelRu: "Шумоподавление", icon: "volume", params: [P("amount", "Reduction", "Подавление", 12, 1, 40, 1, " dB", 0)] },
+  {
+    type: "filter", label: "Low and high cut", labelRu: "Срез низов и верхов", icon: "volume", group: "tone",
+    hint: "Cut both for a phone or radio sound", hintRu: "Срежь оба, и звук станет как из телефона или рации",
+    params: [P("lowcut", "Low cut", "Срез низов", 20, 20, 2000, 1, " Hz", 0), P("highcut", "High cut", "Срез верхов", 20000, 500, 20000, 10, " Hz", 0)],
+  },
+  {
+    type: "distortion", label: "Distortion", labelRu: "Перегруз", icon: "volume", group: "tone",
+    params: [P("drive", "Drive", "Сила", 40, 0, 100, 1, "%", 0), P("mix", "Mix", "Смесь", 100, 0, 100, 1, "%", 0)],
+  },
+  {
+    type: "compressor", label: "Compressor", labelRu: "Компрессор", icon: "volume", group: "dynamics",
+    hint: "Evens out loud and quiet parts", hintRu: "Выравнивает громкие и тихие места",
+    params: [
+      P("threshold", "Threshold", "Порог", -20, -60, 0, 0.5, " dB", 1),
+      P("ratio", "Ratio", "Степень", 4, 1, 20, 0.1, ":1", 1),
+      P("attack", "Attack", "Атака", 10, 0.1, 200, 0.1, " ms", 1),
+      P("release", "Release", "Восстановление", 150, 10, 1000, 1, " ms", 0),
+      P("makeup", "Makeup gain", "Усиление", 0, 0, 24, 0.1, " dB", 1),
+    ],
+  },
+  {
+    type: "gate", label: "Noise gate", labelRu: "Гейт", icon: "volume", group: "dynamics",
+    hint: "Mutes the pauses between words", hintRu: "Глушит паузы между словами",
+    params: [
+      P("threshold", "Threshold", "Порог", -45, -80, 0, 0.5, " dB", 1),
+      P("range", "Reduction", "Приглушение", -40, -80, 0, 0.5, " dB", 1),
+      P("attack", "Attack", "Атака", 5, 0.1, 100, 0.1, " ms", 1),
+      P("release", "Release", "Восстановление", 150, 10, 1000, 1, " ms", 0),
+    ],
+  },
+  {
+    type: "limiter", label: "Limiter", labelRu: "Лимитер", icon: "volume", group: "dynamics",
+    hint: "Never louder than the ceiling, after every other effect", hintRu: "Не громче потолка, после всех остальных эффектов",
+    params: [P("ceiling", "Ceiling", "Потолок", -1, -20, 0, 0.1, " dB", 1), P("release", "Release", "Восстановление", 80, 10, 1000, 1, " ms", 0)],
+  },
+  {
+    type: "reverb", label: "Reverb", labelRu: "Реверберация", icon: "volume", group: "space",
+    params: [
+      P("size", "Room size", "Размер комнаты", 50, 0, 100, 1, "%", 0),
+      P("damping", "Damping", "Глушение", 50, 0, 100, 1, "%", 0),
+      P("predelay", "Pre-delay", "Предзадержка", 10, 0, 200, 1, " ms", 0),
+      P("width", "Width", "Ширина", 100, 0, 100, 1, "%", 0),
+      P("mix", "Mix", "Смесь", 30, 0, 100, 1, "%", 0),
+    ],
+  },
+  {
+    type: "echo", label: "Echo", labelRu: "Эхо", icon: "volume", group: "space",
+    params: [P("time", "Delay", "Задержка", 350, 10, 2000, 1, " ms", 0), P("feedback", "Repeats", "Повторы", 35, 0, 95, 1, "%", 0), P("mix", "Mix", "Смесь", 35, 0, 100, 1, "%", 0)],
+  },
+  {
+    type: "chorus", label: "Chorus", labelRu: "Хорус", icon: "volume", group: "space",
+    params: [P("rate", "Rate", "Скорость", 0.8, 0.01, 10, 0.01, " Hz", 2), P("depth", "Depth", "Глубина", 6, 0, 30, 0.1, " ms", 1), P("mix", "Mix", "Смесь", 50, 0, 100, 1, "%", 0)],
+  },
+  {
+    type: "flanger", label: "Flanger", labelRu: "Флэнжер", icon: "volume", group: "space",
+    params: [
+      P("rate", "Rate", "Скорость", 0.25, 0.01, 10, 0.01, " Hz", 2),
+      P("depth", "Depth", "Глубина", 3, 0, 10, 0.1, " ms", 1),
+      P("feedback", "Feedback", "Обратная связь", 50, -95, 95, 1, "%", 0),
+      P("mix", "Mix", "Смесь", 50, 0, 100, 1, "%", 0),
+    ],
+  },
+  {
+    type: "phaser", label: "Phaser", labelRu: "Фейзер", icon: "volume", group: "space",
+    params: [
+      P("rate", "Rate", "Скорость", 0.5, 0.01, 10, 0.01, " Hz", 2),
+      P("depth", "Depth", "Глубина", 70, 0, 100, 1, "%", 0),
+      P("feedback", "Feedback", "Обратная связь", 40, -95, 95, 1, "%", 0),
+      P("mix", "Mix", "Смесь", 50, 0, 100, 1, "%", 0),
+    ],
+  },
+  {
+    type: "width", label: "Stereo width", labelRu: "Ширина стерео", icon: "volume", group: "space",
+    hint: "0% is mono, above 100% wider", hintRu: "0% — моно, больше 100% — шире",
+    params: [P("width", "Width", "Ширина", 150, 0, 300, 1, "%", 0)],
+  },
 ];
+
+/** audio effects that run once over the source into a cached copy */
+export const REPAIR_FX = ["declip", "declick", "denoise", "deess"];
 
 export const fxDef = (type: string) => FX.find((f) => f.type === type) ?? AUDIO_FX.find((f) => f.type === type);
 export const isAudioFx = (type: string) => AUDIO_FX.some((f) => f.type === type);

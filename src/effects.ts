@@ -2,7 +2,9 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 // Effect Controls: Premiere-style property list with stopwatches, scrubbable values and a keyframe lane.
 // Rows work on "prop refs", so transform properties and effect parameters share one code path.
 import { BLEND_MODES } from "./gl";
-import { AUDIO_FX, FX, TRANSITIONS, fxDef, isAudioFx, newEffect, type ParamDef } from "./fx";
+import { AUDIO_FX, FX, REPAIR_FX, TRANSITIONS, fxDef, isAudioFx, newEffect, type ParamDef } from "./fx";
+import { dspUnavailable, repairState } from "./audiofx";
+import { DSP_TYPES } from "./audiodsp";
 import { getLang, t, type I18nKey } from "./i18n";
 import { PROP_DEFS, addOrRemoveOn, ensureProp, evalProp, setOn, sortKeys, toggleOn } from "./keyframes";
 import type { Clip, Effect, Interp, Keyframe, Prop, PropName, TextStyle } from "./model";
@@ -154,14 +156,19 @@ function addEffectButton(c: Clip): HTMLElement {
   const b = h("button", { class: "fx-add", title: t("fx.addEffect") }, icon("plus", 13), t("fx.addEffect"));
   b.addEventListener("click", () => {
     const r = b.getBoundingClientRect();
+    const item = (d: (typeof FX)[number]) => ({
+      label: getLang() === "ru" ? d.labelRu : d.label,
+      checked: !!c.fx?.some((e) => e.type === d.type),
+      run: () => applyEffect(c, d.type),
+    });
+    // audio effects come in groups: repair, tone, dynamics, space
+    const groups = ["repair", "tone", "dynamics", "space"] as const;
     showMenu(
       r.left,
       r.bottom + 2,
-      (c.kind === "audio" ? AUDIO_FX : FX).map((d) => ({
-        label: getLang() === "ru" ? d.labelRu : d.label,
-        checked: !!c.fx?.some((e) => e.type === d.type),
-        run: () => applyEffect(c, d.type),
-      })),
+      c.kind === "audio"
+        ? groups.map((g) => ({ label: t(`fx.group.${g}` as I18nKey), sub: () => AUDIO_FX.filter((d) => d.group === g).map(item) }))
+        : FX.map(item),
     );
   });
   return b;
@@ -353,6 +360,23 @@ function effectSection(c: Clip, e: Effect) {
     );
   }
   section(fxLabel(e.type), () => edit(() => Object.assign(e, { params: newEffect(e.type).params })), extra);
+  const hint = getLang() === "ru" ? d.hintRu : d.hint;
+  if (hint) list.append(h("div", { class: "fx-hint" }, hint));
+  if (REPAIR_FX.includes(e.type)) {
+    // the copy with the repair effects is made in the background; the clip plays the original until then
+    const note = h("div", { class: "fx-hint" });
+    const show = () => {
+      const st = e.on ? repairState(c) : "none";
+      note.textContent = st === "pending" ? t("fx.repair.pending") : st === "error" ? t("fx.repair.error") : st === "ready" ? t("fx.repair.ready") : "";
+      note.classList.toggle("err", st === "error");
+      note.hidden = st === "none";
+    };
+    show();
+    const timer = window.setInterval(() => (note.isConnected ? show() : clearInterval(timer)), 500);
+    list.append(note);
+  } else if (DSP_TYPES.includes(e.type) && dspUnavailable()) {
+    list.append(h("div", { class: "fx-hint err" }, t("fx.dspUnavailable")));
+  }
   if (e.type === "lut") {
     const name = e.data?.path ? e.data.path.split(/[\/]/).pop()! : t("lut.none");
     const pick = h("button", { class: "btn btn-sm", title: e.data?.path ?? "" }, icon("palette", 13), h("span", {}, name));

@@ -292,7 +292,8 @@ export const api = {
   renderStill: (req: unknown) => invoke<string>("render_still", { req }),
   detectSilences: (path: string, from: number, to: number, noiseDb: number, minDur: number) =>
     invoke<[number, number][]>("detect_silences", { path, from, to, noiseDb, minDur }),
-  denoiseMedia: (path: string, amount: number) => invoke<string>("denoise_media", { path, amount }),
+  /** a copy of the source's audio with the clip's repair effects (noise, clicks, clipping, sibilance), cached */
+  repairMedia: (path: string, clip: unknown) => invoke<string>("repair_media", { path, clip }),
   extractFrame: (path: string, time: number) => invoke<string>("extract_frame", { path, time }),
   listFonts: () => invoke<SysFont[]>("list_fonts"),
   /** one face as a standalone font file (cut out of a .ttc collection) */
