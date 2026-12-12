@@ -9,7 +9,7 @@ import { h, icon, scrub } from "../ui";
 import { addOrRemoveKey, ensure, keyAt, propOf, setValue, toggleAnim } from "./keys";
 import { DASH_PARAMS, GRAD_PARAMS, PAINT_PARAMS, SHAPE_PARAMS, TA_PROPS, TA_RANGE, TP_FIRST, X3_DEFS, XF_DEFS, defaultZoom, evalAt, hasExpr, layerLocal, propValue, xfDefault, type Comp, type Layer, type NumDef, type XfName } from "./model";
 import { naturalOf } from "./render";
-import { M, changed, commit, edit, snap } from "./state";
+import { begin, M, changed, commit, edit } from "./state";
 
 /** A drag on a value is under way: the panels update their values in place instead of being built again. */
 let busy = 0;
@@ -101,9 +101,9 @@ export function valueEditor(c: Comp, l: Layer, path: string): ValueEl {
   if (kind === "color") {
     const inp = h("input", { type: "color", class: "mo-color" }) as HTMLInputElement;
     let before = "";
-    inp.addEventListener("focus", () => (before = snap()));
+    inp.addEventListener("focus", () => (before = begin()));
     inp.addEventListener("input", () => {
-      if (!before) before = snap();
+      if (!before) before = begin();
       busy++;
       writeValue(c, l, path, fromHex(inp.value));
       busy--;
@@ -145,7 +145,7 @@ export function valueEditor(c: Comp, l: Layer, path: string): ValueEl {
       max: d.max,
       unit: d.unit,
       onStart: () => {
-        before = snap();
+        before = begin();
         busy++;
       },
       onInput: (v) => {

@@ -96,8 +96,21 @@ export function commit(before: string) {
 }
 
 /** Runs a change as one undo step. */
+let stopper: (() => void) | null = null;
+/** How playback is stopped (the editor's play button). */
+export const setStopper = (f: () => void) => (stopper = f);
+
+/**
+ * An edit begins: playback stops, as a preview does in After Effects (otherwise a drag with the stopwatch on would put
+ * a key on every frame the playhead passes). Returns the undo snapshot to commit after it.
+ */
+export function begin(): string {
+  if (M.playing) stopper?.();
+  return snap();
+}
+
 export function edit(fn: () => void) {
-  const before = snap();
+  const before = begin();
   fn();
   commit(before);
   changed("doc");

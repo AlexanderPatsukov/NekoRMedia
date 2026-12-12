@@ -15,7 +15,7 @@ import { animated, ensure, moveKeys, propOf, removeKeys, setInterp, setValue } f
 import { IDENT, LABELS, decompose, invert, isSpace, isSpatial, layerEnd, mul, set3D, wouldLoop, x3Keys, xfAt, xfOrder, type Comp, type Layer, type TrackMatte } from "./model";
 import { layerMatrix, naturalOf } from "./render";
 import { eulerOf, inv4, mul4, parent4, pt, world4 } from "./three";
-import { M, changed, comp, commit, edit, layerById, onChange, selectLayer, setTime, snap } from "./state";
+import { begin, M, changed, comp, commit, edit, layerById, onChange, selectLayer, setTime } from "./state";
 
 const NAME_W = 470;
 const ROW_H = 22;
@@ -123,7 +123,9 @@ function rebuild() {
     scroller.append(h("div", { class: "mo-empty" }, t("mo.noComp")));
     return drawRuler();
   }
-  const W = Math.max(barsW(), xOf(c.dur) + 40);
+  // a layer may run past the composition's end, and its bar has to stay in reach to be trimmed back
+  const end = c.layers.reduce((m, l) => Math.max(m, layerEnd(l)), c.dur);
+  const W = Math.max(barsW(), xOf(end) + 80);
   scroller.style.setProperty("--bars-w", `${W}px`);
   c.layers.forEach((l, i) => layerRows(c, l, i));
   if (!c.layers.length) scroller.append(h("div", { class: "mo-empty" }, t("mo.noLayers")));
@@ -524,14 +526,14 @@ function layerBar(c: Comp, l: Layer): HTMLElement {
     e.stopPropagation();
     if (!M.sel.has(l.id)) selectLayer(l.id, e.shiftKey);
     const edge = (e.target as HTMLElement).classList.contains("l") ? "l" : (e.target as HTMLElement).classList.contains("r") ? "r" : "m";
-    const before = snap();
+    const before = begin();
     const sx = e.clientX;
     const s0 = { start: l.start, dur: l.dur, in: l.in };
     const keys0 = animated(l).flatMap(({ p }) => p.keys.map((k) => [k, k.t] as const));
     const group = edge === "m" ? c.layers.filter((q) => M.sel.has(q.id) && !q.locked).map((q) => ({ q, start: q.start })) : [];
     const fr = 1 / c.fps;
     const snapT = (x: number) => Math.round(x / fr) * fr;
-    bar.setPointerCapture(e.pointerId);
+    // the rows are rebuilt as the layer moves, so the drag follows the window, not the bar that started it
     const mv = (ev: PointerEvent) => {
       const dt = snapT((ev.clientX - sx) / scale());
       if (edge === "m") for (const g of group) g.q.start = g.start + dt;
@@ -546,13 +548,15 @@ function layerBar(c: Comp, l: Layer): HTMLElement {
       changed("doc");
     };
     const up = () => {
-      bar.removeEventListener("pointermove", mv);
-      bar.removeEventListener("pointerup", up);
+      removeEventListener("pointermove", mv);
+      removeEventListener("pointerup", up);
+      removeEventListener("pointercancel", up);
       commit(before);
       changed("doc");
     };
-    bar.addEventListener("pointermove", mv);
-    bar.addEventListener("pointerup", up);
+    addEventListener("pointermove", mv);
+    addEventListener("pointerup", up);
+    addEventListener("pointercancel", up);
   });
   return lane;
 }
@@ -568,10 +572,10 @@ function keyDot(c: Comp, l: Layer, path: string, p: Prop, id: string, kt: number
     if (e.shiftKey) {
       M.selKeys = on ? M.selKeys.filter((k) => k.key !== id) : [...M.selKeys, { layer: l.id, prop: path, key: id }];
     } else if (!on) M.selKeys = [{ layer: l.id, prop: path, key: id }];
-    const before = snap();
+    const before = begin();
     const sx = e.clientX;
     let last = 0;
-    d.setPointerCapture(e.pointerId);
+    // as with the layer bar: the dot is replaced on every move, the window keeps the drag
     const mv = (ev: PointerEvent) => {
       const dt = Math.round(((ev.clientX - sx) / scale()) * c.fps) / c.fps;
       if (dt === last) return;
@@ -585,16 +589,18 @@ function keyDot(c: Comp, l: Layer, path: string, p: Prop, id: string, kt: number
       changed("doc");
     };
     const up = () => {
-      d.removeEventListener("pointermove", mv);
-      d.removeEventListener("pointerup", up);
+      removeEventListener("pointermove", mv);
+      removeEventListener("pointerup", up);
+      removeEventListener("pointercancel", up);
       if (last === 0) {
         // a click goes to the key
         setTime(l.start + kt);
         changed("doc");
       } else commit(before);
     };
-    d.addEventListener("pointermove", mv);
-    d.addEventListener("pointerup", up);
+    addEventListener("pointermove", mv);
+    addEventListener("pointerup", up);
+    addEventListener("pointercancel", up);
   });
   d.addEventListener("contextmenu", (e) => {
     e.preventDefault();
