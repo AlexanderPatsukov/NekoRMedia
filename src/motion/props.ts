@@ -58,6 +58,10 @@ function compSettings(c: Comp): HTMLElement {
   name.addEventListener("keydown", (e) => e.stopPropagation());
   const bg = h("input", { type: "color", value: c.bg, onchange: (e: Event) => edit(() => (c.bg = (e.target as HTMLInputElement).value)) });
   const tr = h("input", { type: "checkbox", checked: !!c.transparent, onchange: () => edit(() => (c.transparent = !c.transparent || undefined)) });
+  // motion blur: the shutter as in After Effects' composition settings (180° open, -90° phase, 16 samples)
+  const mb = { on: false, angle: 180, phase: -90, samples: 16, ...c.mb };
+  const setMb = (part: Partial<typeof mb>) => edit(() => (c.mb = { ...mb, ...part }));
+  const mbOn = h("input", { type: "checkbox", checked: mb.on, onchange: () => setMb({ on: !mb.on }) });
   return sec(
     t("mo.compSettings"),
     line(t("mo.name"), name),
@@ -66,6 +70,10 @@ function compSettings(c: Comp): HTMLElement {
     line(t("mo.duration"), num(c.dur, 0.1, 0.1, 3600, (v) => edit(() => (c.dur = v))), h("span", { class: "mo-dim" }, t("mo.seconds"))),
     line(t("mo.background"), bg),
     line(t("mo.transparent"), tr),
+    line(t("mo.motionBlur"), mbOn),
+    line(t("mo.shutterAngle"), num(mb.angle, 15, 0, 720, (v) => setMb({ angle: v })), h("span", { class: "mo-dim" }, "°")),
+    line(t("mo.shutterPhase"), num(mb.phase, 15, -360, 360, (v) => setMb({ phase: v })), h("span", { class: "mo-dim" }, "°")),
+    line(t("mo.blurSamples"), num(mb.samples, 1, 2, 64, (v) => setMb({ samples: Math.round(v) }))),
     h("p", { class: "mo-hint" }, t("mo.compHint")),
   );
 }

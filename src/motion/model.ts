@@ -4,7 +4,7 @@
 //
 // Coordinates: a layer's own pixels ("natural" space, origin top-left); the composition's pixels; a layer's matrix
 // takes the first to the second. Layers are listed top first, like the Timeline panel shows them.
-import { evalProp } from "../keyframes";
+import { keyedValue } from "./curves";
 import type { Effect, Prop, TextStyle } from "../model";
 import { defaultText, uid } from "../model";
 
@@ -79,6 +79,11 @@ export interface Layer {
   mediaId?: string;
   /** nested compositions */
   compId?: string;
+  /** footage and nested compositions: time remapping, the source second to show at each layer second (keyable);
+   * when present it replaces `in` and `speed` */
+  remap?: Prop;
+  /** motion blur (drawn blurred when the composition's motion blur is on too) */
+  mb?: boolean;
   /** a layer this one follows (moves, turns and scales with it) */
   parent?: string;
   /** uses the layer right above it as a track matte (that layer is then not drawn itself) */
@@ -104,6 +109,8 @@ export interface Comp {
   transparent?: boolean;
   /** top first */
   layers: Layer[];
+  /** motion blur for the layers that have it: shutter angle and phase in degrees, samples a frame */
+  mb?: { on: boolean; angle: number; phase: number; samples: number };
   /** the timeline clip that shows this composition; `on`: rendered again by itself after changes */
   live?: { on: boolean; clipId: string | null };
 }
@@ -232,12 +239,41 @@ export const XF_ORDER: XfName[] = ["anchor", "position", "scale", "rotation", "o
 
 /** Layer seconds at composition time `t` (keyframes are kept in these, so they move with the layer). */
 export const layerLocal = (l: Layer, t: number) => t - l.start;
-/** Source seconds of footage or a nested composition at composition time `t`. */
-export const sourceTime = (l: Layer, t: number) => l.in + (t - l.start) * (l.speed || 1);
+/** Source seconds of footage or a nested composition at composition time `t` (time remapping when it is on). */
+export const sourceTime = (l: Layer, t: number, c?: Comp) =>
+  l.remap ? propValue(l.remap, t - l.start, [l.in], c, l, "remap")[0] : l.in + (t - l.start) * (l.speed || 1);
 export const layerEnd = (l: Layer) => l.start + l.dur;
 export const layerOn = (l: Layer, t: number) => t >= l.start - 1e-9 && t < layerEnd(l) - 1e-9;
 
-export const evalAt = (p: Prop | undefined, local: number, def: number[]): number[] => (p ? evalProp(p, local) : def);
+// ------------------------------------------------------------ values
+
+/** Where a property is evaluated: its layer, composition and path (see keys.ts), for expressions. */
+export interface EvalCtx {
+  c: Comp;
+  l: Layer;
+  path: string;
+}
+type ExprHook = (p: Prop, local: number, keyed: number[], ctx: EvalCtx) => number[];
+let exprHook: ExprHook | null = null;
+/** expr.ts plugs its evaluator in here (model.ts stays free of it). */
+export const setExprHook = (f: ExprHook) => (exprHook = f);
+/** Properties that move along a motion path between their keys. */
+export const isSpatial = (path: string) => path === "xf:position" || path === "xf:anchor";
+/** A property has an expression that is on. */
+export const hasExpr = (p: Prop | undefined) => !!(p?.expr && p.exprOn !== false);
+
+/**
+ * The value of a layer's property at layer seconds `local`: its keys (along the motion path for a position), then
+ * its expression. `def` when the property was never set. Without `c` and `l` an expression is not run.
+ */
+export function propValue(p: Prop | undefined, local: number, def: number[], c?: Comp, l?: Layer, path = ""): number[] {
+  if (!p) return def;
+  const keyed = keyedValue(p, local, isSpatial(path));
+  if (exprHook && c && l && hasExpr(p)) return exprHook(p, local, keyed, { c, l, path });
+  return keyed;
+}
+/** The keyed value alone (no expression): what keys are set from. */
+export const evalAt = (p: Prop | undefined, local: number, def: number[], path = ""): number[] => (p ? keyedValue(p, local, isSpatial(path)) : def);
 
 // ------------------------------------------------------------ transforms
 
@@ -277,11 +313,11 @@ export const apply = (m: M2, x: number, y: number): [number, number] => [m.a * x
 /** The values a layer's transform has at composition time `t`, with its defaults filled in. */
 export function xfAt(l: Layer, t: number, nat: [number, number], c: Comp) {
   const k = layerLocal(l, t);
-  const anchor = evalAt(l.props.anchor, k, [nat[0] / 2, nat[1] / 2]);
-  const position = evalAt(l.props.position, k, l.parent ? [0, 0] : [c.width / 2, c.height / 2]);
-  const scale = evalAt(l.props.scale, k, [100, 100]);
-  const rotation = evalAt(l.props.rotation, k, [0])[0];
-  const opacity = evalAt(l.props.opacity, k, [100])[0];
+  const anchor = propValue(l.props.anchor, k, [nat[0] / 2, nat[1] / 2], c, l, "xf:anchor");
+  const position = propValue(l.props.position, k, l.parent ? [0, 0] : [c.width / 2, c.height / 2], c, l, "xf:position");
+  const scale = propValue(l.props.scale, k, [100, 100], c, l, "xf:scale");
+  const rotation = propValue(l.props.rotation, k, [0], c, l, "xf:rotation")[0] ?? 0;
+  const opacity = propValue(l.props.opacity, k, [100], c, l, "xf:opacity")[0] ?? 100;
   return { anchor, position, scale, rotation, opacity: Math.min(1, Math.max(0, opacity / 100)) };
 }
 
@@ -460,10 +496,10 @@ export function shapePath(s: ShapeItem, v: Record<string, number[]>): { path: Pa
   }
 }
 
-/** A shape item's values at layer seconds `k`. */
-export function shapeValues(s: ShapeItem, k: number): Record<string, number[]> {
+/** A shape item's values at layer seconds `k` (with `c` and `l`, expressions run too). */
+export function shapeValues(s: ShapeItem, k: number, c?: Comp, l?: Layer): Record<string, number[]> {
   const v: Record<string, number[]> = {};
-  for (const [key, p] of Object.entries(s.params)) v[key] = evalProp(p, k);
+  for (const [key, p] of Object.entries(s.params)) v[key] = propValue(p, k, p.v, c, l, `shape:${s.id}:${key}`);
   return v;
 }
 

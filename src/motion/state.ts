@@ -34,6 +34,12 @@ export const M = {
   guides: true,
   /** loop the playback over the work area */
   loop: true,
+  /** the timeline shows the graph editor instead of the key rows */
+  graph: false,
+  /** the graph shows values or speeds */
+  graphMode: "value" as "value" | "speed",
+  /** the properties in the graph editor ("<layer id>|<path>"; none picked: every animated one of the selected layers) */
+  graphSel: new Set<string>(),
 };
 
 /** The project the compositions live in (the root one while a thumbnail is being edited). */

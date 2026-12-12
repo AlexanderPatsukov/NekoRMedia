@@ -3,13 +3,14 @@
 // outlines with their points and bezier handles, and the tools that draw (rectangle, ellipse, star, polygon, pen,
 // text). Wheel zooms around the pointer, the hand tool or the middle button or Space pans.
 import { GLRenderer } from "../gl";
-import { evalProp } from "../keyframes";
 import { t } from "../i18n";
 import { askName, h } from "../ui";
+import { tangents } from "./curves";
 import { ensure, propOf, setValue } from "./keys";
 import {
   apply,
   ellipsePath,
+  evalAt,
   flatten,
   insidePolygon,
   invert,
@@ -31,7 +32,7 @@ import {
   type PathData,
 } from "./model";
 import { beginFrame, drawComp, framesReady, layerMatrix, naturalOf, prepare } from "./render";
-import { M, changed, comp, commit, edit, layerById, onChange, primary, selLayers, selectLayer, snap, type Tool } from "./state";
+import { M, changed, comp, commit, edit, layerById, onChange, primary, selLayers, selectLayer, setTime, snap, type Tool } from "./state";
 
 interface View {
   s: number;
@@ -231,7 +232,7 @@ function partPath(l: Layer): string | null {
 
 function partValue(l: Layer, path: string): PathData {
   const p = propOf(l, path);
-  return p ? evalProp(p, M.time - l.start) : [];
+  return p ? evalAt(p, M.time - l.start, []) : [];
 }
 
 const isClosed = (l: Layer, path: string) => path.startsWith("mask:") || !!l.shapes?.find((s) => path.startsWith(`shape:${s.id}:`))?.closed;
@@ -286,6 +287,7 @@ function drawOverlay(c: Comp) {
     g.lineTo(ax, ay + 9);
     g.stroke();
     if (path) drawPathHandles(l, m, path);
+    else drawMotionPath(c, l);
     // the outlines of a shape layer's shapes
     if (l.kind === "shape" && !path)
       for (const s of l.shapes ?? []) {
@@ -310,6 +312,151 @@ function drawOverlay(c: Comp) {
     } else g.strokeRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
     g.setLineDash([]);
   }
+}
+
+// ------------------------------------------------------------ motion path
+
+/** The animated position of a layer, with the matrix of the space its values are in (the parent's, or the
+ * composition's). */
+function motionOf(c: Comp, l: Layer): { p: NonNullable<ReturnType<typeof propOf>>; pm: M2 } | null {
+  const p = propOf(l, "xf:position");
+  if (!p?.anim || p.keys.length < 2) return null;
+  const par = l.parent ? layerById(c, l.parent) : undefined;
+  return { p, pm: par ? layerMatrix(c, par, M.time) : { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 } };
+}
+
+const posKeySel = (l: Layer, id: string) => M.selKeys.some((r) => r.layer === l.id && r.prop === "xf:position" && r.key === id);
+
+/** As in After Effects: the path the layer's position takes (a dot a frame), its keys as squares and, at the picked
+ * keys, the handles that bend the path. */
+function drawMotionPath(c: Comp, l: Layer) {
+  const mo = motionOf(c, l);
+  if (!mo) return;
+  const { p, pm } = mo;
+  const g = ctx;
+  const sc = (v: number[]) => toScreen(...apply(pm, v[0] ?? 0, v[1] ?? 0));
+  const t0 = p.keys[0].t,
+    t1 = p.keys[p.keys.length - 1].t;
+  const n = Math.min(600, Math.max(2, Math.round((t1 - t0) * c.fps)));
+  g.save();
+  g.strokeStyle = "rgba(255,255,255,0.45)";
+  g.fillStyle = "rgba(255,255,255,0.7)";
+  g.lineWidth = 1;
+  g.beginPath();
+  const pts: [number, number][] = [];
+  for (let i = 0; i <= n; i++) {
+    const v = evalAt(p, t0 + ((t1 - t0) * i) / n, [], "xf:position");
+    const q = sc(v);
+    pts.push(q);
+    if (i === 0) g.moveTo(...q);
+    else g.lineTo(...q);
+  }
+  g.stroke();
+  for (const [x, y] of pts) g.fillRect(x - 1, y - 1, 2, 2);
+  p.keys.forEach((k, i) => {
+    const [kx, ky] = sc(k.v);
+    const on = posKeySel(l, k.id);
+    if (on) {
+      const { si, so } = tangents(p.keys, i);
+      for (const [tg, show] of [[si, i > 0], [so, i < p.keys.length - 1]] as const) {
+        if (!show) continue;
+        const [hx, hy] = sc(k.v.map((x, d) => x + (tg[d] ?? 0)));
+        g.strokeStyle = "#ffd84a";
+        g.beginPath();
+        g.moveTo(kx, ky);
+        g.lineTo(hx, hy);
+        g.stroke();
+        g.fillStyle = "#ffd84a";
+        g.beginPath();
+        g.arc(hx, hy, 3, 0, Math.PI * 2);
+        g.fill();
+      }
+    }
+    g.fillStyle = on ? "#ffd84a" : "#1b1d21";
+    g.strokeStyle = on ? "#ffd84a" : l.label ?? ACCENT;
+    g.fillRect(kx - 3.5, ky - 3.5, 7, 7);
+    g.strokeRect(kx - 3.5, ky - 3.5, 7, 7);
+  });
+  g.restore();
+}
+
+/** A key or a tangent handle of a selected layer's motion path under a screen point. */
+function motionHit(c: Comp, l: Layer, sx: number, sy: number): Hit | null {
+  const mo = motionOf(c, l);
+  if (!mo) return null;
+  const { p, pm } = mo;
+  const sc = (v: number[]) => toScreen(...apply(pm, v[0] ?? 0, v[1] ?? 0));
+  for (let i = 0; i < p.keys.length; i++) {
+    const k = p.keys[i];
+    if (!posKeySel(l, k.id)) continue;
+    const { si, so } = tangents(p.keys, i);
+    for (const [tg, o, show] of [[si, 2, i > 0], [so, 4, i < p.keys.length - 1]] as const) {
+      if (!show) continue;
+      const [hx, hy] = sc(k.v.map((x, d) => x + (tg[d] ?? 0)));
+      if (Math.hypot(hx - sx, hy - sy) < 6) return { kind: "pathTan", layer: l, i, o };
+    }
+  }
+  for (let i = 0; i < p.keys.length; i++) {
+    const [kx, ky] = sc(p.keys[i].v);
+    if (Math.abs(kx - sx) < 6 && Math.abs(ky - sy) < 6) return { kind: "pathKey", layer: l, i };
+  }
+  return null;
+}
+
+/** Drags a motion path key (its position value) or one of its tangents (Alt: that side alone, a corner; else both
+ * sides stay in line). */
+function motionDrag(e: PointerEvent, c: Comp, hit: Hit, x0: number, y0: number) {
+  const mo = motionOf(c, hit.layer);
+  if (!mo) return;
+  const { p, pm } = mo;
+  const inv = invert(pm) ?? { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const k = p.keys[hit.i];
+  const l = hit.layer;
+  if (hit.kind === "pathKey") {
+    if (e.shiftKey) M.selKeys = posKeySel(l, k.id) ? M.selKeys.filter((r) => r.key !== k.id) : [...M.selKeys, { layer: l.id, prop: "xf:position", key: k.id }];
+    else if (!posKeySel(l, k.id)) M.selKeys = [{ layer: l.id, prop: "xf:position", key: k.id }];
+    changed("doc");
+  }
+  const before = snap();
+  const v0 = k.v.slice();
+  const tg0 = tangents(p.keys, hit.i);
+  let moved = false;
+  startDrag(
+    e,
+    (_ev, x, y) => {
+      const dx = x - x0,
+        dy = y - y0;
+      if (!moved && Math.hypot(dx, dy) * view.s < 2) return;
+      moved = true;
+      const ddx = inv.a * dx + inv.c * dy,
+        ddy = inv.b * dx + inv.d * dy;
+      if (hit.kind === "pathKey") {
+        k.v = v0.slice();
+        k.v[0] = v0[0] + ddx;
+        k.v[1] = v0[1] + ddy;
+      } else {
+        const side = hit.o === 2 ? "si" : "so";
+        const other = side === "si" ? "so" : "si";
+        const base = tg0[side];
+        const nt = base.slice();
+        nt[0] = (base[0] ?? 0) + ddx;
+        nt[1] = (base[1] ?? 0) + ddy;
+        k[side] = nt;
+        if (_ev.altKey) k[other] = tg0[other].slice();
+        else {
+          // keep the other handle on the same line, at its own length
+          const ol = Math.hypot(tg0[other][0] ?? 0, tg0[other][1] ?? 0);
+          const nl = Math.hypot(nt[0], nt[1]) || 1;
+          const o = tg0[other].slice();
+          o[0] = (-nt[0] / nl) * ol;
+          o[1] = (-nt[1] / nl) * ol;
+          k[other] = o;
+        }
+      }
+      changed("doc");
+    },
+    () => (moved ? commit(before) : (setTime(l.start + k.t), changed("doc"))),
+  );
 }
 
 function traceScreen(m: M2, p: PathData, closed: boolean) {
@@ -474,7 +621,7 @@ function hover(e: PointerEvent) {
 }
 
 interface Hit {
-  kind: "scale" | "rotate" | "anchor" | "vertex" | "handle";
+  kind: "scale" | "rotate" | "anchor" | "vertex" | "handle" | "pathKey" | "pathTan";
   layer: Layer;
   i: number;
   o?: 2 | 4;
@@ -501,6 +648,8 @@ function handleAt(c: Comp, sx: number, sy: number): Hit | null {
       }
       continue;
     }
+    const mh = motionHit(c, l, sx, sy);
+    if (mh) return mh;
     const x = xfAt(l, M.time, naturalOf(c, l), c);
     const [ax, ay] = toScreen(...apply(m, x.anchor[0], x.anchor[1]));
     if (Math.hypot(ax - sx, ay - sy) < 7) return { kind: "anchor", layer: l, i: -1 };
@@ -581,6 +730,7 @@ function selectDown(e: PointerEvent, c: Comp, sx: number, sy: number, x: number,
   if (hit) {
     if (hit.layer.locked) return;
     if (hit.kind === "vertex" || hit.kind === "handle") return vertexDrag(e, c, hit, x, y);
+    if (hit.kind === "pathKey" || hit.kind === "pathTan") return motionDrag(e, c, hit, x, y);
     if (hit.kind === "anchor") return anchorDrag(e, c, hit.layer);
     if (hit.kind === "scale") return scaleDrag(e, c, hit.layer, hit.i);
     if (hit.kind === "rotate") return rotateDrag(e, c, hit.layer, x, y);
