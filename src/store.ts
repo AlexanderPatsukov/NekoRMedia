@@ -68,8 +68,9 @@ let redoStack: string[] = [];
 const histories = new Map<string, { undo: string[]; redo: string[] }>();
 const LIMIT = 300;
 
+/** The project as an undo step. The Graphics tab's compositions are left out: they keep a history of their own. */
 export function snapshot(): string {
-  return JSON.stringify(S.project);
+  return JSON.stringify(S.project, (k, v) => (k === "comps" ? undefined : v));
 }
 
 /** Records `before` as an undo step if the project changed since. */
@@ -91,7 +92,9 @@ export function edit(fn: () => void) {
 }
 
 function restore(json: string) {
+  const comps = S.project.comps;
   S.project = JSON.parse(json);
+  if (comps) S.project.comps = comps;
   if (S.mode === "thumb" && S.root?.thumbs) S.root.thumbs[S.thumbIdx] = S.project;
   const ids = new Set(S.project.clips.map((c) => c.id));
   for (const id of [...S.selClips]) if (!ids.has(id)) S.selClips.delete(id);

@@ -96,7 +96,8 @@ pub struct Clip {
     pub fade_in: f64,
     #[serde(default)]
     pub fade_out: f64,
-    /// layer blend mode (normal, multiply, screen, overlay, softLight, add, darken, lighten)
+    /// layer blend mode (normal, multiply, screen, overlay, softLight, add, darken, lighten, colorDodge, colorBurn,
+    /// hardLight, linearBurn, linearLight, difference, exclusion, subtract, divide)
     #[serde(default)]
     pub blend: Option<String>,
     /// nest clips: the sub-sequence in `Project::sequences` (`in` is in sub-sequence seconds)

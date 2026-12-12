@@ -1,5 +1,6 @@
 // Project model. Serialised as-is to .nekov files and sent to the Rust exporter
 // (see src-tauri/src/model.rs, which must stay in sync).
+import type { Comp } from "./motion/model";
 
 export type Interp = "linear" | "ease" | "easeIn" | "easeOut" | "hold";
 
@@ -82,6 +83,8 @@ export interface Clip {
   blend?: string;
   /** nest clips: id of the sub-sequence in Project.sequences; `in` is in sub-sequence seconds */
   seqId?: string;
+  /** a rendered composition of the Graphics tab (Project.comps); its picture is updated when the composition is */
+  compId?: string;
 }
 
 export interface Effect {
@@ -186,6 +189,9 @@ export interface Project {
   thumbs?: Project[];
   /** nested sequences referenced by nest clips (flat: nests inside nests are listed here too) */
   sequences?: NestedSequence[];
+  /** the Graphics tab's compositions (motion/model.ts); kept out of the timeline's undo history, which they have
+   * their own of */
+  comps?: Comp[];
 }
 
 /** Nesting deeper than this is not rendered (also stops a sequence that contains itself). */
