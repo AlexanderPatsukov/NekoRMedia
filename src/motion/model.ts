@@ -1,0 +1,520 @@
+// The Graphics tab's documents: compositions made of layers, as in After Effects. A composition lives in the video
+// project (Project.comps) and goes onto the timeline as a rendered clip that follows it. Everything here is plain data
+// and arithmetic (no DOM): layer timing, transforms with parenting, masks and shapes as bezier paths.
+//
+// Coordinates: a layer's own pixels ("natural" space, origin top-left); the composition's pixels; a layer's matrix
+// takes the first to the second. Layers are listed top first, like the Timeline panel shows them.
+import { evalProp } from "../keyframes";
+import type { Effect, Prop, TextStyle } from "../model";
+import { defaultText, uid } from "../model";
+
+export type LayerKind = "footage" | "solid" | "text" | "shape" | "null" | "adjust" | "comp";
+export type TrackMatte = "alpha" | "alphaInv" | "luma" | "lumaInv";
+export type MaskMode = "add" | "subtract" | "intersect" | "difference" | "none";
+export type ShapeType = "rect" | "ellipse" | "star" | "polygon" | "path";
+export type XfName = "anchor" | "position" | "scale" | "rotation" | "opacity";
+
+/**
+ * A bezier path as one flat list (so it keyframes like any other value): six numbers a vertex, x, y, then the in and
+ * out handles relative to the vertex. Two paths with the same number of vertices blend point by point.
+ */
+export type PathData = number[];
+
+export interface Mask {
+  id: string;
+  name: string;
+  mode: MaskMode;
+  inverted: boolean;
+  /** the outline in the layer's own pixels (PathData) */
+  path: Prop;
+  /** softness of the edge, px */
+  feather: Prop;
+  /** % */
+  opacity: Prop;
+  /** px: grows (or with a negative value shrinks) the outline */
+  expansion: Prop;
+  /** the outline's colour in the viewer */
+  color: string;
+}
+
+export interface ShapeItem {
+  id: string;
+  name: string;
+  type: ShapeType;
+  on: boolean;
+  /** path shapes: the outline is closed */
+  closed?: boolean;
+  fill: boolean;
+  stroke: boolean;
+  join?: CanvasLineJoin;
+  cap?: CanvasLineCap;
+  /** size, position, roundness, points, inner/outer radius, rotation, path; fillColor, fillOpacity, strokeColor,
+   * strokeWidth, strokeOpacity (see SHAPE_PARAMS) */
+  params: Record<string, Prop>;
+}
+
+export interface Layer {
+  id: string;
+  name: string;
+  kind: LayerKind;
+  /** composition seconds where the layer begins */
+  start: number;
+  /** seconds the layer lasts */
+  dur: number;
+  /** footage and nested compositions: source seconds at the layer's first frame */
+  in: number;
+  /** footage and nested compositions: playback speed */
+  speed: number;
+  props: Partial<Record<XfName, Prop>>;
+  /** effects, applied top to bottom (the video editor's set) */
+  fx: Effect[];
+  masks?: Mask[];
+  shapes?: ShapeItem[];
+  text?: TextStyle;
+  /** solids */
+  color?: string;
+  /** solids: size in pixels (absent: the composition's) */
+  size?: [number, number];
+  /** footage: an item of the video project's media */
+  mediaId?: string;
+  /** nested compositions */
+  compId?: string;
+  /** a layer this one follows (moves, turns and scales with it) */
+  parent?: string;
+  /** uses the layer right above it as a track matte (that layer is then not drawn itself) */
+  matte?: TrackMatte;
+  blend?: string;
+  hidden?: boolean;
+  solo?: boolean;
+  locked?: boolean;
+  /** the label colour in the Timeline */
+  label?: string;
+}
+
+export interface Comp {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  fps: number;
+  /** seconds */
+  dur: number;
+  bg: string;
+  /** rendered for the timeline without the background colour (see-through) */
+  transparent?: boolean;
+  /** top first */
+  layers: Layer[];
+  /** the timeline clip that shows this composition; `on`: rendered again by itself after changes */
+  live?: { on: boolean; clipId: string | null };
+}
+
+/** How deep compositions may nest (also stops a composition that contains itself). */
+export const MAX_DEPTH = 8;
+
+export const LABELS = ["#b53838", "#e4d84c", "#a9cbc7", "#e5bcc9", "#a9a9ca", "#e7c19e", "#b3c7b3", "#677de0", "#4aa44c", "#8e2c9a", "#e8920d", "#7f452a"];
+
+export const prop = (v: number[]): Prop => ({ v: v.slice(), anim: false, keys: [] });
+
+// ------------------------------------------------------------ documents
+
+export function newComp(name: string, w = 1920, h = 1080, fps = 30, dur = 10): Comp {
+  return { id: uid("cp"), name, width: w, height: h, fps, dur, bg: "#000000", layers: [] };
+}
+
+function baseLayer(kind: LayerKind, name: string, c: Comp, at: number): Layer {
+  return { id: uid("ly"), name, kind, start: Math.max(0, at), dur: Math.max(1 / c.fps, c.dur - Math.max(0, at)), in: 0, speed: 1, props: {}, fx: [] };
+}
+
+export function solidLayer(c: Comp, at: number, color = "#2d8ceb", name = "Solid"): Layer {
+  return { ...baseLayer("solid", name, c, at), color };
+}
+export function nullLayer(c: Comp, at: number, name = "Null"): Layer {
+  return baseLayer("null", name, c, at);
+}
+export function adjustLayer(c: Comp, at: number, name = "Adjustment"): Layer {
+  return baseLayer("adjust", name, c, at);
+}
+export function textLayer(c: Comp, at: number, content: string): Layer {
+  const text = defaultText(content);
+  text.size = Math.round(c.height / 9);
+  return { ...baseLayer("text", content.split("\n")[0].slice(0, 30) || "Text", c, at), text };
+}
+export function shapeLayer(c: Comp, at: number, name = "Shape"): Layer {
+  return { ...baseLayer("shape", name, c, at), shapes: [] };
+}
+export function footageLayer(c: Comp, at: number, mediaId: string, name: string, dur: number | null): Layer {
+  const l = { ...baseLayer("footage", name, c, at), mediaId };
+  if (dur !== null && dur > 0) l.dur = dur;
+  return l;
+}
+export function compLayer(c: Comp, at: number, sub: Comp): Layer {
+  return { ...baseLayer("comp", sub.name, c, at), compId: sub.id, dur: sub.dur };
+}
+
+export function newMask(path: PathData, n: number): Mask {
+  return {
+    id: uid("mk"),
+    name: `Mask ${n}`,
+    mode: "add",
+    inverted: false,
+    path: prop(path),
+    feather: prop([0]),
+    opacity: prop([100]),
+    expansion: prop([0]),
+    color: ["#e4d84c", "#4ea0f0", "#e5534b", "#5fbf7f", "#c97a9a"][(n - 1) % 5],
+  };
+}
+
+/** A new shape with a fill (and for a path, a stroke), centred on `at` (layer pixels). */
+export function newShape(type: ShapeType, at: [number, number], n: number, extra: Record<string, number[]> = {}): ShapeItem {
+  const params: Record<string, Prop> = {};
+  for (const d of SHAPE_PARAMS[type]) params[d.key] = prop(extra[d.key] ?? d.def);
+  for (const d of PAINT_PARAMS) params[d.key] = prop(extra[d.key] ?? d.def);
+  if (params.position) params.position = prop(extra.position ?? at);
+  const names: Record<ShapeType, string> = { rect: "Rectangle", ellipse: "Ellipse", star: "Star", polygon: "Polygon", path: "Path" };
+  return { id: uid("sh"), name: `${names[type]} ${n}`, type, on: true, fill: type !== "path", stroke: type === "path", closed: type === "path" ? false : undefined, join: "round", cap: "round", params };
+}
+
+export interface NumDef {
+  key: string;
+  label: string;
+  labelRu: string;
+  def: number[];
+  min?: number;
+  max?: number;
+  step: number;
+  unit?: string;
+  decimals?: number;
+  kind?: "num" | "color" | "path";
+}
+const N = (key: string, label: string, labelRu: string, def: number[], step: number, min?: number, max?: number, unit = "", decimals = 0, kind: NumDef["kind"] = "num"): NumDef => ({ key, label, labelRu, def, step, min, max, unit, decimals, kind });
+
+export const SHAPE_PARAMS: Record<ShapeType, NumDef[]> = {
+  rect: [N("size", "Size", "Размер", [400, 300], 1, 0), N("position", "Position", "Положение", [0, 0], 1), N("roundness", "Roundness", "Скругление", [0], 0.5, 0, undefined, " px", 1)],
+  ellipse: [N("size", "Size", "Размер", [300, 300], 1, 0), N("position", "Position", "Положение", [0, 0], 1)],
+  star: [
+    N("position", "Position", "Положение", [0, 0], 1),
+    N("points", "Points", "Лучей", [5], 0.1, 3, 100, "", 1),
+    N("outer", "Outer radius", "Внешний радиус", [200], 1, 0, undefined, " px", 1),
+    N("inner", "Inner radius", "Внутренний радиус", [90], 1, 0, undefined, " px", 1),
+    N("rotation", "Rotation", "Поворот", [0], 0.5, undefined, undefined, "°", 1),
+  ],
+  polygon: [
+    N("position", "Position", "Положение", [0, 0], 1),
+    N("points", "Sides", "Сторон", [6], 0.1, 3, 100, "", 1),
+    N("outer", "Radius", "Радиус", [200], 1, 0, undefined, " px", 1),
+    N("rotation", "Rotation", "Поворот", [0], 0.5, undefined, undefined, "°", 1),
+  ],
+  path: [N("path", "Path", "Контур", [], 1, undefined, undefined, "", 0, "path")],
+};
+
+export const PAINT_PARAMS: NumDef[] = [
+  N("fillColor", "Fill color", "Цвет заливки", [45, 140, 235], 1, 0, 255, "", 0, "color"),
+  N("fillOpacity", "Fill opacity", "Непрозрачность заливки", [100], 0.5, 0, 100, "%", 1),
+  N("strokeColor", "Stroke color", "Цвет обводки", [255, 255, 255], 1, 0, 255, "", 0, "color"),
+  N("strokeWidth", "Stroke width", "Толщина обводки", [8], 0.5, 0, 1000, " px", 1),
+  N("strokeOpacity", "Stroke opacity", "Непрозрачность обводки", [100], 0.5, 0, 100, "%", 1),
+  // trims the outline to a part of its length, for lines that draw themselves (AE's Trim Paths)
+  N("trimStart", "Trim start", "Обрезка: начало", [0], 0.5, 0, 100, "%", 1),
+  N("trimEnd", "Trim end", "Обрезка: конец", [100], 0.5, 0, 100, "%", 1),
+];
+
+export const XF_DEFS: Record<XfName, NumDef> = {
+  anchor: N("anchor", "Anchor point", "Опорная точка", [0, 0], 1, undefined, undefined, "", 1),
+  position: N("position", "Position", "Положение", [0, 0], 1, undefined, undefined, "", 1),
+  scale: N("scale", "Scale", "Масштаб", [100, 100], 0.5, undefined, undefined, "%", 1),
+  rotation: N("rotation", "Rotation", "Поворот", [0], 0.5, undefined, undefined, "°", 1),
+  opacity: N("opacity", "Opacity", "Непрозрачность", [100], 0.5, 0, 100, "%", 1),
+};
+export const XF_ORDER: XfName[] = ["anchor", "position", "scale", "rotation", "opacity"];
+
+// ------------------------------------------------------------ time
+
+/** Layer seconds at composition time `t` (keyframes are kept in these, so they move with the layer). */
+export const layerLocal = (l: Layer, t: number) => t - l.start;
+/** Source seconds of footage or a nested composition at composition time `t`. */
+export const sourceTime = (l: Layer, t: number) => l.in + (t - l.start) * (l.speed || 1);
+export const layerEnd = (l: Layer) => l.start + l.dur;
+export const layerOn = (l: Layer, t: number) => t >= l.start - 1e-9 && t < layerEnd(l) - 1e-9;
+
+export const evalAt = (p: Prop | undefined, local: number, def: number[]): number[] => (p ? evalProp(p, local) : def);
+
+// ------------------------------------------------------------ transforms
+
+/** natural px -> composition px: x' = a x + c y + e, y' = b x + d y + f (the same shape as Mat in gl.ts) */
+export interface M2 {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+  e: number;
+  f: number;
+}
+export const IDENT: M2 = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
+/** p ∘ q: q first, then p */
+export function mul(p: M2, q: M2): M2 {
+  return {
+    a: p.a * q.a + p.c * q.b,
+    b: p.b * q.a + p.d * q.b,
+    c: p.a * q.c + p.c * q.d,
+    d: p.b * q.c + p.d * q.d,
+    e: p.a * q.e + p.c * q.f + p.e,
+    f: p.b * q.e + p.d * q.f + p.f,
+  };
+}
+export function invert(m: M2): M2 | null {
+  const det = m.a * m.d - m.b * m.c;
+  if (Math.abs(det) < 1e-12) return null;
+  const a = m.d / det,
+    b = -m.b / det,
+    c = -m.c / det,
+    d = m.a / det;
+  return { a, b, c, d, e: -(a * m.e + c * m.f), f: -(b * m.e + d * m.f) };
+}
+export const apply = (m: M2, x: number, y: number): [number, number] => [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f];
+
+/** The values a layer's transform has at composition time `t`, with its defaults filled in. */
+export function xfAt(l: Layer, t: number, nat: [number, number], c: Comp) {
+  const k = layerLocal(l, t);
+  const anchor = evalAt(l.props.anchor, k, [nat[0] / 2, nat[1] / 2]);
+  const position = evalAt(l.props.position, k, l.parent ? [0, 0] : [c.width / 2, c.height / 2]);
+  const scale = evalAt(l.props.scale, k, [100, 100]);
+  const rotation = evalAt(l.props.rotation, k, [0])[0];
+  const opacity = evalAt(l.props.opacity, k, [100])[0];
+  return { anchor, position, scale, rotation, opacity: Math.min(1, Math.max(0, opacity / 100)) };
+}
+
+/** The default value of a transform property (what a layer shows before it has one). */
+export function xfDefault(l: Layer, name: XfName, nat: [number, number], c: Comp): number[] {
+  if (name === "anchor") return [nat[0] / 2, nat[1] / 2];
+  if (name === "position") return l.parent ? [0, 0] : [c.width / 2, c.height / 2];
+  return XF_DEFS[name].def.slice();
+}
+
+/** position ∘ rotation ∘ scale ∘ (−anchor) */
+export function localMatrix(anchor: number[], position: number[], scale: number[], rotation: number): M2 {
+  const r = (rotation * Math.PI) / 180;
+  const co = Math.cos(r),
+    si = Math.sin(r);
+  const sx = scale[0] / 100,
+    sy = (scale[1] ?? scale[0]) / 100;
+  const a = co * sx,
+    b = si * sx,
+    c = -si * sy,
+    d = co * sy;
+  return { a, b, c, d, e: position[0] - (a * anchor[0] + c * anchor[1]), f: position[1] - (b * anchor[0] + d * anchor[1]) };
+}
+
+/** Breaks a matrix back into position, scale and rotation around `anchor` (no shear). */
+export function decompose(m: M2, anchor: number[]): { position: number[]; scale: number[]; rotation: number } {
+  const sx = Math.hypot(m.a, m.b);
+  const rot = Math.atan2(m.b, m.a);
+  const det = m.a * m.d - m.b * m.c;
+  const sy = sx > 1e-12 ? det / sx : Math.hypot(m.c, m.d);
+  const [px, py] = apply(m, anchor[0], anchor[1]);
+  return { position: [px, py], scale: [sx * 100, sy * 100], rotation: (rot * 180) / Math.PI };
+}
+
+/**
+ * A layer's matrix to composition pixels at time `t`, through its parents. `natOf` gives a layer's natural size.
+ * Opacity is not inherited (as in After Effects).
+ */
+export function worldMatrix(c: Comp, l: Layer, t: number, natOf: (l: Layer) => [number, number], seen: string[] = []): M2 {
+  const x = xfAt(l, t, natOf(l), c);
+  let m = localMatrix(x.anchor, x.position, x.scale, x.rotation);
+  const p = l.parent && !seen.includes(l.id) ? c.layers.find((q) => q.id === l.parent) : undefined;
+  if (p) m = mul(worldMatrix(c, p, t, natOf, [...seen, l.id]), m);
+  return m;
+}
+
+/** Whether `l` (or a layer it follows) is `id`: picking it as a parent would make a loop. */
+export function wouldLoop(c: Comp, l: Layer, id: string): boolean {
+  let cur: Layer | undefined = c.layers.find((q) => q.id === id);
+  for (let i = 0; cur && i < 64; i++) {
+    if (cur.id === l.id) return true;
+    cur = cur.parent ? c.layers.find((q) => q.id === cur!.parent) : undefined;
+  }
+  return false;
+}
+
+// ------------------------------------------------------------ paths
+
+export const vtxCount = (p: PathData) => Math.floor(p.length / 6);
+
+/** A closed rectangle path centred on (cx, cy). */
+export function rectPath(cx: number, cy: number, w: number, h: number): PathData {
+  const x0 = cx - w / 2,
+    y0 = cy - h / 2,
+    x1 = cx + w / 2,
+    y1 = cy + h / 2;
+  return [x0, y0, 0, 0, 0, 0, x1, y0, 0, 0, 0, 0, x1, y1, 0, 0, 0, 0, x0, y1, 0, 0, 0, 0];
+}
+
+const KAPPA = 0.5522847498;
+/** A closed ellipse path (four vertices with handles) centred on (cx, cy). */
+export function ellipsePath(cx: number, cy: number, w: number, h: number): PathData {
+  const rx = w / 2,
+    ry = h / 2,
+    kx = rx * KAPPA,
+    ky = ry * KAPPA;
+  return [cx, cy - ry, -kx, 0, kx, 0, cx + rx, cy, 0, -ky, 0, ky, cx, cy + ry, kx, 0, -kx, 0, cx - rx, cy, 0, ky, 0, -ky];
+}
+
+/** A star (or with `inner` < 0 a regular polygon) as straight segments. */
+export function starPath(cx: number, cy: number, points: number, outer: number, inner: number, rotation: number): PathData {
+  const n = Math.max(3, Math.round(points));
+  const poly = inner < 0;
+  const out: number[] = [];
+  const steps = poly ? n : n * 2;
+  for (let i = 0; i < steps; i++) {
+    const r = poly || i % 2 === 0 ? outer : inner;
+    const a = ((rotation - 90) * Math.PI) / 180 + (i * 2 * Math.PI) / steps;
+    out.push(cx + r * Math.cos(a), cy + r * Math.sin(a), 0, 0, 0, 0);
+  }
+  return out;
+}
+
+/** Traces a path into a 2D context (moveTo / bezierCurveTo), scaled by `k`. */
+export function tracePath(g: CanvasRenderingContext2D | Path2D, p: PathData, closed: boolean, k = 1) {
+  const n = vtxCount(p);
+  if (n === 0) return;
+  g.moveTo(p[0] * k, p[1] * k);
+  const seg = (i: number, j: number) => {
+    const a = i * 6,
+      b = j * 6;
+    g.bezierCurveTo((p[a] + p[a + 4]) * k, (p[a + 1] + p[a + 5]) * k, (p[b] + p[b + 2]) * k, (p[b + 1] + p[b + 3]) * k, p[b] * k, p[b + 1] * k);
+  };
+  for (let i = 0; i + 1 < n; i++) seg(i, i + 1);
+  if (closed && n > 1) {
+    seg(n - 1, 0);
+    g.closePath();
+  }
+}
+
+/** Points along a path (each bezier cut into `per` pieces), for hit tests and trimming. */
+export function flatten(p: PathData, closed: boolean, per = 16): [number, number][] {
+  const n = vtxCount(p);
+  const out: [number, number][] = [];
+  if (n === 0) return out;
+  out.push([p[0], p[1]]);
+  const seg = (i: number, j: number) => {
+    const a = i * 6,
+      b = j * 6;
+    const x0 = p[a],
+      y0 = p[a + 1],
+      x1 = p[a] + p[a + 4],
+      y1 = p[a + 1] + p[a + 5],
+      x2 = p[b] + p[b + 2],
+      y2 = p[b + 1] + p[b + 3],
+      x3 = p[b],
+      y3 = p[b + 1];
+    for (let s = 1; s <= per; s++) {
+      const u = s / per,
+        v = 1 - u;
+      out.push([v * v * v * x0 + 3 * v * v * u * x1 + 3 * v * u * u * x2 + u * u * u * x3, v * v * v * y0 + 3 * v * v * u * y1 + 3 * v * u * u * y2 + u * u * u * y3]);
+    }
+  };
+  for (let i = 0; i + 1 < n; i++) seg(i, i + 1);
+  if (closed && n > 1) seg(n - 1, 0);
+  return out;
+}
+
+/** The part of a polyline from `a` to `b` (0..1 of its length). */
+export function trimPolyline(pts: [number, number][], a: number, b: number): [number, number][] {
+  if (pts.length < 2) return pts;
+  const lo = Math.min(a, b),
+    hi = Math.max(a, b);
+  const lens = [0];
+  for (let i = 1; i < pts.length; i++) lens.push(lens[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const total = lens[lens.length - 1];
+  if (total <= 0) return [];
+  const at = (d: number): [number, number] => {
+    let i = 1;
+    while (i < lens.length - 1 && lens[i] < d) i++;
+    const u = (d - lens[i - 1]) / Math.max(1e-9, lens[i] - lens[i - 1]);
+    return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * u, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * u];
+  };
+  const d0 = lo * total,
+    d1 = hi * total;
+  const out: [number, number][] = [at(d0)];
+  for (let i = 1; i < pts.length - 1; i++) if (lens[i] > d0 && lens[i] < d1) out.push(pts[i]);
+  out.push(at(d1));
+  return out;
+}
+
+/** The outline of a shape item from its values at one moment (layer pixels). */
+export function shapePath(s: ShapeItem, v: Record<string, number[]>): { path: PathData; closed: boolean } {
+  const pos = v.position ?? [0, 0];
+  switch (s.type) {
+    case "rect":
+      return { path: rectPath(pos[0], pos[1], v.size[0], v.size[1]), closed: true };
+    case "ellipse":
+      return { path: ellipsePath(pos[0], pos[1], v.size[0], v.size[1]), closed: true };
+    case "star":
+      return { path: starPath(pos[0], pos[1], v.points[0], v.outer[0], Math.max(0, v.inner[0]), v.rotation[0]), closed: true };
+    case "polygon":
+      return { path: starPath(pos[0], pos[1], v.points[0], v.outer[0], -1, v.rotation[0]), closed: true };
+    case "path":
+      return { path: v.path ?? [], closed: !!s.closed };
+  }
+}
+
+/** A shape item's values at layer seconds `k`. */
+export function shapeValues(s: ShapeItem, k: number): Record<string, number[]> {
+  const v: Record<string, number[]> = {};
+  for (const [key, p] of Object.entries(s.params)) v[key] = evalProp(p, k);
+  return v;
+}
+
+/** The bounding box of a path (vertices and handles). */
+export function pathBounds(p: PathData): [number, number, number, number] | null {
+  const n = vtxCount(p);
+  if (!n) return null;
+  let x0 = Infinity,
+    y0 = Infinity,
+    x1 = -Infinity,
+    y1 = -Infinity;
+  for (const [x, y] of flatten(p, true, 8)) {
+    x0 = Math.min(x0, x);
+    y0 = Math.min(y0, y);
+    x1 = Math.max(x1, x);
+    y1 = Math.max(y1, y);
+  }
+  return [x0, y0, x1, y1];
+}
+
+/** Moves every vertex of a path (handles are relative and stay). */
+export function movePath(p: PathData, dx: number, dy: number): PathData {
+  const out = p.slice();
+  for (let i = 0; i + 5 < out.length; i += 6) {
+    out[i] += dx;
+    out[i + 1] += dy;
+  }
+  return out;
+}
+
+/** Distance from a point to a polyline. */
+export function distToPolyline(pts: [number, number][], x: number, y: number): number {
+  let best = Infinity;
+  for (let i = 1; i < pts.length; i++) {
+    const [ax, ay] = pts[i - 1],
+      [bx, by] = pts[i];
+    const dx = bx - ax,
+      dy = by - ay;
+    const u = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / Math.max(1e-9, dx * dx + dy * dy)));
+    best = Math.min(best, Math.hypot(ax + dx * u - x, ay + dy * u - y));
+  }
+  return best;
+}
+
+/** Whether a point is inside a closed polygon (even–odd). */
+export function insidePolygon(pts: [number, number][], x: number, y: number): boolean {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i],
+      [xj, yj] = pts[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}

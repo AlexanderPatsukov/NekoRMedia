@@ -1,0 +1,164 @@
+// Value controls shared by the Graphics tab's timeline and panel: a property's stopwatch, its key diamond and its
+// value (scrubbable numbers, a colour, a switch). Each control reads the value at the current time and writes it the
+// After Effects way: with the stopwatch on, into a key at the current time.
+import { fxDef, type ParamDef } from "../fx";
+import { getLang, t } from "../i18n";
+import { evalProp } from "../keyframes";
+import { h, icon, scrub } from "../ui";
+import { addOrRemoveKey, ensure, keyAt, propOf, setValue, toggleAnim } from "./keys";
+import { PAINT_PARAMS, SHAPE_PARAMS, XF_DEFS, layerLocal, xfDefault, type Comp, type Layer, type NumDef, type XfName } from "./model";
+import { naturalOf } from "./render";
+import { M, changed, commit, edit, snap } from "./state";
+
+/** A drag on a value is under way: the panels update their values in place instead of being built again. */
+let busy = 0;
+export const isBusy = () => busy > 0;
+
+export type Def = NumDef | ParamDef;
+export const defLabel = (d: Def) => (getLang() === "ru" ? d.labelRu : d.label);
+
+/** What a property path is: its definition (range, step, unit) and its default value. */
+export function defOf(c: Comp, l: Layer, path: string): { def: Def; value: number[] } | null {
+  const [kind, id, key] = path.split(":");
+  if (kind === "xf") {
+    const d = XF_DEFS[id as XfName];
+    return { def: d, value: xfDefault(l, id as XfName, naturalOf(c, l), c) };
+  }
+  if (kind === "fx") {
+    const e = l.fx.find((x) => x.id === id);
+    const d = e ? fxDef(e.type)?.params.find((p) => p.key === key) : undefined;
+    return d ? { def: d, value: d.def } : null;
+  }
+  if (kind === "mask") {
+    const MASK: Record<string, NumDef> = {
+      path: { key: "path", label: "Mask path", labelRu: "Контур маски", def: [], step: 1, kind: "path" },
+      feather: { key: "feather", label: "Mask feather", labelRu: "Растушёвка", def: [0], step: 0.5, min: 0, max: 2000, unit: " px", decimals: 1 },
+      opacity: { key: "opacity", label: "Mask opacity", labelRu: "Непрозрачность маски", def: [100], step: 0.5, min: 0, max: 100, unit: "%", decimals: 1 },
+      expansion: { key: "expansion", label: "Mask expansion", labelRu: "Расширение маски", def: [0], step: 0.5, min: -2000, max: 2000, unit: " px", decimals: 1 },
+    };
+    return MASK[key] ? { def: MASK[key], value: MASK[key].def } : null;
+  }
+  if (kind === "shape") {
+    const s = l.shapes?.find((x) => x.id === id);
+    const d = s ? [...SHAPE_PARAMS[s.type], ...PAINT_PARAMS].find((p) => p.key === key) : undefined;
+    return d ? { def: d, value: d.def } : null;
+  }
+  return null;
+}
+
+/** The value of a property at the current time. */
+export function currentValue(c: Comp, l: Layer, path: string): number[] {
+  const p = propOf(l, path);
+  if (p) return evalProp(p, layerLocal(l, M.time));
+  return defOf(c, l, path)?.value ?? [0];
+}
+
+/** Writes a value at the current time (one step of a drag: the caller records the undo step). */
+export function writeValue(c: Comp, l: Layer, path: string, v: number[]) {
+  const p = ensure(l, path, currentValue(c, l, path));
+  if (p) setValue(c, l, p, v, M.time);
+}
+
+const toHex = (v: number[]) => "#" + v.slice(0, 3).map((x) => Math.round(Math.max(0, Math.min(255, x))).toString(16).padStart(2, "0")).join("");
+const fromHex = (s: string) => [1, 3, 5].map((i) => parseInt(s.slice(i, i + 2), 16) || 0);
+
+export interface ValueEl {
+  el: HTMLElement;
+  refresh: () => void;
+}
+
+/** The value editor of a property: one scrubbable number a dimension, a colour, or a switch. */
+export function valueEditor(c: Comp, l: Layer, path: string): ValueEl {
+  const info = defOf(c, l, path);
+  if (!info) return { el: h("span"), refresh: () => {} };
+  const d = info.def;
+  const kind = d.kind ?? "num";
+  if (kind === "path") return { el: h("span", { class: "mo-dim" }, t("mo.pathValue")), refresh: () => {} };
+  if (kind === "color") {
+    const inp = h("input", { type: "color", class: "mo-color" }) as HTMLInputElement;
+    let before = "";
+    inp.addEventListener("focus", () => (before = snap()));
+    inp.addEventListener("input", () => {
+      if (!before) before = snap();
+      busy++;
+      writeValue(c, l, path, fromHex(inp.value));
+      busy--;
+      changed("doc");
+    });
+    inp.addEventListener("change", () => {
+      if (before) commit(before);
+      before = "";
+      changed("doc");
+    });
+    const refresh = () => (inp.value = toHex(currentValue(c, l, path)));
+    refresh();
+    return { el: inp, refresh };
+  }
+  if (kind === "bool") {
+    const cb = h("input", { type: "checkbox" }) as HTMLInputElement;
+    cb.addEventListener("change", () => edit(() => writeValue(c, l, path, [cb.checked ? 1 : 0])));
+    const refresh = () => (cb.checked = (currentValue(c, l, path)[0] ?? 0) > 0.5);
+    refresh();
+    return { el: cb, refresh };
+  }
+  const cur = currentValue(c, l, path);
+  const dims = Math.max(1, cur.length);
+  let before = "";
+  const scrubs = Array.from({ length: dims }, (_, i) =>
+    scrub({
+      value: cur[i] ?? 0,
+      step: d.step,
+      decimals: d.decimals ?? 0,
+      min: d.min,
+      max: d.max,
+      unit: d.unit,
+      onStart: () => {
+        before = snap();
+        busy++;
+      },
+      onInput: (v) => {
+        const val = currentValue(c, l, path).slice();
+        // scale keeps its proportions with Shift-free dragging of the first number when both are equal
+        val[i] = v;
+        writeValue(c, l, path, val);
+        changed("doc");
+      },
+      onEnd: () => {
+        busy = Math.max(0, busy - 1);
+        commit(before);
+        changed("doc");
+      },
+    }),
+  );
+  const refresh = () => {
+    const v = currentValue(c, l, path);
+    scrubs.forEach((s, i) => s.set(v[i] ?? 0));
+  };
+  return { el: h("span", { class: "mo-vals" }, ...scrubs), refresh };
+}
+
+/** The stopwatch (animate this property) and, while it is on, the diamond that adds or removes a key here. */
+export function keyControls(c: Comp, l: Layer, path: string): ValueEl {
+  const watch = h("button", { class: "mo-watch", title: t("mo.stopwatch") }, icon("clock", 12));
+  const diamond = h("button", { class: "mo-kbtn", title: t("mo.keyHere") }, icon("diamond", 11));
+  watch.addEventListener("click", () =>
+    edit(() => {
+      const p = ensure(l, path, currentValue(c, l, path));
+      if (p) toggleAnim(c, l, p, M.time);
+    }),
+  );
+  diamond.addEventListener("click", () =>
+    edit(() => {
+      const p = ensure(l, path, currentValue(c, l, path));
+      if (p) addOrRemoveKey(c, l, p, M.time);
+    }),
+  );
+  const refresh = () => {
+    const p = propOf(l, path);
+    watch.classList.toggle("on", !!p?.anim);
+    diamond.hidden = !p?.anim;
+    diamond.classList.toggle("on", !!(p?.anim && keyAt(p, layerLocal(l, M.time), c.fps)));
+  };
+  refresh();
+  return { el: h("span", { class: "mo-keys" }, watch, diamond), refresh };
+}

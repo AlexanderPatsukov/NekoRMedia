@@ -2,6 +2,7 @@
 import "./settingsfile";
 import { buildPaint, editImageInPaint, paintActive, paintAutosave, paintDirty, paintDrop, paintKey, restorePaint, showPaint } from "./paint/editor";
 import { active3D, autosave3D, build3D, dirty3D, drop3D, key3D, show3D } from "./scene3d/shell";
+import { buildMotion, keyMotion, motionActive, showMotion } from "./motion/shell";
 import { buildVtuber, showVtuber, vtuberActive, vtuberDrop, vtuberKey } from "./vtuber/panel";
 import { buildMusic, musicActive, musicDrop, musicKey, showMusic } from "./music/panel";
 import { buildGrab, grabActive, grabDrop, showGrab } from "./grab/panel";
@@ -122,11 +123,12 @@ const ws = h("main", { class: "workspace" }, top, splitH, pTl.el, pThumb.el);
 const dropOverlay = h("div", { class: "drop-overlay", hidden: true });
 const paintEl = buildPaint();
 const el3d = build3D();
+const moEl = buildMotion();
 const capEl = buildCapture();
 const vtEl = buildVtuber();
 const musicEl = buildMusic();
 const grabEl = buildGrab();
-app.append(topbar, ws, paintEl, el3d, capEl, vtEl, musicEl, grabEl, dropOverlay);
+app.append(topbar, ws, paintEl, el3d, moEl, capEl, vtEl, musicEl, grabEl, dropOverlay);
 
 // splitters with remembered sizes
 const sizes = (() => {
@@ -137,9 +139,9 @@ const sizes = (() => {
   }
 })();
 // workspaces: panel-size presets, like Premiere's Editing / Effects / Audio
-type WsId = "edit" | "effects" | "audio" | "thumb" | "paint" | "model3d" | "capture" | "vtuber" | "music" | "grab";
+type WsId = "edit" | "effects" | "audio" | "thumb" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab";
 /** tabs that take the whole window in place of the editing panels */
-const fullTab = (id: WsId) => id === "paint" || id === "model3d" || id === "capture" || id === "vtuber" || id === "music" || id === "grab";
+const fullTab = (id: WsId) => id === "paint" || id === "model3d" || id === "motion" || id === "capture" || id === "vtuber" || id === "music" || id === "grab";
 const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: number }> = {
   edit: { key: "ws.edit", bin: 290, fx: 460, row: 0.56 },
   effects: { key: "ws.effects", bin: 270, fx: 540, row: 0.66 },
@@ -150,6 +152,8 @@ const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: num
   paint: { key: "ws.paint", bin: 290, fx: 460, row: 0.56 },
   // modelling, animation and rendering (scene3d/editor.ts)
   model3d: { key: "ws.3d", bin: 290, fx: 460, row: 0.56 },
+  // compositions of animated layers, masks and effects, as in After Effects (motion/)
+  motion: { key: "ws.motion", bin: 290, fx: 460, row: 0.56 },
   // recording and live streaming (capture.ts)
   capture: { key: "ws.capture", bin: 290, fx: 460, row: 0.56 },
   // face, hand and body tracking driving a 3D or 2D avatar (vtuber/)
@@ -177,7 +181,7 @@ function buildWsTabs() {
           "aria-selected": id === activeWs,
           onclick: () => setWorkspace(id),
         },
-        id === "thumb" ? icon("youtube", 13) : id === "paint" ? icon("paint", 13) : id === "model3d" ? icon("box", 13) : id === "capture" ? icon("circle", 13) : id === "vtuber" ? icon("subject", 13) : id === "music" ? icon("headphones", 13) : id === "grab" ? icon("cloudDown", 13) : null,
+        id === "thumb" ? icon("youtube", 13) : id === "paint" ? icon("paint", 13) : id === "model3d" ? icon("box", 13) : id === "motion" ? icon("layers", 13) : id === "capture" ? icon("circle", 13) : id === "vtuber" ? icon("subject", 13) : id === "music" ? icon("headphones", 13) : id === "grab" ? icon("cloudDown", 13) : null,
         t(WORKSPACES[id].key),
       ),
     ),
@@ -214,6 +218,7 @@ function applyWorkspace(id: WsId) {
   topbar.classList.toggle("solo", fullTab(id));
   showPaint(id === "paint");
   show3D(id === "model3d");
+  showMotion(id === "motion");
   showCapture(id === "capture");
   showVtuber(id === "vtuber");
   showMusic(id === "music");
@@ -637,6 +642,12 @@ document.addEventListener("keydown", (e) => {
     key3D(e);
     return;
   }
+  // the Graphics tab: its own keys and its own undo
+  if (motionActive()) {
+    if (document.querySelector("dialog[open]") || isTyping(e)) return;
+    keyMotion(e);
+    return;
+  }
   // the VTuber tab: C calibrates, Space starts the camera
   if (vtuberActive() && !(e.ctrlKey || e.metaKey || e.altKey)) {
     if (!document.querySelector("dialog[open]") && !isTyping(e)) vtuberKey(e);
@@ -752,7 +763,7 @@ async function setupDragDrop() {
     const x = p.position.x / dpr,
       y = p.position.y / dpr;
     if (p.type === "enter" || p.type === "over") {
-      if (!paintActive() && !active3D() && !captureActive() && !vtuberActive() && !musicActive() && !grabActive()) showDropZone(zoneAt(x, y));
+      if (!paintActive() && !active3D() && !motionActive() && !captureActive() && !vtuberActive() && !musicActive() && !grabActive()) showDropZone(zoneAt(x, y));
       return;
     }
     if (p.type === "drop" && paintActive()) return void paintDrop(p.paths);

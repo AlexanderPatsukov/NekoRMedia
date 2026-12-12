@@ -91,6 +91,15 @@ float bl(int m, float cb, float cs) {
   if (m == 5) return min(cb + cs, 1.0);
   if (m == 6) return min(cb, cs);
   if (m == 7) return max(cb, cs);
+  if (m == 8) return cs >= 1.0 ? 1.0 : min(1.0, cb / (1.0 - cs));
+  if (m == 9) return cs <= 0.0 ? (cb >= 1.0 ? 1.0 : 0.0) : 1.0 - min(1.0, (1.0 - cb) / cs);
+  if (m == 10) return cs < 0.5 ? 2.0 * cb * cs : 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+  if (m == 11) return max(cb + cs - 1.0, 0.0);
+  if (m == 12) return clamp(cb + 2.0 * cs - 1.0, 0.0, 1.0);
+  if (m == 13) return abs(cb - cs);
+  if (m == 14) return cb + cs - 2.0 * cb * cs;
+  if (m == 15) return max(cb - cs, 0.0);
+  if (m == 16) return cs <= 0.0 ? 1.0 : min(1.0, cb / cs);
   return cs;
 }
 
@@ -269,7 +278,10 @@ export interface GLTex {
   premul?: boolean;
 }
 
-export const BLEND_MODES = ["normal", "multiply", "screen", "overlay", "softLight", "add", "darken", "lighten"] as const;
+export const BLEND_MODES = [
+  "normal", "multiply", "screen", "overlay", "softLight", "add", "darken", "lighten",
+  "colorDodge", "colorBurn", "hardLight", "linearBurn", "linearLight", "difference", "exclusion", "subtract", "divide",
+] as const;
 export type BlendMode = (typeof BLEND_MODES)[number];
 
 function compile(gl: WebGL2RenderingContext, vs: string, fs: string): WebGLProgram {

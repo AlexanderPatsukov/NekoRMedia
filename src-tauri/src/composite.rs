@@ -101,6 +101,15 @@ pub enum Blend {
     Add,
     Darken,
     Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    LinearBurn,
+    LinearLight,
+    Difference,
+    Exclusion,
+    Subtract,
+    Divide,
 }
 
 impl Blend {
@@ -113,6 +122,15 @@ impl Blend {
             "add" => Blend::Add,
             "darken" => Blend::Darken,
             "lighten" => Blend::Lighten,
+            "colorDodge" => Blend::ColorDodge,
+            "colorBurn" => Blend::ColorBurn,
+            "hardLight" => Blend::HardLight,
+            "linearBurn" => Blend::LinearBurn,
+            "linearLight" => Blend::LinearLight,
+            "difference" => Blend::Difference,
+            "exclusion" => Blend::Exclusion,
+            "subtract" => Blend::Subtract,
+            "divide" => Blend::Divide,
             _ => Blend::Normal,
         }
     }
@@ -134,6 +152,43 @@ impl Blend {
             Blend::Add => (cb + cs).min(1.0),
             Blend::Darken => cb.min(cs),
             Blend::Lighten => cb.max(cs),
+            Blend::ColorDodge => {
+                if cs >= 1.0 {
+                    1.0
+                } else {
+                    (cb / (1.0 - cs)).min(1.0)
+                }
+            }
+            Blend::ColorBurn => {
+                if cs <= 0.0 {
+                    if cb >= 1.0 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    1.0 - ((1.0 - cb) / cs).min(1.0)
+                }
+            }
+            Blend::HardLight => {
+                if cs < 0.5 {
+                    2.0 * cb * cs
+                } else {
+                    1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+                }
+            }
+            Blend::LinearBurn => (cb + cs - 1.0).max(0.0),
+            Blend::LinearLight => (cb + 2.0 * cs - 1.0).clamp(0.0, 1.0),
+            Blend::Difference => (cb - cs).abs(),
+            Blend::Exclusion => cb + cs - 2.0 * cb * cs,
+            Blend::Subtract => (cb - cs).max(0.0),
+            Blend::Divide => {
+                if cs <= 0.0 {
+                    1.0
+                } else {
+                    (cb / cs).min(1.0)
+                }
+            }
         }
     }
 }
@@ -255,4 +310,52 @@ pub fn draw_blend(dst: &mut [u8], dw: u32, dh: u32, img: &Image, m: Affine, opac
                 d[3] = (a * 255.0 + d[3] as f32 * inv_a).round().min(255.0) as u8;
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Blend;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn new_blend_modes_parse_and_mix_like_the_shader() {
+        let cases: [(&str, Blend, f32, f32, f32); 11] = [
+            ("colorDodge", Blend::ColorDodge, 0.25, 0.5, 0.5),
+            ("colorBurn", Blend::ColorBurn, 0.75, 0.5, 0.5),
+            ("hardLight", Blend::HardLight, 0.5, 0.25, 0.25),
+            ("hardLight", Blend::HardLight, 0.5, 0.75, 0.75),
+            ("linearBurn", Blend::LinearBurn, 0.75, 0.5, 0.25),
+            ("linearLight", Blend::LinearLight, 0.5, 0.75, 1.0),
+            ("difference", Blend::Difference, 0.2, 0.7, 0.5),
+            ("exclusion", Blend::Exclusion, 0.5, 0.5, 0.5),
+            ("subtract", Blend::Subtract, 0.3, 0.5, 0.0),
+            ("divide", Blend::Divide, 0.25, 0.5, 0.5),
+            ("divide", Blend::Divide, 0.25, 0.0, 1.0),
+        ];
+        for (name, mode, cb, cs, want) in cases {
+            assert_eq!(Blend::parse(Some(name)), mode, "{name}");
+            let got = mode.mix(cb, cs);
+            assert!(close(got, want), "{name}({cb}, {cs}) = {got}, want {want}");
+        }
+    }
+
+    #[test]
+    fn dodge_and_burn_edges_stay_in_range() {
+        assert!(close(Blend::ColorDodge.mix(0.3, 1.0), 1.0));
+        assert!(close(Blend::ColorBurn.mix(0.3, 0.0), 0.0));
+        assert!(close(Blend::ColorBurn.mix(1.0, 0.0), 1.0));
+        for i in 0..=10 {
+            for j in 0..=10 {
+                let (cb, cs) = (i as f32 / 10.0, j as f32 / 10.0);
+                for m in [Blend::ColorDodge, Blend::ColorBurn, Blend::LinearLight, Blend::Divide, Blend::Subtract, Blend::LinearBurn] {
+                    let v = m.mix(cb, cs);
+                    assert!((0.0..=1.0).contains(&v), "{m:?}({cb}, {cs}) = {v}");
+                }
+            }
+        }
+        assert_eq!(Blend::parse(Some("nope")), Blend::Normal);
+    }
 }
