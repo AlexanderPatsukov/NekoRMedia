@@ -8,7 +8,7 @@ import { keyedValue } from "./curves";
 import type { Effect, Prop, TextStyle } from "../model";
 import { defaultText, uid } from "../model";
 
-export type LayerKind = "footage" | "solid" | "text" | "shape" | "null" | "adjust" | "comp";
+export type LayerKind = "footage" | "solid" | "text" | "shape" | "null" | "adjust" | "comp" | "camera" | "light";
 export type TrackMatte = "alpha" | "alphaInv" | "luma" | "lumaInv";
 export type MaskMode = "add" | "subtract" | "intersect" | "difference" | "none";
 export type ShapeType = "rect" | "ellipse" | "star" | "polygon" | "path" | ShapeOp;
@@ -17,7 +17,18 @@ export type ShapeType = "rect" | "ellipse" | "star" | "polygon" | "path" | Shape
 export type ShapeOp = "repeater" | "offset" | "pucker" | "twist" | "zigzag" | "roughen" | "round";
 export const SHAPE_OPS: ShapeOp[] = ["repeater", "offset", "pucker", "twist", "zigzag", "roughen", "round"];
 export const isShapeOp = (t: ShapeType): t is ShapeOp => (SHAPE_OPS as string[]).includes(t);
-export type XfName = "anchor" | "position" | "scale" | "rotation" | "opacity";
+/** 3D layers add orientation and X/Y rotation (rotation is then Z); cameras and lights look at a point of interest. */
+export type XfName = "anchor" | "position" | "scale" | "orientation" | "rotX" | "rotY" | "rotation" | "opacity" | "poi";
+export type LightType = "parallel" | "spot" | "point" | "ambient";
+export const LIGHT_TYPES: LightType[] = ["parallel", "spot", "point", "ambient"];
+/** How a light fades with distance: not at all, linearly past its radius, or by the inverse square past it. */
+export type Falloff = "none" | "smooth" | "inverse";
+export interface LightOpts {
+  type: LightType;
+  falloff: Falloff;
+  /** layers that cast shadows throw them where this light falls */
+  shadows: boolean;
+}
 
 /**
  * A bezier path as one flat list (so it keyframes like any other value): six numbers a vertex, x, y, then the in and
@@ -111,6 +122,22 @@ export interface Layer {
   locked?: boolean;
   /** the label colour in the Timeline */
   label?: string;
+  /** a 3D layer: placed in depth, turned on three axes, seen through the camera and lit by the lights */
+  threeD?: boolean;
+  /** 3D layers: throws shadows from the lights that make them (or only them, the layer itself unseen) */
+  casts?: "on" | "only";
+  /** 3D layers: shadows of other layers fall on it (absent: they do) */
+  noShadows?: boolean;
+  /** 3D layers: the lights do not change it (absent: they do) */
+  noLights?: boolean;
+  /** lights */
+  light?: LightOpts;
+  /** cameras: turned by their orientation alone, without a point of interest */
+  oneNode?: boolean;
+  /** cameras: layers away from the focus distance are blurred */
+  dof?: boolean;
+  /** keyable values of cameras (CAM_DEFS), lights (LIGHT_DEFS) and 3D layers' materials (MAT_DEFS) */
+  x3?: Record<string, Prop>;
 }
 
 /** What a text animator's range counts in. */
@@ -203,6 +230,45 @@ export function footageLayer(c: Comp, at: number, mediaId: string, name: string,
 }
 export function compLayer(c: Comp, at: number, sub: Comp): Layer {
   return { ...baseLayer("comp", sub.name, c, at), compId: sub.id, dur: sub.dur };
+}
+
+/** The zoom of After Effects' default camera (a 50 mm lens): the composition seen as it is at depth 0. */
+export const defaultZoom = (c: Comp) => Math.round((c.width / 2 / Math.tan((39.5978 / 2) * (Math.PI / 180))) * 10) / 10;
+
+export function cameraLayer(c: Comp, at: number, name = "Camera"): Layer {
+  const z = defaultZoom(c);
+  return { ...baseLayer("camera", name, c, at), x3: { zoom: prop([z]), focus: prop([z]) } };
+}
+export function lightLayer(c: Comp, at: number, type: LightType, name = "Light"): Layer {
+  return { ...baseLayer("light", name, c, at), light: { type, falloff: "none", shadows: false } };
+}
+
+/** Cameras and lights live in 3D space; other layers when their 3D switch is on. */
+export const isSpace = (l: Layer) => !!l.threeD || l.kind === "camera" || l.kind === "light";
+/** A layer drawn as a plane in 3D space (null and adjustment layers stay flat). */
+export const is3D = (l: Layer) => !!l.threeD && l.kind !== "null" && l.kind !== "adjust" && l.kind !== "camera" && l.kind !== "light";
+
+/**
+ * Turns a layer's 3D switch: its anchor, position and scale (and their keys) gain or lose their third value, and
+ * the 3D-only rotations go.
+ */
+export function set3D(l: Layer, on: boolean) {
+  l.threeD = on || undefined;
+  const fix = (v: number[], z: number) => (on ? (v.length >= 3 ? v : [v[0] ?? 0, v[1] ?? v[0] ?? 0, z]) : v.slice(0, 2));
+  for (const [name, z] of [["anchor", 0], ["position", 0], ["scale", 100]] as const) {
+    const p = l.props[name];
+    if (!p) continue;
+    p.v = fix(p.v, name === "scale" ? (p.v[0] ?? 100) : z);
+    for (const k of p.keys) k.v = fix(k.v, name === "scale" ? (k.v[0] ?? 100) : z);
+  }
+  if (!on) {
+    delete l.props.orientation;
+    delete l.props.rotX;
+    delete l.props.rotY;
+    delete l.casts;
+    delete l.noShadows;
+    delete l.noLights;
+  }
 }
 
 export function newMask(path: PathData, n: number): Mask {
@@ -359,10 +425,68 @@ export const XF_DEFS: Record<XfName, NumDef> = {
   anchor: N("anchor", "Anchor point", "Опорная точка", [0, 0], 1, undefined, undefined, "", 1),
   position: N("position", "Position", "Положение", [0, 0], 1, undefined, undefined, "", 1),
   scale: N("scale", "Scale", "Масштаб", [100, 100], 0.5, undefined, undefined, "%", 1),
+  orientation: N("orientation", "Orientation", "Ориентация", [0, 0, 0], 0.5, undefined, undefined, "°", 1),
+  rotX: N("rotX", "X Rotation", "Поворот X", [0], 0.5, undefined, undefined, "°", 1),
+  rotY: N("rotY", "Y Rotation", "Поворот Y", [0], 0.5, undefined, undefined, "°", 1),
   rotation: N("rotation", "Rotation", "Поворот", [0], 0.5, undefined, undefined, "°", 1),
   opacity: N("opacity", "Opacity", "Непрозрачность", [100], 0.5, 0, 100, "%", 1),
+  poi: N("poi", "Point of Interest", "Точка интереса", [0, 0, 0], 1, undefined, undefined, "", 1),
 };
 export const XF_ORDER: XfName[] = ["anchor", "position", "scale", "rotation", "opacity"];
+const XF_ORDER3: XfName[] = ["anchor", "position", "scale", "orientation", "rotX", "rotY", "rotation", "opacity"];
+
+/** The transform properties a layer shows, in After Effects' order. */
+export function xfOrder(l: Layer): XfName[] {
+  if (l.kind === "camera") return [...(l.oneNode ? [] : (["poi"] as XfName[])), "position", "orientation", "rotX", "rotY", "rotation"];
+  if (l.kind === "light") {
+    const type = l.light?.type ?? "point";
+    if (type === "ambient") return [];
+    return type === "point" ? ["position"] : ["poi", "position"];
+  }
+  return l.threeD ? XF_ORDER3 : XF_ORDER;
+}
+
+/** Cameras: their lens (zoom: how far the picture plane is, px) and depth of field. */
+export const CAM_DEFS: NumDef[] = [
+  N("zoom", "Zoom", "Зум", [2666.7], 1, 1, 100000, " px", 1),
+  N("focus", "Focus Distance", "Дистанция фокуса", [2666.7], 1, 1, 100000, " px", 1),
+  N("aperture", "Aperture", "Диафрагма", [25.3], 0.5, 0, 10000, " px", 1),
+  N("blurLevel", "Blur Level", "Сила размытия", [100], 0.5, 0, 1000, "%", 1),
+];
+/** Lights: how strong, what colour, the spot's cone, the falloff and the shadows. */
+export const LIGHT_DEFS: NumDef[] = [
+  N("intensity", "Intensity", "Интенсивность", [100], 0.5, -1000, 1000, "%", 1),
+  N("color", "Color", "Цвет", [255, 255, 255], 1, 0, 255, "", 0, "color"),
+  N("cone", "Cone Angle", "Угол конуса", [90], 0.5, 0, 180, "°", 1),
+  N("coneFeather", "Cone Feather", "Растушёвка конуса", [50], 0.5, 0, 100, "%", 1),
+  N("radius", "Radius", "Радиус", [500], 1, 0, 100000, " px", 1),
+  N("falloffDist", "Falloff Distance", "Дистанция затухания", [500], 1, 0, 100000, " px", 1),
+  N("shadowDark", "Shadow Darkness", "Темнота тени", [100], 0.5, 0, 100, "%", 1),
+  N("shadowDiff", "Shadow Diffusion", "Размытие тени", [0], 0.5, 0, 1000, " px", 1),
+];
+/** 3D layers: how they take the light (After Effects' Material Options). */
+export const MAT_DEFS: NumDef[] = [
+  N("ambient", "Ambient", "Окружающий", [100], 0.5, 0, 100, "%", 1),
+  N("diffuse", "Diffuse", "Рассеянный", [50], 0.5, 0, 100, "%", 1),
+  N("specular", "Specular Intensity", "Сила блика", [50], 0.5, 0, 100, "%", 1),
+  N("shininess", "Specular Shininess", "Резкость блика", [5], 0.5, 0, 100, "%", 1),
+  N("metal", "Metal", "Металл", [100], 0.5, 0, 100, "%", 1),
+];
+export const X3_DEFS: NumDef[] = [...CAM_DEFS, ...LIGHT_DEFS, ...MAT_DEFS];
+
+/** The keyable camera, light or material values a layer shows. */
+export function x3Keys(l: Layer): string[] {
+  if (l.kind === "camera") return l.dof ? ["zoom", "focus", "aperture", "blurLevel"] : ["zoom"];
+  if (l.kind === "light") {
+    const o = l.light ?? { type: "point", falloff: "none", shadows: false };
+    const out = ["intensity", "color"];
+    if (o.type === "spot") out.push("cone", "coneFeather");
+    if ((o.type === "spot" || o.type === "point") && o.falloff !== "none") out.push("radius", "falloffDist");
+    if (o.shadows && o.type !== "ambient") out.push("shadowDark", "shadowDiff");
+    return out;
+  }
+  return is3D(l) ? MAT_DEFS.map((d) => d.key) : [];
+}
 
 // ------------------------------------------------------------ time
 
@@ -442,18 +566,39 @@ export const apply = (m: M2, x: number, y: number): [number, number] => [m.a * x
 /** The values a layer's transform has at composition time `t`, with its defaults filled in. */
 export function xfAt(l: Layer, t: number, nat: [number, number], c: Comp) {
   const k = layerLocal(l, t);
-  const anchor = propValue(l.props.anchor, k, [nat[0] / 2, nat[1] / 2], c, l, "xf:anchor");
-  const position = propValue(l.props.position, k, l.parent ? [0, 0] : [c.width / 2, c.height / 2], c, l, "xf:position");
-  const scale = propValue(l.props.scale, k, [100, 100], c, l, "xf:scale");
-  const rotation = propValue(l.props.rotation, k, [0], c, l, "xf:rotation")[0] ?? 0;
-  const opacity = propValue(l.props.opacity, k, [100], c, l, "xf:opacity")[0] ?? 100;
-  return { anchor, position, scale, rotation, opacity: Math.min(1, Math.max(0, opacity / 100)) };
+  // a value shorter than its default (a 2D one on a layer just made 3D) takes the rest from the default
+  const get = (name: XfName) => {
+    const def = xfDefault(l, name, nat, c);
+    const v = propValue(l.props[name], k, def, c, l, `xf:${name}`);
+    return v.length >= def.length ? v : [...v, ...def.slice(v.length)];
+  };
+  const anchor = get("anchor");
+  const position = get("position");
+  const scale = get("scale");
+  const rotation = get("rotation")[0] ?? 0;
+  const opacity = get("opacity")[0] ?? 100;
+  const out = { anchor, position, scale, rotation, opacity: Math.min(1, Math.max(0, opacity / 100)), orientation: [0, 0, 0], rotX: 0, rotY: 0, poi: [0, 0, 0] };
+  if (isSpace(l)) {
+    out.orientation = get("orientation");
+    out.rotX = get("rotX")[0] ?? 0;
+    out.rotY = get("rotY")[0] ?? 0;
+    out.poi = get("poi");
+  }
+  return out;
 }
 
 /** The default value of a transform property (what a layer shows before it has one). */
 export function xfDefault(l: Layer, name: XfName, nat: [number, number], c: Comp): number[] {
-  if (name === "anchor") return [nat[0] / 2, nat[1] / 2];
-  if (name === "position") return l.parent ? [0, 0] : [c.width / 2, c.height / 2];
+  const d3 = isSpace(l);
+  if (name === "anchor") return d3 ? [nat[0] / 2, nat[1] / 2, 0] : [nat[0] / 2, nat[1] / 2];
+  if (name === "position") {
+    if (l.parent) return d3 ? [0, 0, 0] : [0, 0];
+    if (l.kind === "camera") return [c.width / 2, c.height / 2, -defaultZoom(c)];
+    if (l.kind === "light") return [c.width * 0.35, c.height * 0.3, -c.width * 0.35];
+    return d3 ? [c.width / 2, c.height / 2, 0] : [c.width / 2, c.height / 2];
+  }
+  if (name === "scale") return d3 ? [100, 100, 100] : [100, 100];
+  if (name === "poi") return l.parent ? [0, 0, 0] : [c.width / 2, c.height / 2, 0];
   return XF_DEFS[name].def.slice();
 }
 

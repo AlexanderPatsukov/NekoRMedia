@@ -2,7 +2,7 @@
 // layer moved in time takes its animation along. A property is named by a path string, so the timeline, the panel
 // and the viewer can point at the same one: "xf:position", "fx:<effect id>:<param>", "mask:<mask id>:<path|feather|
 // opacity|expansion>", "shape:<shape id>:<param>", "ta:<text animator id>:<param>", "tp:first" (text on a path),
-// "remap".
+// "remap", "x3:<key>" (a camera's, a light's or a 3D layer's material values).
 import type { Interp, Keyframe, Prop } from "../model";
 import { uid } from "../model";
 import { clearEase, keyedValue } from "./curves";
@@ -28,6 +28,8 @@ export function propOf(l: Layer, path: string): Prop | undefined {
       return l.textAnims?.find((a) => a.id === id)?.props[key];
     case "tp":
       return l.textPath?.first;
+    case "x3":
+      return l.x3?.[id];
   }
   return undefined;
 }
@@ -36,6 +38,7 @@ export function propOf(l: Layer, path: string): Prop | undefined {
 export function ensure(l: Layer, path: string, def: number[]): Prop | undefined {
   const [kind, id] = path.split(":");
   if (kind === "xf") return (l.props[id as XfName] ??= prop(def));
+  if (kind === "x3") return ((l.x3 ??= {})[id] ??= prop(def));
   return propOf(l, path);
 }
 
@@ -49,6 +52,7 @@ export function animated(l: Layer): { path: string; p: Prop }[] {
   for (const a of l.textAnims ?? []) for (const [k, p] of Object.entries(a.props)) add(`ta:${a.id}:${k}`, p);
   add("tp:first", l.textPath?.first);
   for (const [k, p] of Object.entries(l.props)) add(`xf:${k}`, p);
+  for (const [k, p] of Object.entries(l.x3 ?? {})) add(`x3:${k}`, p);
   add("remap", l.remap);
   return out;
 }

@@ -11,8 +11,9 @@ import { defLabel, defOf, isBusy, keyControls, toggleExpr, valueEditor, type Val
 import { exprError, syntaxError } from "./expr";
 import { buildGraph, drawGraph, graphPick, graphPicked, showGraph } from "./graph";
 import { animated, ensure, moveKeys, propOf, removeKeys, setInterp, setValue } from "./keys";
-import { IDENT, LABELS, XF_ORDER, decompose, invert, isSpatial, layerEnd, mul, wouldLoop, xfAt, type Comp, type Layer, type TrackMatte } from "./model";
+import { IDENT, LABELS, decompose, invert, isSpace, isSpatial, layerEnd, mul, set3D, wouldLoop, x3Keys, xfAt, xfOrder, type Comp, type Layer, type TrackMatte } from "./model";
 import { layerMatrix, naturalOf } from "./render";
+import { eulerOf, inv4, mul4, parent4, pt, world4 } from "./three";
 import { M, changed, comp, commit, edit, layerById, onChange, selectLayer, setTime, snap } from "./state";
 
 const NAME_W = 470;
@@ -157,7 +158,7 @@ const twirl = (key: string) => {
   );
 };
 
-const KIND_ICON = { footage: "film", solid: "square", text: "type", shape: "shapes", null: "target", adjust: "sliders", comp: "layers" } as const;
+const KIND_ICON = { footage: "film", solid: "square", text: "type", shape: "shapes", null: "target", adjust: "sliders", comp: "layers", camera: "videoCam", light: "bulb" } as const;
 
 function switchBtn(on: boolean, name: Parameters<typeof icon>[0], title: string, run: () => void) {
   return h("button", { class: `mo-sw${on ? " on" : ""}`, title, onclick: (e: MouseEvent) => (e.stopPropagation(), run()) }, icon(name, 12));
@@ -203,6 +204,7 @@ function layerRows(c: Comp, l: Layer, i: number) {
     switchBtn(!!l.solo, "target", t("mo.solo"), () => edit(() => (l.solo = !l.solo || undefined))),
     switchBtn(!!l.locked, l.locked ? "lock" : "unlock", t("mo.lock"), () => edit(() => (l.locked = !l.locked || undefined))),
     switchBtn(!!l.mb, "liquify", t("mo.layerBlur"), () => edit(() => (l.mb = !l.mb || undefined))),
+    l.kind === "camera" || l.kind === "light" || l.kind === "adjust" ? h("span", { class: "mo-sw-gap" }) : switchBtn(!!l.threeD, "box", t("mo.layer3d"), () => edit(() => set3D(l, !l.threeD))),
     twirl(l.id),
     icon(KIND_ICON[l.kind], 12),
     name,
@@ -235,8 +237,18 @@ function layerRows(c: Comp, l: Layer, i: number) {
   if (l.remap) propRow(c, l, "remap", 1);
   // Transform
   const xfKey = `${l.id}/xf`;
-  row("mo-group", [twirl(xfKey), h("span", {}, t("mo.transform"))], null, 1);
-  if (M.open.has(xfKey)) for (const n of XF_ORDER) propRow(c, l, `xf:${n}`, 2);
+  const order = xfOrder(l);
+  if (order.length) {
+    row("mo-group", [twirl(xfKey), h("span", {}, t("mo.transform"))], null, 1);
+    if (M.open.has(xfKey)) for (const n of order) propRow(c, l, `xf:${n}`, 2);
+  }
+  // a camera's lens, a light's look, a 3D layer's material
+  const x3 = x3Keys(l);
+  if (x3.length) {
+    const key = `${l.id}/x3`;
+    row("mo-group", [twirl(key), h("span", {}, t(l.kind === "camera" ? "mo.cameraOptions" : l.kind === "light" ? "mo.lightOptions" : "mo.material"))], null, 1);
+    if (M.open.has(key)) for (const k of x3) propRow(c, l, `x3:${k}`, 2);
+  }
   // Text: its animators and the path it follows
   if (l.kind === "text" && (l.textAnims?.length || l.textPath)) {
     const key = `${l.id}/text`;
@@ -304,6 +316,7 @@ function layerRows(c: Comp, l: Layer, i: number) {
 
 /** Picks a parent; the layer stays where it is: its transform is taken into the new parent's space (now). */
 function setParent(c: Comp, l: Layer, id: string | undefined) {
+  if (isSpace(l)) return setParent3D(c, l, id);
   const world = layerMatrix(c, l, M.time);
   const par = id ? layerById(c, id) : undefined;
   const pinv = par ? invert(layerMatrix(c, par, M.time)) : IDENT;
@@ -315,6 +328,37 @@ function setParent(c: Comp, l: Layer, id: string | undefined) {
     const pr = ensure(l, `xf:${name}`, v);
     if (pr) setValue(c, l, pr, v, M.time);
   }
+}
+
+/** setParent for a layer in 3D space: its place, size and turn are worked out in the new parent's space. */
+function setParent3D(c: Comp, l: Layer, id: string | undefined) {
+  const nf = (q: Layer) => naturalOf(c, q);
+  const world = world4(c, l, M.time, nf);
+  const keepPoi = l.kind === "camera" || l.kind === "light";
+  const poiWorld = keepPoi ? pt(parent4(c, l, M.time, nf), ...(xfAt(l, M.time, nf(l), c).poi as [number, number, number])) : null;
+  l.parent = id && layerById(c, id) ? id : undefined;
+  const pinv = inv4(parent4(c, l, M.time, nf));
+  if (!pinv) return;
+  const local = mul4(pinv, world);
+  const x = xfAt(l, M.time, nf(l), c);
+  const set = (name: string, v: number[]) => {
+    const pr = ensure(l, `xf:${name}`, v);
+    if (pr) setValue(c, l, pr, v, M.time);
+  };
+  if (l.kind === "light") return set("position", pt(local, 0, 0, 0)), poiWorld && set("poi", pt(pinv, ...poiWorld));
+  const col = (i: number) => [local[i * 4], local[i * 4 + 1], local[i * 4 + 2]];
+  const sizes = [0, 1, 2].map((i) => Math.hypot(...col(i)) || 1);
+  const turnM = [...col(0).map((v) => v / sizes[0]), 0, ...col(1).map((v) => v / sizes[1]), 0, ...col(2).map((v) => v / sizes[2]), 0, 0, 0, 0, 1];
+  set("position", l.kind === "camera" ? pt(local, 0, 0, 0) : pt(local, x.anchor[0], x.anchor[1], x.anchor[2] ?? 0));
+  if (l.kind === "camera") {
+    // the camera keeps looking where it did: its point of interest moves into the new space too
+    if (poiWorld) set("poi", pt(pinv, ...poiWorld));
+    if (l.oneNode) set("orientation", eulerOf(turnM));
+    return;
+  }
+  set("scale", sizes.map((v) => v * 100));
+  set("orientation", eulerOf(turnM));
+  for (const n of ["rotX", "rotY", "rotation"]) set(n, [0]);
 }
 
 function rename(l: Layer, el: HTMLElement) {

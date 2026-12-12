@@ -14,6 +14,8 @@ import { renderText } from "../text";
 import {
   IDENT,
   MAX_DEPTH,
+  is3D,
+  isSpace,
   flatten,
   layerLocal,
   layerOn,
@@ -33,6 +35,8 @@ import {
 } from "./model";
 import { setNaturalSize, setWorldOf } from "./expr";
 import { MfxRunner, isMfx } from "./mfx";
+import { PlaneRunner, type Caster } from "./plane3d";
+import { cameraAt, cocAt, corners, depthOf, flatMatrix, lightsAt, materialOf, planeOf, screenScale, type Cam, type Plane } from "./three";
 import { buildShapes, type Drawn } from "./shapeops";
 import { animatorValues, drawPlaced, layoutText, pathPoints, placeGlyphs, placedBounds, type PathIn } from "./textanim";
 import { compById, project } from "./state";
@@ -191,6 +195,9 @@ export function naturalOf(c: Comp, l: Layer): [number, number] {
     }
     case "null":
       return [100, 100];
+    case "camera":
+    case "light":
+      return [0, 0];
     default:
       return [c.width, c.height];
   }
@@ -209,8 +216,12 @@ export function layerFx(l: Layer, t: number, c?: Comp): ResolvedFx[] {
     });
 }
 
-/** A layer's matrix to composition pixels, through its parents, with camera shake from its effects. */
+/**
+ * A layer's matrix to composition pixels, through its parents, with camera shake from its effects. For a 3D layer:
+ * the 2D matrix that matches how the camera sees it near its anchor point.
+ */
 export function layerMatrix(c: Comp, l: Layer, t: number, fx?: ResolvedFx[], seen: string[] = []): M2 {
+  if (isSpace(l)) return flatMatrix(c, l, t, (q) => naturalOf(c, q));
   const x = xfAt(l, t, naturalOf(c, l), c);
   const sh = fx ? shakeOffset(fx, layerLocal(l, t)) : { dx: 0, dy: 0, rot: 0 };
   let m = localMatrix(x.anchor, [x.position[0] + sh.dx, x.position[1] + sh.dy], x.scale, x.rotation + sh.rot);
@@ -638,6 +649,12 @@ function runnerFor(g: GLRenderer): MfxRunner {
   if (!r) runners.set(g, (r = new MfxRunner(g.gl)));
   return r;
 }
+const planes = new WeakMap<GLRenderer, PlaneRunner>();
+function planeRunner(g: GLRenderer): PlaneRunner {
+  let r = planes.get(g);
+  if (!r) planes.set(g, (r = new PlaneRunner(g.gl)));
+  return r;
+}
 
 /**
  * The Graphics effects (generators, distortions) of a layer run on its picture `src`, `size` layer pixels big.
@@ -663,6 +680,10 @@ export interface DrawOpts {
 /** The layer below a track matte uses the one above it: that one is not drawn itself. */
 export const isMatteSource = (c: Comp, i: number) => !!c.layers[i + 1]?.matte;
 
+/** A layer with a picture of its own that shows at `t` (nulls, cameras and lights have none). */
+const drawn = (l: Layer, t: number, anySolo: boolean) =>
+  !l.hidden && (!anySolo || !!l.solo) && l.kind !== "null" && l.kind !== "camera" && l.kind !== "light" && layerOn(l, t);
+
 /**
  * Draws composition `c` at its time `t` into the renderer's current target (a canvas view or an offscreen frame),
  * bottom layer first. `chain`: the nested layers above, for footage keys; `depth`: nesting level.
@@ -675,8 +696,23 @@ export function drawComp(g: GLRenderer, c: Comp, t: number, o: DrawOpts, chain =
   const comb = combFor(g);
   for (let i = c.layers.length - 1; i >= 0; i--) {
     const l = c.layers[i];
-    if (l.hidden || (anySolo && !l.solo) || l.kind === "null" || !layerOn(l, t) || isMatteSource(c, i)) continue;
+    if (!drawn(l, t, anySolo) || isMatteSource(c, i)) continue;
     const matteLayer = l.matte ? c.layers[i - 1] : undefined;
+    if (!matteLayer && is3D(l)) {
+      // 3D layers next to each other are drawn together, farthest first, and throw shadows on each other;
+      // a 2D layer, a track matte or the end of the list ends the run
+      const run: Layer[] = [];
+      let j = i;
+      for (; j >= 0; j--) {
+        const q = c.layers[j];
+        if (!drawn(q, t, anySolo)) continue;
+        if (!is3D(q) || q.matte || isMatteSource(c, j)) break;
+        run.push(q);
+      }
+      draw3DRun(g, c, run, t, o, chain, depth);
+      i = j + 1;
+      continue;
+    }
     if (!matteLayer) {
       drawBlurred(g, c, l, t, o, chain, depth, (l.blend ?? "normal") as BlendMode);
       continue;
@@ -717,7 +753,8 @@ const sameM = (a: M2, b: M2) => Math.abs(a.a - b.a) + Math.abs(a.b - b.b) + Math
  * A layer that does not move during the shutter is drawn once.
  */
 function drawBlurred(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain: string, depth: number, blend: BlendMode) {
-  const times = shutterTimes(c, l, t);
+  // a 3D layer blurs its plane's movement itself
+  const times = is3D(l) ? null : shutterTimes(c, l, t);
   if (times) {
     const first = times[0],
       last = times[times.length - 1];
@@ -751,40 +788,33 @@ function drawBlurred(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, c
   drawLayer(g, c, l, t, o, chain, depth, blend);
 }
 
+/** A layer's picture, ready to draw: what gl.ts' drawLayer takes, and how many render targets to give back after. */
+interface Pic {
+  src: TexImageSource | GLTex | null;
+  solid: string | null;
+  dynamic: boolean;
+  /** the layer pixels the picture covers (animated text reaches past the layer's own box), from `off` */
+  drawNat: [number, number];
+  drawM: M2;
+  off: [number, number];
+  /** the editor's effects still to apply (the Graphics ones are done) */
+  fx: ResolvedFx[];
+  took: number;
+  opacity: number;
+}
+
 /**
- * Draws one layer: its picture, masks, effects, transform (with parents), opacity and blend mode. `xt`: the moment
- * its transform (and shapes) are taken from, other than `t` for a motion blur sample.
+ * Makes a layer's picture: its contents, masks and Graphics effects. `xt`: the moment its transform (and shapes) are
+ * taken from, other than `t` for a motion blur sample. Null: nothing to draw.
  */
-function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain: string, depth: number, blend: BlendMode, xt = t) {
-  const W = c.width,
-    H = c.height;
+function picture(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain: string, depth: number, xt: number): Pic | null {
   const k = layerLocal(l, t);
   const fx = layerFx(l, t, c);
   const x = xfAt(l, xt, naturalOf(c, l), c);
-  if (x.opacity <= 0) return;
+  if (x.opacity <= 0) return null;
   const comb = combFor(g);
   const masked = activeMasks(l).length > 0;
   const slot = chain + l.id;
-
-  if (l.kind === "adjust") {
-    // what is below, with this layer's effects; its masks keep the effects to their area
-    if (!fx.length && !masked) return;
-    const snap = g.snapshot(W, H);
-    let src: GLTex = snap;
-    // generators and distortions first, then the masks keep the change to their area
-    const mf = fx.filter((f) => isMfx(f.type));
-    let taken = 0;
-    if (mf.length) {
-      const r = withMfx(g, comb, snap, [W, H], mf, k);
-      src = r.pic;
-      taken = r.taken;
-    }
-    const mc = masked ? maskCanvas(slot, c, l, [W, H], k, Math.min(snap.w, 2048), Math.min(snap.h, 2048)) : null;
-    if (mc) (src = comb.run({ tex: src.glTex, w: src.w, h: src.h, flip: false, premul: !!src.premul }, { tex: comb.upload(mc), flip: true }, 1)), taken++;
-    g.drawLayer(src, null, [W, H], IDENT, x.opacity, fx.filter((f) => !isMfx(f.type)), NO_TX, false, [W, H], blend);
-    for (let i = 0; i < taken; i++) comb.give();
-    return;
-  }
 
   const m = layerMatrix(c, l, xt, fx);
   const nat = naturalOf(c, l);
@@ -827,14 +857,14 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
     }
     case "comp": {
       const sub = compById(l.compId);
-      if (!sub || depth + 1 >= MAX_DEPTH || sub.id === c.id) return;
+      if (!sub || depth + 1 >= MAX_DEPTH || sub.id === c.id) return null;
       g.beginOffscreen(sub.width, sub.height);
       drawComp(g, sub, sourceTime(l, t, c), { ...o, bg: false }, `${slot}/`, depth + 1);
       src = g.endOffscreen();
       break;
     }
     default:
-      return;
+      return null;
   }
 
   let took = 0;
@@ -863,8 +893,174 @@ function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, cha
       took += r.taken;
     }
   }
-  g.drawLayer(src, solid, drawNat, drawM, x.opacity, mf.length ? fx.filter((f) => !isMfx(f.type)) : fx, NO_TX, dynamic, [W, H], blend);
+  return { src, solid, dynamic, drawNat, drawM, off, fx: mf.length ? fx.filter((f) => !isMfx(f.type)) : fx, took, opacity: x.opacity };
+}
+
+/**
+ * Draws one layer: its picture, masks, effects, transform (with parents), opacity and blend mode. `xt`: the moment
+ * its transform (and shapes) are taken from, other than `t` for a motion blur sample.
+ */
+function drawLayer(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain: string, depth: number, blend: BlendMode, xt = t) {
+  const W = c.width,
+    H = c.height;
+  const comb = combFor(g);
+
+  if (l.kind === "adjust") {
+    // what is below, with this layer's effects; its masks keep the effects to their area
+    const k = layerLocal(l, t);
+    const fx = layerFx(l, t, c);
+    const x = xfAt(l, xt, naturalOf(c, l), c);
+    const masked = activeMasks(l).length > 0;
+    if (x.opacity <= 0 || (!fx.length && !masked)) return;
+    const snap = g.snapshot(W, H);
+    let src: GLTex = snap;
+    // generators and distortions first, then the masks keep the change to their area
+    const mf = fx.filter((f) => isMfx(f.type));
+    let taken = 0;
+    if (mf.length) {
+      const r = withMfx(g, comb, snap, [W, H], mf, k);
+      src = r.pic;
+      taken = r.taken;
+    }
+    const mc = masked ? maskCanvas(chain + l.id, c, l, [W, H], k, Math.min(snap.w, 2048), Math.min(snap.h, 2048)) : null;
+    if (mc) (src = comb.run({ tex: src.glTex, w: src.w, h: src.h, flip: false, premul: !!src.premul }, { tex: comb.upload(mc), flip: true }, 1)), taken++;
+    g.drawLayer(src, null, [W, H], IDENT, x.opacity, fx.filter((f) => !isMfx(f.type)), NO_TX, false, [W, H], blend);
+    for (let i = 0; i < taken; i++) comb.give();
+    return;
+  }
+
+  if (is3D(l)) {
+    // a 3D layer on its own (one with a track matte): lit, without other layers' shadows
+    const f = flat3D(g, c, l, t, o, chain, depth);
+    if (!f) return;
+    draw3D(g, c, l, t, f, [], blend);
+    comb.give();
+    return;
+  }
+
+  const p = picture(g, c, l, t, o, chain, depth, xt);
+  if (!p) return;
+  g.drawLayer(p.src, p.solid, p.drawNat, p.drawM, p.opacity, p.fx, NO_TX, p.dynamic, [W, H], blend);
+  for (let i = 0; i < p.took; i++) comb.give();
+}
+
+// ------------------------------------------------------------ 3D layers
+
+/** A 3D layer's flat picture on the GPU (one render target, to give back), the layer pixels it covers. */
+interface Flat {
+  tex: GLTex;
+  rect: [number, number, number, number];
+}
+
+const natFn = (c: Comp) => (q: Layer) => naturalOf(c, q);
+
+/**
+ * A 3D layer's picture drawn flat, with all its effects, at the resolution it is seen at (and blurred for the
+ * camera's depth of field). It stays in a render target until the caller gives it back.
+ */
+function flat3D(g: GLRenderer, c: Comp, l: Layer, t: number, o: DrawOpts, chain: string, depth: number): Flat | null {
+  const comb = combFor(g);
+  const p = picture(g, c, l, t, o, chain, depth, t);
+  if (!p) return null;
+  let src = p.src;
+  let took = p.took;
+  // a nested composition's frame is in the very target the flat picture is drawn into next: copy it out first
+  if (src && "glTex" in src && l.kind === "comp" && took === 0) {
+    src = comb.run({ tex: src.glTex, w: src.w, h: src.h, flip: false, premul: !!src.premul }, null, 0);
+    took++;
+  }
+  const rect: [number, number, number, number] = [p.off[0], p.off[1], p.drawNat[0], p.drawNat[1]];
+  const cam = cameraAt(c, t, natFn(c));
+  const pl = planeOf(c, l, t, natFn(c), rect);
+  const seen = screenScale(cam, pl);
+  const k = Math.min(4, Math.max(0.05, o.ratio * seen));
+  // depth of field: one blur for the layer, from how far its middle is from the focus
+  const mid: [number, number, number] = [pl.O[0] + (pl.U[0] + pl.V[0]) / 2, pl.O[1] + (pl.U[1] + pl.V[1]) / 2, pl.O[2] + (pl.U[2] + pl.V[2]) / 2];
+  const blur = cocAt(cam, mid) / 2 / Math.max(1e-6, seen);
+  g.beginOffscreen(p.drawNat[0], p.drawNat[1], k);
+  g.drawLayer(src, p.solid, p.drawNat, IDENT, 1, p.fx, blur > 0.05 ? { ...NO_TX, blur } : NO_TX, p.dynamic, p.drawNat, "normal");
+  const out = g.endOffscreen();
   for (let i = 0; i < took; i++) comb.give();
+  return { tex: comb.run({ tex: out.glTex, w: out.w, h: out.h, flip: false, premul: true }, null, 0), rect };
+}
+
+/** Draws a 3D layer's flat picture on its plane at `t` (with motion blur across the shutter when it moves). */
+function draw3D(g: GLRenderer, c: Comp, l: Layer, t: number, f: Flat, casters: Caster[], blend: BlendMode) {
+  const W = c.width,
+    H = c.height;
+  const nf = natFn(c);
+  const opacity = xfAt(l, t, naturalOf(c, l), c).opacity;
+  if (opacity <= 0 || l.casts === "only") return;
+  const mat = materialOf(c, l, t);
+  const at = (ts: number): GLTex => {
+    const cam = cameraAt(c, ts, nf);
+    const lights = lightsAt(c, ts, nf);
+    g.beginOffscreen(W, H);
+    planeRunner(g).draw({
+      cam,
+      tex: f.tex.glTex,
+      pl: planeOf(c, l, ts, nf, f.rect),
+      lit: lights.any && !l.noLights,
+      ambient: lights.ambient,
+      lights: lights.list,
+      mat,
+      takeShadows: !l.noShadows,
+      casters,
+    });
+    return g.endOffscreen();
+  };
+  const times = shutterTimes(c, l, t);
+  if (times && moves3D(c, l, f, times, t)) {
+    const comb = combFor(g);
+    const sum = accumulate(
+      comb,
+      function* () {
+        for (const ts of times) yield at(ts);
+      },
+      times.length,
+    );
+    if (sum) {
+      g.drawLayer(sum, null, [W, H], IDENT, opacity, [], NO_TX, false, [W, H], blend);
+      comb.give();
+    }
+    return;
+  }
+  g.drawLayer(at(t), null, [W, H], IDENT, opacity, [], NO_TX, false, [W, H], blend);
+}
+
+/** Whether a 3D layer is seen moving while the shutter is open (it or the camera moves). */
+function moves3D(c: Comp, l: Layer, f: Flat, times: number[], t: number): boolean {
+  const nf = natFn(c);
+  const seen = (ts: number) => corners(cameraAt(c, ts, nf), planeOf(c, l, ts, nf, f.rect)).flat();
+  const a = seen(times[0]),
+    b = seen(times[times.length - 1]),
+    m = seen(t);
+  const diff = (p: (number | null)[], q: (number | null)[]) => p.some((v, i) => v === null || q[i] === null || Math.abs((v as number) - (q[i] as number)) > 0.05);
+  return diff(a, b) || diff(a, m);
+}
+
+/** A run of 3D layers: their flat pictures first (they throw shadows on each other), then each one, farthest first. */
+function draw3DRun(g: GLRenderer, c: Comp, run: Layer[], t: number, o: DrawOpts, chain: string, depth: number) {
+  const comb = combFor(g);
+  const nf = natFn(c);
+  const cam: Cam = cameraAt(c, t, nf);
+  const items: { l: Layer; f: Flat; pl: Plane; z: number }[] = [];
+  for (const l of run) {
+    const f = flat3D(g, c, l, t, o, chain, depth);
+    if (!f) continue;
+    const pl = planeOf(c, l, t, nf, f.rect);
+    const mid: [number, number, number] = [pl.O[0] + (pl.U[0] + pl.V[0]) / 2, pl.O[1] + (pl.U[1] + pl.V[1]) / 2, pl.O[2] + (pl.U[2] + pl.V[2]) / 2];
+    items.push({ l, f, pl, z: depthOf(cam, mid) });
+  }
+  // the farthest first; layers at the same depth keep the timeline's order (lower ones first)
+  const order = items.map((it, i) => ({ it, i })).sort((a, b) => b.it.z - a.it.z || a.i - b.i);
+  const lights = lightsAt(c, t, nf);
+  const shadowsOn = lights.list.some((x) => x.shadows);
+  for (const { it } of order) {
+    const casters: Caster[] = shadowsOn && !it.l.noShadows ? items.filter((q) => q !== it && q.l.casts).map((q) => ({ tex: q.f.tex.glTex, pl: q.pl })) : [];
+    draw3D(g, c, it.l, t, it.f, casters, (it.l.blend ?? "normal") as BlendMode);
+  }
+  for (let i = 0; i < items.length; i++) comb.give();
 }
 
 // expressions see layer sizes and matrices through these (expr.ts does not import this file)

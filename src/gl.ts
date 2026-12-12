@@ -550,12 +550,13 @@ export class GLRenderer {
    * Starts drawing a nested sequence into a transparent, frame-sized offscreen texture (one per nesting level).
    * Layers drawn until endOffscreen() land there with the same maths as on the canvas; the resolution follows the
    * monitor's zoom but never exceeds one texel per frame pixel. Twin: the nested FrameRenderer in export.rs.
+   * `scale` (Graphics' 3D layers): texels a frame pixel, in place of that.
    */
-  beginOffscreen(seqW: number, seqH: number) {
+  beginOffscreen(seqW: number, seqH: number, scale?: number) {
     const gl = this.gl;
     const v = this.view;
     const max = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
-    const k = Math.min(v.s * v.dpr, 1, max / seqW, max / seqH);
+    const k = Math.min(scale ?? Math.min(v.s * v.dpr, 1), max / seqW, max / seqH);
     const w = Math.max(1, Math.round(seqW * k)),
       h = Math.max(1, Math.round(seqH * k));
     const depth = this.targets.length;

@@ -796,7 +796,8 @@ function xfRef(c: Comp, l: Layer, name: XfName, now: number): PropRef {
     name,
     (ct) => {
       const x = xfAt(l, ct, nat, c);
-      return name === "rotation" ? [x.rotation] : name === "opacity" ? [x.opacity * 100] : x[name];
+      const one = { rotation: x.rotation, opacity: x.opacity * 100, rotX: x.rotX, rotY: x.rotY } as Record<string, number>;
+      return name in one ? [one[name]] : (x[name as "anchor" | "position" | "scale" | "orientation" | "poi"] as number[]);
     },
     now,
     l.props[name],
@@ -814,7 +815,18 @@ function propRef(c: Comp, l: Layer, name: string, path: string, p: Prop | undefi
 
 function layerObj(c: Comp, l: Layer, now: number): Obj {
   const xf = (n: XfName) => () => xfRef(c, l, n, now);
-  const transform = obj({ position: xf("position"), scale: xf("scale"), rotation: xf("rotation"), opacity: xf("opacity"), anchorPoint: xf("anchor") });
+  const transform = obj({
+    position: xf("position"),
+    scale: xf("scale"),
+    rotation: xf("rotation"),
+    zRotation: xf("rotation"),
+    xRotation: xf("rotX"),
+    yRotation: xf("rotY"),
+    orientation: xf("orientation"),
+    pointOfInterest: xf("poi"),
+    opacity: xf("opacity"),
+    anchorPoint: xf("anchor"),
+  });
   return obj({
     name: () => l.name,
     index: () => c.layers.indexOf(l) + 1,
