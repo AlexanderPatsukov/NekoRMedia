@@ -354,11 +354,14 @@ function fitView(d: PaintDoc, rot = d.view?.rot ?? 0) {
     my = off + ch / 2;
   const cx = (d.w / 2) * zoom,
     cy = (d.h / 2) * zoom;
-  d.view = { zoom, rot, x: mx - (Math.cos(rot) * cx - Math.sin(rot) * cy), y: my - (Math.sin(rot) * cx + Math.cos(rot) * cy) };
+  const v = { zoom, rot, x: mx - (Math.cos(rot) * cx - Math.sin(rot) * cy), y: my - (Math.sin(rot) * cx + Math.cos(rot) * cy) };
+  // a hidden stage (Paint behind another workspace while a picture opens or the session comes back) has no size:
+  // the fit waits until it has one, or the picture stayed at 2% in the stage's top-left corner
+  if (cw > 64 && ch > 64) d.view = v;
+  return v;
 }
 function view() {
-  if (!doc!.view) fitView(doc!);
-  return doc!.view!;
+  return doc!.view ?? fitView(doc!);
 }
 /** Document point to stage pixels (the view may be zoomed, panned and rotated). */
 function toScreen(p: [number, number]): [number, number] {
