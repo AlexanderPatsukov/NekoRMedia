@@ -9,7 +9,7 @@ import type { Layer, Override, PaintDoc, Rect } from "./doc";
 import { blendIfFlat, blendIfOn, canvas, ctx2d, deepMode, isDeep, layerMask, maskedPixels, writePx } from "./doc";
 const BIF_NONE = new Array(32).fill(0);
 
-import { adjPixels, fullAdj, type Adj } from "./adjust";
+import { adjPixels, applyAdj, fullAdj, HI, tableOf, toneFns, type Adj, type ToneFn } from "./adjust";
 import { hasFx, partsOf } from "./layerfx";
 
 /** Photoshop's blend modes the canvas 2D API does not have (the GPU path draws them exactly). */
@@ -508,11 +508,10 @@ void main() {
 const LUT_N = 33;
 const lutCache = new Map<string, WebGLTexture>();
 /** A correction as a 3D colour table (every adjustment is a per-pixel colour mapping). */
-function lutOf(a: Adj): WebGLTexture {
-  const key = JSON.stringify(a);
+function lutOf(a: Adj, N = LUT_N): WebGLTexture {
+  const key = `${N}|${JSON.stringify(a)}`;
   const hit = lutCache.get(key);
   if (hit) return hit;
-  const N = LUT_N;
   // the table is worked out and kept in floats (half floats on the card), so its entries are not rounded to 8 bits
   const fl = gpuState.float;
   const px = fl ? new Float32Array(N * N * N * 4) : new Uint8ClampedArray(N * N * N * 4);
@@ -1154,6 +1153,49 @@ void main() {
 const GAMMA_FS = `${FLT_HEAD}
 void main() { vec4 c = unp(at(px())); c.rgb = pow(c.rgb, vec3(uV[0])); o = pre(c); }`;
 
+/**
+ * Median per channel over a (2r+1)² window with edges clamped, as the CPU's: for each channel the smallest bin with
+ * more than half the window at or below it, found by halving the range (8 steps; 12 with 16-bit bins of 1/16).
+ * `uThr` ≥ 0: dust & scratches, only pixels that far from the median change.
+ */
+const MEDIAN_FS = `${FLT_HEAD}
+uniform int uR, uQ;
+uniform float uThr;
+vec3 val(ivec2 q) {
+  vec4 c = texelFetch(uSrc, clamp(q, ivec2(0), ivec2(uSize) - 1), 0);
+  return c.a > 0.0 ? c.rgb / c.a : vec3(0.0);
+}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int side = 2 * uR + 1;
+  float hn = float((side * side) >> 1);
+  float q = float(uQ);
+  vec3 lo = vec3(0.0), hi = vec3(255.0 * q);
+  int steps = uQ > 1 ? 12 : 8;
+  for (int k = 0; k < steps; k++) {
+    vec3 mid = floor((lo + hi) * 0.5);
+    vec3 cnt = vec3(0.0);
+    for (int dy = -uR; dy <= uR; dy++)
+      for (int dx = -uR; dx <= uR; dx++) cnt += step(floor(clamp(val(p + ivec2(dx, dy)) * 255.0, 0.0, 255.0) * q + 0.5), mid);
+    vec3 up = vec3(greaterThan(cnt, vec3(hn)));
+    hi = mix(hi, mid, up);
+    lo = mix(mid + 1.0, lo, up);
+  }
+  vec3 m = lo / q;
+  vec4 s = texelFetch(uSrc, p, 0);
+  vec3 sv = s.a > 0.0 ? s.rgb / s.a * 255.0 : vec3(0.0);
+  vec3 r = uThr < 0.0 ? m : mix(sv, m, vec3(greaterThan(abs(sv - m), vec3(uThr))));
+  o = vec4(clamp(r / 255.0, 0.0, 1.0) * s.a, s.a);
+}`;
+/** Some of the original back over a smoothed picture (reduce noise's detail). */
+const MIXBACK_FS = `${FLT_HEAD}
+uniform sampler2D uOrig;
+void main() {
+  vec4 a = unp(at(px()));
+  vec4 b = unp(texture(uOrig, px() / uSize));
+  o = pre(vec4(a.rgb + (b.rgb - a.rgb) * uV[0], a.a));
+}`;
+
 /** A canvas through a filter shader chain; returns a new 2D canvas. */
 class FChain {
   w: number;
@@ -1165,10 +1207,34 @@ class FChain {
     this.h = src.height;
     this.cur = srcOfCanvas(src, 0, 0, true);
   }
-  pass(fsKey: string, fs: string, uni: Record<string, Uni>, ints: string[] = [], extra: [string, WebGLTexture][] = []) {
+  pass(fsKey: string, fs: string, uni: Record<string, Uni>, ints: string[] = [], extra: [string, WebGLTexture | null, (3 | 2)?][] = []) {
     const out = target(this.w, this.h, gpuState.float, false);
     const v = (uni.uV as number[] | undefined) ?? [];
     run(prog(fsKey, fs), out.fb, this.w, this.h, [["uSrc", this.cur.tex], ...extra], { ...uni, uV: [...v, 0, 0, 0, 0, 0, 0, 0, 0].slice(0, 8), uSize: [this.w, this.h], uFlip: 0 }, ["uFlip", ...ints]);
+    if (this.own) release(this.own);
+    this.own = out;
+    this.cur = srcOfTgt(out);
+    return this;
+  }
+  /**
+   * Like `pass`, drawn in strips of `rows` rows with a flush after each, so a heavy shader on a big picture never
+   * keeps the card busy long enough for Windows to reset it.
+   */
+  strips(fsKey: string, fs: string, uni: Record<string, Uni>, ints: string[], rows: number) {
+    const g = gl!;
+    const out = target(this.w, this.h, gpuState.float, false);
+    const v = (uni.uV as number[] | undefined) ?? [];
+    const pr = prog(fsKey, fs);
+    g.enable(g.SCISSOR_TEST);
+    try {
+      for (let y = 0; y < this.h; y += rows) {
+        g.scissor(0, y, this.w, Math.min(rows, this.h - y));
+        run(pr, out.fb, this.w, this.h, [["uSrc", this.cur.tex]], { ...uni, uV: [...v, 0, 0, 0, 0, 0, 0, 0, 0].slice(0, 8), uSize: [this.w, this.h], uFlip: 0 }, ["uFlip", ...ints]);
+        g.flush();
+      }
+    } finally {
+      g.disable(g.SCISSOR_TEST);
+    }
     if (this.own) release(this.own);
     this.own = out;
     this.cur = srcOfTgt(out);
@@ -1194,9 +1260,142 @@ class FChain {
   }
 }
 
+// ------------------------------------------------------------ corrections applied to a canvas
+
+/** Per-channel tone tables (rows red, green, blue; `uTabN` entries over 0..1, looked up between entries as the CPU does). */
+const TONE_FS = `${FLT_HEAD}
+uniform highp sampler2D uTab;
+uniform int uTabN;
+float tone(float v, int ch) {
+  float p = clamp(v, 0.0, 1.0) * float(uTabN - 1);
+  int j = min(uTabN - 2, int(p));
+  return mix(texelFetch(uTab, ivec2(j, ch), 0).r, texelFetch(uTab, ivec2(j + 1, ch), 0).r, p - float(j));
+}
+void main() {
+  vec4 c = unp(at(px()));
+  if (c.a <= 0.0) { o = vec4(0.0); return; }
+  o = pre(vec4(tone(c.r, 0), tone(c.g, 1), tone(c.b, 2), c.a));
+}`;
+/**
+ * Any other correction through a fine 3D colour table; threshold, vibrance and hue/saturation worked out per pixel
+ * with the CPU's formulas (a table bends their hue edges by several levels).
+ */
+const CLUT_FS = `${FLT_HEAD}
+uniform highp sampler3D uLut;
+uniform int uKind;
+uniform float uN;
+vec3 rgb2hsl(vec3 c) {
+  float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+  float l = (mx + mn) * 0.5;
+  if (mx == mn) return vec3(0.0, 0.0, l);
+  float d = mx - mn;
+  float s = l > 0.5 ? d / (2.0 - mx - mn) : d / (mx + mn);
+  float h = mx == c.r ? (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0) : mx == c.g ? (c.b - c.r) / d + 2.0 : (c.r - c.g) / d + 4.0;
+  return vec3(h * 60.0, s, l);
+}
+float hue2(float p, float q, float t) {
+  if (t < 0.0) t += 1.0;
+  if (t > 1.0) t -= 1.0;
+  if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+  if (t < 0.5) return q;
+  if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+  return p;
+}
+vec3 hsl2rgb(float h, float s, float l) {
+  if (s <= 0.0) return vec3(l);
+  float q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+  float p = 2.0 * l - q;
+  float k = mod(mod(h, 360.0) + 360.0, 360.0) / 360.0;
+  return vec3(hue2(p, q, k + 1.0 / 3.0), hue2(p, q, k), hue2(p, q, k - 1.0 / 3.0));
+}
+void main() {
+  vec4 c = unp(at(px()));
+  if (c.a <= 0.0) { o = vec4(0.0); return; }
+  vec3 a;
+  if (uKind == 1) a = vec3(lumW(c.rgb) * 255.0 >= uV[0] ? 1.0 : 0.0);
+  else if (uKind == 2) {
+    float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+    float s0 = mx > 0.0 ? (mx - mn) / mx : 0.0;
+    float skin = c.r > c.g && c.g > c.b ? 0.5 : 1.0;
+    float k = 1.0 + uV[1] + uV[0] * (1.0 - s0) * skin * (uV[0] > 0.0 ? 1.5 : 1.0);
+    float L = lumW(c.rgb);
+    a = L + (c.rgb - L) * k;
+  } else if (uKind == 3) {
+    vec3 x = rgb2hsl(c.rgb);
+    float hh = x.x, s = x.y, l = x.z, ds = uV[1], dl = uV[2];
+    if (uV[3] != 0.0) {
+      hh = mod(mod(uV[0], 360.0) + 360.0, 360.0);
+      s = clamp((ds + 1.0) * 0.25, 0.0, 1.0);
+    } else {
+      hh += uV[0];
+      s = clamp(ds >= 0.0 ? s + (1.0 - s) * ds * s * 1.5 + s * ds * 0.5 : s * (1.0 + ds), 0.0, 1.0);
+    }
+    l = dl >= 0.0 ? l + (1.0 - l) * dl : l * (1.0 + dl);
+    a = hsl2rgb(hh, s, l);
+  } else a = texture(uLut, c.rgb * ((uN - 1.0) / uN) + 0.5 / uN).rgb;
+  o = pre(vec4(a, c.a));
+}`;
+/** Entries a side of the colour table for corrections applied to pixels (finer than the adjustment layers' preview). */
+const CLUT_N = 65;
+function toneTex(f: [ToneFn, ToneFn, ToneFn], n: number): WebGLTexture {
+  const g = gl!;
+  const data = new Float32Array(n * 3);
+  f.forEach((fn, c) => {
+    const t = tableOf(fn, n);
+    for (let i = 0; i < n; i++) data[c * n + i] = t[i] / 255;
+  });
+  const tex = g.createTexture()!;
+  g.bindTexture(g.TEXTURE_2D, tex);
+  g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.NEAREST);
+  g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.NEAREST);
+  g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+  g.pixelStorei(g.UNPACK_ROW_LENGTH, 0);
+  g.pixelStorei(g.UNPACK_SKIP_PIXELS, 0);
+  g.pixelStorei(g.UNPACK_SKIP_ROWS, 0);
+  g.texImage2D(g.TEXTURE_2D, 0, g.R32F, n, 3, 0, g.RED, g.FLOAT, data);
+  return tex;
+}
+/**
+ * A correction applied to a canvas on the graphics card (a new canvas), or null without one. Tone corrections use
+ * the same tables as the CPU, threshold, vibrance and hue/saturation the same formulas; the rest go through a
+ * 65-entry 3D colour table (within a level or so of the CPU).
+ */
+export function gpuAdj(src: HTMLCanvasElement, a0: Adj): HTMLCanvasElement | null {
+  const { width: w, height: h } = src;
+  if (!w || !h || !gpuUsable(w, h)) return null;
+  const a = fullAdj(a0);
+  let tab: WebGLTexture | null = null;
+  try {
+    const ch = new FChain(src);
+    const tf = toneFns(a);
+    if (tf) {
+      // 16-bit pixels are looked up in finer tables, between entries
+      const n = isDeep(src) ? HI : 256;
+      tab = toneTex(tf, n);
+      ch.pass("tone", TONE_FS, { uTabN: n }, ["uTabN"], [["uTab", tab]]);
+    } else {
+      const v = a.v;
+      const [kind, uV] =
+        a.kind === "threshold" ? [1, [v[0] ?? 128]] : a.kind === "vibrance" ? [2, [v[0] / 100, v[1] / 100]] : a.kind === "hsl" ? [3, [v[0], v[1] / 100, v[2] / 100, v[3] ? 1 : 0]] : [0, []];
+      ch.pass("clut", CLUT_FS, { uKind: kind, uN: CLUT_N, uV }, ["uKind"], [["uLut", kind ? null : lutOf(a, CLUT_N), 3]]);
+    }
+    return ch.done();
+  } catch (e) {
+    console.warn("GPU correction failed, using the CPU", e);
+    return null;
+  } finally {
+    if (tab) gl?.deleteTexture(tab);
+  }
+}
+/** A correction applied to a canvas (a new canvas): on the graphics card where it can, else on the CPU. */
+export function runAdj(src: HTMLCanvasElement, a: Adj): HTMLCanvasElement {
+  return gpuAdj(src, a) ?? applyAdj(src, a);
+}
+
 /**
  * The GPU version of a filter, or null when it has none (or the GPU is off); `v` are the filter's raw parameters.
- * Median, dust & scratches, mosaic, offset, gaussian blur (the 2D canvas blur is on the GPU already) stay as they are.
+ * Mosaic, offset, gaussian blur (the 2D canvas blur is on the GPU already) stay as they are.
  */
 export function gpuFilter(kind: string, src: HTMLCanvasElement, v: number[], choice: number, colors: [number, number, number][]): HTMLCanvasElement | null {
   const { width: w, height: h } = src;
@@ -1269,6 +1468,31 @@ export function gpuFilter(kind: string, src: HTMLCanvasElement, v: number[], cho
         gl!.deleteTexture(bt.tex);
         texCache.delete(bl);
         return out;
+      }
+      case "median":
+      case "dust": {
+        const r = Math.max(1, Math.min(20, Math.round(v[0])));
+        const q = isDeep(src) && gpuState.float ? 16 : 1;
+        const perPx = (2 * r + 1) ** 2 * (q > 1 ? 12 : 8);
+        // about 3e9 lookups a strip: well under a second even on a small card
+        const rows = Math.max(1, Math.floor(3e9 / (w * perPx)));
+        return ch.strips("median", MEDIAN_FS, { uR: r, uQ: q, uThr: kind === "dust" ? v[1] : -1 }, ["uR", "uQ"], rows).done();
+      }
+      case "reduceNoise": {
+        // as the CPU: a surface blur, then some of the detail back
+        const r = Math.min(128, Math.round(1 + v[0] / 3)),
+          thr = 6 + v[0] * 3;
+        const orig = ch.cur.tex;
+        ch.pass("sep", SEP_FS, { uKind: 3, uR: r, uDir: [1, 0], uV: [thr] }, ["uKind", "uR"]).pass("sep", SEP_FS, { uKind: 3, uR: r, uDir: [0, 1], uV: [thr] }, ["uKind", "uR"]);
+        if (v[1] > 0) ch.pass("mixback", MIXBACK_FS, { uV: [(v[1] / 100) * 0.45] }, [], [["uOrig", orig]]);
+        return ch.done();
+      }
+      case "smartSharpen": {
+        // as the CPU: a light surface blur against noise, then unsharp masking with a threshold of 2
+        ch.drop();
+        const base = v[2] > 0 ? gpuFilter("surfaceBlur", src, [2, 4 + v[2] * 0.3], 0, colors) : src;
+        if (!base) return null;
+        return gpuFilter("unsharp", base, [v[0], v[1], 2], 0, colors);
       }
       case "lensBlur": {
         // bright parts bloom: blur in a brighter space, then back
