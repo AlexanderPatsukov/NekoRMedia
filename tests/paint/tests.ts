@@ -10,6 +10,7 @@ import { openDocFile, serialize } from "../../src/paint/io";
 import { FILTERS, cpuFilter, type FilterKind } from "../../src/paint/filters";
 import { ADJ_KINDS, applyAdj, defaultAdj, toneFns } from "../../src/paint/adjust";
 import { gpuAdj, gpuFilter, gpuUsable } from "../../src/paint/gpu";
+import { liquifyEngine, type LqTool } from "../../src/paint/liquify";
 import { labMerge, labPlane, toLabMode } from "../../src/paint/colormgmt";
 import { heal, healAsync } from "../../src/paint/retouch";
 import { catmullClark, cube, extrudeFaces, faceCenter, faceNormal, fill, deleteFaces, grid, insetFaces, loopCut, mirror, triangulate, uvSphere, vcount, type MeshData } from "../../src/scene3d/mesh";
@@ -463,6 +464,42 @@ test("graphics card median and dust & scratches match the CPU", () => {
     const g = gpuFilter(kind, c, v, 0, [[0, 0, 0], [255, 255, 255]]);
     ok(g, `${kind}: the graphics card gave nothing`);
     below(maxDiff(readPx(g), readPx(cpuFilter(kind, c, v, 0, { color: "#000000", color2: "#ffffff" }))), 1, `${kind} ${v.join(", ")}`);
+  }
+});
+
+test("graphics card Liquify matches the CPU (8-bit and 16-bit)", () => {
+  setDeep(false);
+  if (!gpuUsable(80, 60)) return;
+  const c8 = noise8(80, 60, 3);
+  // a 16-bit picture with values between the 8-bit steps
+  const c16 = canvas(80, 60, true);
+  writePx(c16, Float32Array.from(readPx(c8), (v, i) => ((i & 3) === 3 ? v : v * 0.97 + 0.37)), 80, 60);
+  const steps: [LqTool, number, number, [number, number]][] = [
+    ["freeze", 60, 45, [0, 0]],
+    ["warp", 30, 20, [4, 3]],
+    ["warp", 34, 23, [4, 3]],
+    ["twirlCw", 40, 30, [0, 0]],
+    ["twirlCcw", 22, 18, [0, 0]],
+    ["bloat", 20, 40, [0, 0]],
+    ["pucker", 55, 25, [0, 0]],
+    ["pushLeft", 45, 35, [-3, 2]],
+    ["warp", 2, 58, [6, -4]],
+    ["smooth", 38, 28, [0, 0]],
+    ["reconstruct", 30, 22, [0, 0]],
+    ["thaw", 62, 47, [0, 0]],
+    ["warp", 58, 44, [5, -2]],
+  ];
+  for (const [src, tol] of [[c8, 2], [c16, 0.5]] as const) {
+    const g = liquifyEngine(src, true);
+    // a card without float buffers keeps Liquify on the CPU
+    if (!g) return;
+    const p = liquifyEngine(src, false)!;
+    for (const e of [g, p]) for (const [lt, x, y, mv] of steps) e.dab(lt, x, y, 14, 0.6, 0.5, mv);
+    const a = g.result();
+    g.free();
+    ok(a, "the graphics card gave nothing");
+    ok(isDeep(a) === isDeep(src), "the result keeps the picture's depth");
+    below(maxDiff(readPx(a), readPx(p.result()!)), tol, isDeep(src) ? "16-bit" : "8-bit");
   }
 });
 
