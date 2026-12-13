@@ -133,3 +133,56 @@ pub fn working_encoders() -> Vec<String> {
     }
     ok
 }
+
+/// The YUV matrix to turn a video's pixels into RGB with (ffmpeg's `in_color_matrix`): its own tag, or for an untagged
+/// one what players and the webview's preview assume, BT.709 from 720 lines up and BT.601 below. ffmpeg alone reads
+/// every untagged video as BT.601, so an untagged HD clip came out of the export (and its preview proxy) in other
+/// colours than the preview showed.
+pub fn source_matrix(path: &str, height: u32) -> &'static str {
+    let tag = ffprobe()
+        .ok()
+        .and_then(|mut c| {
+            c.args(["-select_streams", "v:0", "-show_entries", "stream=color_space", "-of", "csv=p=0"])
+                .arg(path)
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+        })
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    matrix_for(&tag, height)
+}
+
+/// `source_matrix` for a stream's `color_space` tag as ffprobe prints it.
+pub fn matrix_for(tag: &str, height: u32) -> &'static str {
+    match tag.split(',').next().unwrap_or("").trim() {
+        "" | "unknown" | "reserved" => {
+            if height >= 720 {
+                "bt709"
+            } else {
+                "bt601"
+            }
+        }
+        _ => "auto",
+    }
+}
+
+#[cfg(test)]
+mod matrix_tests {
+    use super::matrix_for;
+
+    #[test]
+    fn untagged_hd_reads_as_bt709_and_sd_as_bt601() {
+        assert_eq!(matrix_for("", 1080), "bt709");
+        assert_eq!(matrix_for("unknown", 720), "bt709");
+        assert_eq!(matrix_for("unknown", 576), "bt601");
+        assert_eq!(matrix_for("reserved\n", 2160), "bt709");
+    }
+
+    #[test]
+    fn a_tag_is_kept() {
+        assert_eq!(matrix_for("bt709", 480), "auto");
+        assert_eq!(matrix_for("smpte170m", 1080), "auto");
+        assert_eq!(matrix_for("bt2020nc", 2160), "auto");
+    }
+}

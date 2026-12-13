@@ -201,9 +201,11 @@ pub fn build_play_file(
     if plan.mode == "remux" {
         cmd.args(["-c:v", "copy"]);
     } else {
-        // preview proxy: fast H.264, at most 1920 wide, keyframe every 15 frames for snappy scrubbing
+        // preview proxy: fast H.264, at most 1920 wide, keyframe every 15 frames for snappy scrubbing; an untagged HD
+        // source is read as BT.709 (ffmpeg alone would take BT.601 and shift its colours on the way to BT.709)
+        let m = ffmpeg::source_matrix(&info.path, info.height);
         cmd.args([
-            "-vf", format!("scale='min(1920,iw)':-2:out_color_matrix=bt709:out_range=tv,format=yuv420p,{}", crate::export::BT709_TAGS).as_str(),
+            "-vf", format!("scale='min(1920,iw)':-2:in_color_matrix={m}:out_color_matrix=bt709:out_range=tv,format=yuv420p,{}", crate::export::BT709_TAGS).as_str(),
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-g", "15", "-pix_fmt", "yuv420p",
         ]);
     }

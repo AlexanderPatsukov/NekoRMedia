@@ -482,8 +482,10 @@ impl VideoReader {
         let mut cmd = ffmpeg::ffmpeg()?;
         cmd.args(["-ss", &format!("{start_src:.6}")]).arg("-i").arg(path);
         cmd.args(["-t", &format!("{dur_src:.6}"), "-an"]);
+        // an untagged HD clip is read as BT.709, as the preview shows it (ffmpeg alone would take BT.601)
+        let m = ffmpeg::source_matrix(path, natural.1);
         let vf = format!(
-            "setpts=(PTS-STARTPTS)/{speed:.6},fps={seq_fps:.6},scale={w}:{h}:flags=bicubic,format=rgba"
+            "setpts=(PTS-STARTPTS)/{speed:.6},fps={seq_fps:.6},scale={w}:{h}:flags=bicubic:in_color_matrix={m},format=rgba"
         );
         cmd.args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
         cmd.stdout(Stdio::piped()).stderr(Stdio::null());
