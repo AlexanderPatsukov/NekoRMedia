@@ -8457,6 +8457,7 @@ export function buildPaint(): HTMLElement {
       selectSubject,
       menus: allMenus,
       addDoc,
+      closeDoc,
       PaintDoc,
       O,
     };
