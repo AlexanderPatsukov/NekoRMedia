@@ -242,9 +242,10 @@ function drawLayers(g: GLRenderer, p: Project, time: number, key: string, chain:
     else {
       const src = sourceFor(c, key);
       // a video's picture is uploaded again only when it is current (while its element seeks, the last one stays)
-      const fresh = c.kind === "video" && !!videoFor(key + c.id)?.fresh;
+      const v = c.kind === "video" ? videoFor(key + c.id) : null;
+      const fresh = !!v?.fresh;
       // decoding or building a preview file: show the layer bounds instead of a hole
-      if (src) g.drawLayer(src, null, [x.w, x.h], m, opacity, d.fx, d.tx, fresh, [W, H], blend);
+      if (src) g.drawLayer(src, null, [x.w, x.h], m, opacity, d.fx, d.tx, fresh, [W, H], blend, v?.texKey);
       else if (c.kind === "video") g.drawLayer(null, "#202020", [x.w, x.h], m, opacity, [], d.tx, false, [W, H]);
     }
   }

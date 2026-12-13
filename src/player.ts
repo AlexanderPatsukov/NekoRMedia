@@ -299,9 +299,10 @@ function drop(id: string) {
  * is current. While it seeks or waits for data it has none: the monitor keeps the last one it drew (it used to draw an
  * empty grey box, which blinked whenever playback pulled the element back in step). None before its first picture.
  */
-export function videoFor(key: string): { el: TexImageSource; fresh: boolean; time: number | null } | null {
+export function videoFor(key: string): { el: TexImageSource; fresh: boolean; time: number | null; texKey?: object } | null {
   const n = natives.get(key);
-  if (n) return n.img ? { el: n.img, fresh: n.fresh, time: n.t } : null;
+  // the own decoder's picture is a new ImageData each frame: its texture belongs to the clip's decoder (`n`)
+  if (n) return n.img ? { el: n.img, fresh: n.fresh, time: n.t, texKey: n } : null;
   const s = pool.get(key);
   if (!s || !(s.el instanceof HTMLVideoElement)) return null;
   if (s.el.readyState >= 2 && !s.el.seeking) {
