@@ -37,6 +37,9 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["directml"] }
 clipboard-win = "5"
+# frames for the monitor through memory shared with the webview (vshare.rs); both already in the build through wry
+webview2-com = "0.39"
+windows-core = "0.62"
 # stream keys kept encrypted for the user (DPAPI); the windows a window capture can show; a 1 ms timer while recording
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_Media"] }
 # the own screen capture (Desktop Duplication from Rust, see dda.rs); already in the build through cpal's dependencies
