@@ -1,6 +1,6 @@
 // Program monitor: GPU canvas compositing of the sequence at the playhead + on-canvas transform gizmo.
 import { planFrame, shakeOffset, type LayerDraw } from "./fx";
-import { GLRenderer, type BlendMode, type Mat } from "./gl";
+import { GLRenderer, type BlendMode, type Mat, type Src } from "./gl";
 import { t } from "./i18n";
 import { ensureProp, propAt, setPropValue } from "./keyframes";
 import type { Clip, Project, PropName } from "./model";
@@ -175,7 +175,7 @@ export function visibleLayers(time: number): Clip[] {
 }
 
 /** `key` prefixes the clip id with the nest clips it sits in (see slotFor in player.ts). */
-function sourceFor(c: Clip, key: string): TexImageSource | null {
+function sourceFor(c: Clip, key: string): Src | null {
   switch (c.kind) {
     case "video":
       return videoFor(key + c.id)?.el ?? null;

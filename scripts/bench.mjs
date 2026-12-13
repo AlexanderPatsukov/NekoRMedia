@@ -2,6 +2,7 @@
 //   npm run bench            both
 //   npm run bench -- paint   Paint only (brush, filters, eyedropper, selections, Liquify on 4000² and 8000²)
 //   npm run bench -- video   editing only (formats, missed frames, seeking, monitor against export, memory)
+//   npm run bench -- layers  a few minutes: three layers, 1080p60 and 4K60 on the own decoder, monitor against export
 // It makes test clips with the bundled ffmpeg (src-tauri/binaries, once, into node_modules/.cache/nv-bench), serves
 // the app's dev server itself with a few /__bench routes, starts `tauri dev`, and the page (bench/run.ts) drives the
 // app. The report goes to bench-results.md (and .json) and to the terminal. Nothing the bench does is saved: see
@@ -15,7 +16,7 @@ import { createServer } from "vite";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const win = process.platform === "win32";
-const parts = process.argv.slice(2).filter((a) => a === "paint" || a === "video");
+const parts = process.argv.slice(2).filter((a) => a === "paint" || a === "video" || a === "layers");
 if (!parts.length) parts.push("paint", "video");
 const run = promisify(execFile);
 

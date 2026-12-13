@@ -264,7 +264,41 @@ in vec2 a_pos;
 out vec2 v_uv;
 void main() { v_uv = a_pos; gl_Position = vec4(a_pos * 2.0 - 1.0, 0.0, 1.0); }`;
 
-type Src = TexImageSource;
+/**
+ * A frame of the app's own decoder (vdec.rs): NV12, a plane of luma then one of interleaved Cb Cr at half size, limited
+ * range. `matrix`: 0 BT.601, 1 BT.709, 2 BT.2020. Turned into RGB on the card: RGBA crossing from Rust was 2.7 times
+ * the bytes, converted on the processor.
+ */
+export interface YuvFrame {
+  yuv: true;
+  w: number;
+  h: number;
+  y: Uint8Array;
+  uv: Uint8Array;
+  matrix: number;
+}
+export type Src = TexImageSource | YuvFrame;
+/** Kr, Kb of each matrix code */
+const YUV_K: [number, number][] = [
+  [0.299, 0.114],
+  [0.2126, 0.0722],
+  [0.2627, 0.0593],
+];
+const YUV_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D y_luma;
+uniform sampler2D y_chroma;
+uniform vec2 y_k;
+out vec4 o;
+void main() {
+  float y = (texture(y_luma, v_uv).r * 255.0 - 16.0) / 219.0;
+  vec2 c = (texture(y_chroma, v_uv).rg * 255.0 - 128.0) / 224.0;
+  float r = y + 2.0 * (1.0 - y_k.x) * c.y;
+  float b = y + 2.0 * (1.0 - y_k.y) * c.x;
+  float g = (y - y_k.x * r - y_k.y * b) / (1.0 - y_k.x - y_k.y);
+  o = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+}`;
 /** A texture already on the GPU (the frame snapshot under an adjustment layer, a nested frame); rows are bottom-up. */
 export interface GLTex {
   glTex: WebGLTexture;
@@ -331,6 +365,9 @@ export class GLRenderer {
   gl: WebGL2RenderingContext;
   private prog: WebGLProgram;
   private blur: WebGLProgram;
+  private yuv: WebGLProgram;
+  /** own-decoder frames: their planes and the RGBA texture they are turned into, by clip (texKey) */
+  private yuvCache = new WeakMap<object, { y: WebGLTexture; uv: WebGLTexture; fb: WebGLFramebuffer; tex: WebGLTexture; w: number; h: number; stamp: number }>();
   private quad: WebGLVertexArrayObject;
   private loc = new Map<string, WebGLUniformLocation | null>();
   private texCache = new WeakMap<object, { tex: WebGLTexture; w: number; h: number; stamp: number }>();
@@ -417,6 +454,7 @@ export class GLRenderer {
     this.gl = gl;
     this.prog = compile(gl, VS, FS);
     this.blur = compile(gl, BLIT_VS, BLUR_FS);
+    this.yuv = compile(gl, BLIT_VS, YUV_FS);
     this.quad = gl.createVertexArray()!;
     gl.bindVertexArray(this.quad);
     const buf = gl.createBuffer();
@@ -428,7 +466,7 @@ export class GLRenderer {
   }
 
   private u(prog: WebGLProgram, name: string) {
-    const k = (prog === this.prog ? "m:" : "b:") + name;
+    const k = (prog === this.prog ? "m:" : prog === this.blur ? "b:" : "y:") + name;
     if (!this.loc.has(k)) this.loc.set(k, this.gl.getUniformLocation(prog, name));
     return this.loc.get(k)!;
   }
@@ -467,6 +505,7 @@ export class GLRenderer {
    * came late.
    */
   private texFor(src: Src, dynamic: boolean, texKey?: object): { tex: WebGLTexture; w: number; h: number } {
+    if ("yuv" in src) return this.yuvTex(src, dynamic, texKey ?? src);
     const gl = this.gl;
     const key = texKey ?? (src as unknown as object);
     let e = this.texCache.get(key);
@@ -491,6 +530,63 @@ export class GLRenderer {
       e.h = h;
       e.stamp = this.stamp;
     }
+    return e;
+  }
+
+  /** An own-decoder frame as an RGBA texture: its planes uploaded (a third of RGBA's bytes) and turned into RGB here. */
+  private yuvTex(src: YuvFrame, dynamic: boolean, key: object): { tex: WebGLTexture; w: number; h: number } {
+    const gl = this.gl;
+    const { w, h } = src;
+    let e = this.yuvCache.get(key);
+    if (!e) {
+      const mk = () => {
+        const t = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        return t;
+      };
+      e = { y: mk(), uv: mk(), tex: mk(), fb: gl.createFramebuffer()!, w: 0, h: 0, stamp: -1 };
+      this.yuvCache.set(key, e);
+    }
+    if (e.stamp >= 0 && !(dynamic && e.stamp !== this.stamp)) return e;
+    if (e.w !== w || e.h !== h) {
+      gl.bindTexture(gl.TEXTURE_2D, e.y);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+      gl.bindTexture(gl.TEXTURE_2D, e.uv);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, w / 2, h / 2, 0, gl.RG, gl.UNSIGNED_BYTE, null);
+      gl.bindTexture(gl.TEXTURE_2D, e.tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, e.fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, e.tex, 0);
+      e.w = w;
+      e.h = h;
+    }
+    // rows of any width (a plane's rows are not padded to 4 bytes)
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, e.uv);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w / 2, h / 2, gl.RG, gl.UNSIGNED_BYTE, src.uv);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, e.y);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RED, gl.UNSIGNED_BYTE, src.y);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    // the texture's first row is the picture's top, as an uploaded picture's
+    gl.disable(gl.BLEND);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.useProgram(this.yuv);
+    gl.bindVertexArray(this.quad);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, e.fb);
+    gl.viewport(0, 0, w, h);
+    gl.uniform1i(this.u(this.yuv, "y_luma"), 0);
+    gl.uniform1i(this.u(this.yuv, "y_chroma"), 1);
+    const [kr, kb] = YUV_K[src.matrix] ?? YUV_K[1];
+    gl.uniform2f(this.u(this.yuv, "y_k"), kr, kb);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.target);
+    e.stamp = this.stamp;
     return e;
   }
 

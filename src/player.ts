@@ -7,6 +7,7 @@ import { rt } from "./media";
 import { applyAudio, onDenoiseReady, processedUrl, resumeAudio } from "./audiofx";
 import { S, emit, emitNow } from "./store";
 import { api, isTauri } from "./backend";
+import type { YuvFrame } from "./gl";
 
 interface Slot {
   /** a video clip's: a <video>; an audio clip's: an <audio>, which leaves a file's picture undecoded */
@@ -34,9 +35,10 @@ interface Native {
   height: number;
   w: number;
   h: number;
-  img: ImageData | null;
-  /** the shared memory `img` lies on (given back to the webview when the next frame replaces it) */
-  mem: ArrayBuffer | null;
+  /** the frame shown (NV12, on the clip's ring of shared memory or in an answer) */
+  img: YuvFrame | null;
+  /** the ring of shared memory the decoder writes this clip's frames to (0: none yet) */
+  ring: number;
   /** source time of the frame in `img` */
   t: number | null;
   /** a request is on its way */
@@ -68,7 +70,7 @@ export function setNativeDecode(on: boolean) {
   invalidate();
 }
 
-/** At most this many pixels on the longer side: enough for the monitor, and frames cross from Rust as RGBA. */
+/** At most this many pixels on the longer side: enough for the monitor (frames cross from Rust uncompressed). */
 const NATIVE_MAX = 1920;
 
 function nativeFor(c: Clip, key: string): Native | null {
@@ -84,63 +86,70 @@ function nativeFor(c: Clip, key: string): Native | null {
     n = undefined;
   }
   if (!n) {
-    n = { path: m.path, height: m.height, w, h, img: null, mem: null, t: null, busy: false, done: null, seq: 0, synced: 0, fresh: false, lag: 0 };
+    n = { path: m.path, height: m.height, w, h, img: null, ring: 0, t: null, busy: false, done: null, seq: 0, synced: 0, fresh: false, lag: 0 };
     natives.set(key, n);
   }
   return n;
 }
 
 /**
- * WebView2's shared memory (Windows): frames arrive as an ArrayBuffer over memory the decoder wrote, tagged with the
- * request they answer; an answer carrying an 8 MB frame took about 60 ms. Null where the webview has none.
+ * WebView2's shared memory (Windows): each clip's decoder writes its frames into a ring of buffers handed to the page
+ * once ("sharedbufferreceived" tagged `{vring, slot}`), and an answer names the slot its frame lies in (vshare.rs).
+ * Null where the webview has none: frames then come in the answers.
  */
 interface WebView2 {
-  addEventListener(type: "sharedbufferreceived", fn: (e: { getBuffer(): ArrayBuffer; additionalData?: { vdec?: number } }) => void): void;
+  addEventListener(type: "sharedbufferreceived", fn: (e: { getBuffer(): ArrayBuffer; additionalData?: { vring?: number; slot?: number } }) => void): void;
   releaseBuffer(b: ArrayBuffer): void;
 }
 const wv2: WebView2 | null = (globalThis as unknown as { chrome?: { webview?: WebView2 } }).chrome?.webview ?? null;
-/** frames that arrived before their answer, and answers waiting for their frame, by request id */
-const sharedIn = new Map<number, ArrayBuffer>();
-const sharedWait = new Map<number, (b: ArrayBuffer | null) => void>();
-let sharedId = 0;
-/** shared memory failed once (no frame came): frames come in the answers from then on */
+/** the rings' buffers by ring id and slot, and who waits for one */
+const rings = new Map<number, ArrayBuffer[]>();
+const ringWait = new Map<number, () => void>();
+/** shared memory failed once (a ring's buffers never came): frames come in the answers from then on */
 let sharedOff = !wv2;
 wv2?.addEventListener("sharedbufferreceived", (e) => {
-  const id = e.additionalData?.vdec;
-  if (typeof id !== "number") return;
-  const b = e.getBuffer();
-  const w = sharedWait.get(id);
-  if (w) {
-    sharedWait.delete(id);
-    w(b);
-  } else sharedIn.set(id, b);
+  const { vring, slot } = e.additionalData ?? {};
+  if (typeof vring !== "number" || typeof slot !== "number") return;
+  let r = rings.get(vring);
+  if (!r) rings.set(vring, (r = []));
+  r[slot] = e.getBuffer();
+  ringWait.get(vring)?.();
 });
 /** How the own decoder's frames reach the page now (for the bench). */
 export function nativeVia(): "shared" | "answer" {
   return sharedOff ? "answer" : "shared";
 }
-function sharedFrame(id: number): Promise<ArrayBuffer | null> {
-  const b = sharedIn.get(id);
-  if (b) {
-    sharedIn.delete(id);
-    return Promise.resolve(b);
-  }
+function ringSlot(ring: number, slot: number): Promise<ArrayBuffer | null> {
+  const b = rings.get(ring)?.[slot];
+  if (b) return Promise.resolve(b);
   return new Promise((done) => {
     const to = setTimeout(() => {
-      sharedWait.delete(id);
+      ringWait.delete(ring);
       done(null);
     }, 1000);
-    sharedWait.set(id, (b) => (clearTimeout(to), done(b)));
+    ringWait.set(ring, () => {
+      const b = rings.get(ring)?.[slot];
+      if (!b) return;
+      clearTimeout(to);
+      ringWait.delete(ring);
+      done(b);
+    });
   });
 }
-function release(b: ArrayBuffer | null) {
-  if (!b || !wv2) return;
-  try {
-    wv2.releaseBuffer(b);
-  } catch {
-    // already given back
+function dropRing(ring: number) {
+  for (const b of rings.get(ring) ?? []) {
+    try {
+      if (b) wv2?.releaseBuffer(b);
+    } catch {
+      // already given back
+    }
   }
+  rings.delete(ring);
+  ringWait.delete(ring);
 }
+
+/** Bytes before the pixels in an answer (vdec.rs HEADER). */
+const HEADER = 32;
 
 /**
  * Asks for the frame at source time `t` (one request at a time; the latest time wins on the next tick). `rate`: how
@@ -150,55 +159,49 @@ function pull(key: string, n: Native, t: number, mediaId: string, rate = 0) {
   const playing = S.playing && S.playRate !== 0;
   if (n.busy || (!playing && n.done !== null && Math.abs(n.done - t) < 1e-6)) return;
   n.busy = true;
-  const id = sharedOff ? null : ++sharedId;
   const ask = playing ? Math.max(0, t + Math.min(0.1, n.lag) * rate) : t;
   const t0 = performance.now();
   api
-    .vdecFrame(key, n.path, n.w, n.h, n.height, ask, n.t, playing ? 30 : 600, id)
+    .vdecFrame(key, n.path, n.w, n.h, n.height, ask, n.t, playing ? 30 : 600, sharedOff ? null : n.ring)
     .then(async (buf) => {
       const dv = new DataView(buf);
       const ft = dv.getFloat64(0, true);
       const w = dv.getUint32(8, true);
       const h = dv.getUint32(12, true);
-      let px: Uint8ClampedArray<ArrayBuffer> | null = null;
+      const matrix = dv.getUint32(16, true);
+      const ring = dv.getUint32(20, true);
+      const slot = dv.getUint32(24, true);
+      const len = (w * h * 3) / 2;
       let mem: ArrayBuffer | null = null;
-      if (w > 0 && buf.byteLength >= 16 + w * h * 4) px = new Uint8ClampedArray(buf, 16, w * h * 4);
-      else if (w > 0 && id !== null) {
-        mem = await sharedFrame(id);
-        if (mem && mem.byteLength >= w * h * 4) px = new Uint8ClampedArray(mem, 0, w * h * 4);
-        else if (!mem) {
-          // no frame came: from now on they come in the answers
+      let at = HEADER;
+      if (w > 0 && ring === 0 && buf.byteLength >= HEADER + len) mem = buf;
+      else if (w > 0 && ring !== 0) {
+        if (natives.get(key) === n && ring !== n.ring) {
+          // the decoder made the clip a new ring: the old one is not written any more
+          if (n.ring) dropRing(n.ring);
+          n.ring = ring;
+        }
+        mem = await ringSlot(ring, slot);
+        at = 0;
+        if (!mem) {
           console.warn("own decoder: no frame through shared memory, sending them in the answers");
           sharedOff = true;
-        }
+        } else if (mem.byteLength < len) mem = null;
       }
       n.busy = false;
-      if (natives.get(key) !== n) return release(mem);
+      if (natives.get(key) !== n) {
+        if (ring && ring !== n.ring) dropRing(ring);
+        return;
+      }
       if (playing) n.lag = n.lag ? n.lag * 0.8 + ((performance.now() - t0) / 1000) * 0.2 : (performance.now() - t0) / 1000;
-      if (px) {
-        // a frame on shared memory is shown as it lies there; the one it replaces goes back
-        let onMem: ImageData | null = null;
-        if (mem) {
-          try {
-            onMem = new ImageData(px, w, h);
-          } catch {
-            // a webview that will not lay a picture over read-only memory: copied, as from an answer
-          }
-        }
-        if (onMem) n.img = onMem;
-        else {
-          if (!n.img || n.mem || n.img.width !== w || n.img.height !== h) n.img = new ImageData(w, h);
-          n.img.data.set(px);
-        }
-        release(n.mem);
-        n.mem = onMem ? mem : null;
-        if (!onMem) release(mem);
+      if (mem) {
+        n.img = { yuv: true, w, h, matrix, y: new Uint8Array(mem, at, w * h), uv: new Uint8Array(mem, at + w * h, len - w * h) };
         n.t = ft;
         n.seq++;
         invalidate();
-      } else release(mem);
+      }
       // a frame (new or the one already shown) answers this time; "not decoded yet" is asked again
-      n.done = ft >= 0 && (px || w === 0) ? t : null;
+      n.done = ft >= 0 && (mem || w === 0) ? t : null;
     })
     .catch((e) => {
       n.busy = false;
@@ -214,8 +217,8 @@ function pull(key: string, n: Native, t: number, mediaId: string, rate = 0) {
 function dropNative(key: string) {
   const n = natives.get(key);
   if (!n || !natives.delete(key)) return;
-  release(n.mem);
-  n.mem = null;
+  if (n.ring) dropRing(n.ring);
+  n.img = null;
   void api.vdecClose(key).catch(() => {});
 }
 let playStartWall = 0;
@@ -299,9 +302,9 @@ function drop(id: string) {
  * is current. While it seeks or waits for data it has none: the monitor keeps the last one it drew (it used to draw an
  * empty grey box, which blinked whenever playback pulled the element back in step). None before its first picture.
  */
-export function videoFor(key: string): { el: TexImageSource; fresh: boolean; time: number | null; texKey?: object } | null {
+export function videoFor(key: string): { el: TexImageSource | YuvFrame; fresh: boolean; time: number | null; texKey?: object } | null {
   const n = natives.get(key);
-  // the own decoder's picture is a new ImageData each frame: its texture belongs to the clip's decoder (`n`)
+  // the own decoder's picture is a new frame object each time: its textures belong to the clip's decoder (`n`)
   if (n) return n.img ? { el: n.img, fresh: n.fresh, time: n.t, texKey: n } : null;
   const s = pool.get(key);
   if (!s || !(s.el instanceof HTMLVideoElement)) return null;
