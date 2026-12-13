@@ -5,7 +5,7 @@ import { ADJ_KINDS, applyAdj, defaultAdj } from "../src/paint/adjust";
 import { rgbOf } from "../src/paint/brush";
 import { canvas, ctx2d } from "../src/paint/doc";
 import { FILTERS, cpuFilter, type FilterKind } from "../src/paint/filters";
-import { gpuFilter, gpuState } from "../src/paint/gpu";
+import { gpuAdj, gpuFilter, gpuReadView, gpuState } from "../src/paint/gpu";
 import { t } from "../src/i18n";
 import { errText, frame, frames, inFrame, log, mb, memory, ms, reads, readsNow, resetReads, sleep, stats, table, type Stats } from "./lib";
 
@@ -135,7 +135,10 @@ interface SizeResult {
   size: string;
   make: number;
   memMB: number | null;
+  /** all ten layers composed again where the stage composes them (on the card when it can) */
   composite: number;
+  /** the composed picture brought up to memory, as saving, copying or a 2D fallback needs it */
+  readBack: number;
   strokes: { brush: number; d: Drag }[];
   picks: { all: boolean; s: Stats; reads: number }[];
   sel: { name: string; ms: number; reads: string }[];
@@ -157,7 +160,7 @@ function readsCell(r: ReturnType<typeof readsNow>) {
 
 async function oneSize(w: number, depth: 8 | 16): Promise<SizeResult> {
   const p = P();
-  const res: SizeResult = { size: `${w}² ${depth}-bit`, make: 0, memMB: null, composite: 0, strokes: [], picks: [], sel: [], liquify: { open: 0, d: null } };
+  const res: SizeResult = { size: `${w}² ${depth}-bit`, make: 0, memMB: null, composite: 0, readBack: 0, strokes: [], picks: [], sel: [], liquify: { open: 0, d: null } };
   log(`paint ${res.size}: making the picture`);
   const t0 = performance.now();
   const d = makeDoc(w, depth);
@@ -166,7 +169,15 @@ async function oneSize(w: number, depth: 8 | 16): Promise<SizeResult> {
   res.make = performance.now() - t0;
   const m = await memory();
   res.memMB = m ? m.ws / 1e6 : null;
-  res.composite = timed(() => p.composite(), (c) => c).ms;
+  // the stage's composition: the document marked changed, composed again, and one pixel read to wait for the card
+  res.composite = timed(() => {
+    d.rev++;
+    p.picture();
+    gpuReadView([0, 0, 1, 1]);
+  }).ms;
+  d.rev++;
+  p.picture();
+  res.readBack = timed(() => p.composite(), (c) => c).ms;
   const el = stage();
   // brush strokes: a small and a big brush, 120 moves each
   p.setTool("brush");
@@ -287,9 +298,19 @@ async function filtersOn(sizes: number[]): Promise<FilterRow[]> {
     for (const w of sizes) {
       if (w !== sizes[0] && !(row.t4k < 8000)) break;
       try {
-        const r = timed(() => applyAdj(src[w], defaultAdj(kind)), (c) => c);
+        // as the editor runs it (runAdj): on the card where it can
+        let gpu = false;
+        const r = timed(
+          () => {
+            const fast = gpuAdj(src[w], defaultAdj(kind));
+            gpu = !!fast;
+            return fast ?? applyAdj(src[w], defaultAdj(kind));
+          },
+          (c) => c,
+        );
         if (w === sizes[0]) {
           row.t4k = r.ms;
+          row.gpu = gpu;
           row.reads = readsCell(r.reads);
         } else row.t8k = r.ms;
       } catch (e) {
@@ -310,7 +331,7 @@ export async function benchPaint(): Promise<{ md: string; json: unknown }> {
     try {
       sizes.push(await oneSize(w, depth));
     } catch (e) {
-      sizes.push({ size: `${w}² ${depth}-bit`, make: 0, memMB: null, composite: 0, strokes: [], picks: [], sel: [], liquify: { open: 0, d: null }, error: errText(e) });
+      sizes.push({ size: `${w}² ${depth}-bit`, make: 0, memMB: null, composite: 0, readBack: 0, strokes: [], picks: [], sel: [], liquify: { open: 0, d: null }, error: errText(e) });
     }
   }
   const filters = await filtersOn([4000, 8000]);
@@ -319,8 +340,8 @@ export async function benchPaint(): Promise<{ md: string; json: unknown }> {
   md.push("### Картинка из 10 слоёв", "");
   md.push(
     table(
-      ["Картинка", "Создание, мс", "Память, МБ", "Сведение слоёв, мс", "Ошибка"],
-      sizes.map((s) => [s.size, ms(s.make), s.memMB === null ? "–" : mb(s.memMB), ms(s.composite), s.error ?? ""]),
+      ["Картинка", "Создание, мс", "Память, МБ", "Сведение слоёв, мс", "Вся картинка с карты в память, мс", "Ошибка"],
+      sizes.map((s) => [s.size, ms(s.make), s.memMB === null ? "–" : mb(s.memMB), ms(s.composite), ms(s.readBack), s.error ?? ""]),
     ),
     "",
   );
