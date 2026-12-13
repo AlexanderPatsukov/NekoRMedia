@@ -251,6 +251,10 @@ export const api = {
   prepare: (id: string, info: MediaInfo) => invoke<PlayPlan>("prepare_media", { id, info }),
   thumbnails: (info: MediaInfo, count: number) => invoke<string[]>("media_thumbnails", { info, count }),
   waveform: (path: string) => invoke<ArrayBuffer>("media_waveform", { path }),
+  /** a frame from the monitor's own decoder: 16-byte header (f64 time, u32 width, u32 height; width 0: no new picture) and RGBA */
+  vdecFrame: (key: string, path: string, w: number, h: number, height: number, t: number, have: number | null, waitMs: number) =>
+    invoke<ArrayBuffer>("vdec_frame", { key, path, w, h, height, t, have, waitMs }),
+  vdecClose: (key: string) => invoke<void>("vdec_close", { key }),
   /** a camera raw file, demosaiced to linear RGB (see src-tauri/src/raw.rs for the layout) */
   decodeRaw: (path: string) => invoke<ArrayBuffer>("decode_raw", { path }),
   decodeImage: (path: string) => invoke<ArrayBuffer>("decode_image", { path }),

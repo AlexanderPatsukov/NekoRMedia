@@ -10,6 +10,7 @@ import { allClips, sequenceDuration } from "./model";
 import { S, edit, emit, nestTrail, openSeqId, otherClipLists } from "./store";
 import { refitNests, rescaleProject, type FitMode } from "./rescale";
 import { autosaveOpts, setAutosaveOpts } from "./project";
+import { nativeDecode, setNativeDecode } from "./player";
 import { rasterRatio, renderText } from "./text";
 import { dialog, field, h, icon, iconButton, select, shortDuration, toast } from "./ui";
 
@@ -150,6 +151,11 @@ export function settingsDialog() {
       t("settings.ffmpeg"),
       st?.ffmpeg ? h("div", { class: "mono-path" }, st.ffmpegVersion ?? st.ffmpeg, h("br"), st.ffmpeg) : h("div", { class: "warnline" }, icon("warn", 13), t("settings.ffmpegMissing")),
     ),
+    field(
+      t("settings.decoder"),
+      select([["native", t("settings.decoderNative")], ["webview", t("settings.decoderWebview")]], nativeDecode() ? "native" : "webview", (v) => setNativeDecode(v === "native")),
+    ),
+    h("p", { class: "keys-note", style: "margin:0" }, t("settings.decoderNote")),
     st ? field(t("exp.encoder"), h("div", { class: "mono-path" }, st.encoders.join(", "))) : null,
     st ? field(t("settings.cache"), h("div", { class: "mono-path" }, st.cacheDir)) : null,
     st ? field(t("settings.pasted"), h("div", { class: "mono-path" }, st.pastedDir)) : null,
