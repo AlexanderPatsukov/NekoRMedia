@@ -846,27 +846,54 @@ export function gpuNear(src: HTMLCanvasElement, x: number, y: number, tol: numbe
   const { width: w, height: h } = src;
   if (!gpuUsable(w, h)) return null;
   try {
-    const g = gl!;
     const had = texCache.has(src);
-    const tex = texOf(src).tex;
-    const tw = bits ? Math.ceil(w / 32) : w;
-    const t = target(tw, h, false, false);
-    let out: { bits: Uint8Array; rowBytes: number } | HTMLCanvasElement;
-    try {
-      run(prog("near", NEAR_FS), t.fb, tw, h, [["uSrc", tex]], { uSize: [w, h], uSeed: [x, y], uTol: tol, uBits: bits ? 1 : 0 }, ["uSize", "uSeed", "uBits"]);
-      if (bits) {
-        const px = new Uint8Array(tw * h * 4);
-        g.readPixels(0, 0, tw, h, g.RGBA, g.UNSIGNED_BYTE, px);
-        out = { bits: px, rowBytes: tw * 4 };
-      } else out = toCanvas(t);
-    } finally {
-      release(t);
-    }
+    const out = nearOn(texOf(src).tex, w, h, x, y, tol, bits);
     if (!had) dropTex(src);
     return out;
   } catch (e) {
     console.warn("GPU magic wand failed", e);
     return null;
+  }
+}
+/** `gpuNear` over a texture (premultiplied, rows as the canvas's). */
+function nearOn(tex: WebGLTexture, w: number, h: number, x: number, y: number, tol: number, bits: boolean): { bits: Uint8Array; rowBytes: number } | HTMLCanvasElement {
+  const g = gl!;
+  const tw = bits ? Math.ceil(w / 32) : w;
+  const t = target(tw, h, false, false);
+  try {
+    run(prog("near", NEAR_FS), t.fb, tw, h, [["uSrc", tex]], { uSize: [w, h], uSeed: [x, y], uTol: tol, uBits: bits ? 1 : 0 }, ["uSize", "uSeed", "uBits"]);
+    if (!bits) return toCanvas(t);
+    const px = new Uint8Array(tw * h * 4);
+    g.readPixels(0, 0, tw, h, g.RGBA, g.UNSIGNED_BYTE, px);
+    return { bits: px, rowBytes: tw * 4 };
+  } finally {
+    release(t);
+  }
+}
+/**
+ * `gpuNear` over the whole picture, composited on the card and compared there. For a 16-bit document: flattening
+ * read the picture back in floats and sent it to the card again (0.54 s for "Grow" at 4000²). Null when the card
+ * cannot.
+ */
+export function gpuNearComposed(doc: PaintDoc, x: number, y: number, tol: number, bits: true): { bits: Uint8Array; rowBytes: number } | null;
+export function gpuNearComposed(doc: PaintDoc, x: number, y: number, tol: number, bits: false): HTMLCanvasElement | null;
+export function gpuNearComposed(doc: PaintDoc, x: number, y: number, tol: number, bits: boolean): { bits: Uint8Array; rowBytes: number } | HTMLCanvasElement | null {
+  const w = doc.w,
+    h = doc.h;
+  if (!gpuUsable(w, h)) return null;
+  let acc: Acc | null = null;
+  try {
+    frame++;
+    const f16 = gpuState.float && w * h * 8 * 6 < 2.5e9;
+    acc = { t: target(w, h, f16) };
+    composeItems({ doc, ov: undefined, w, h, f16 }, acc, doc.kids(undefined));
+    return nearOn(acc.t.tex, w, h, x, y, tol, bits);
+  } catch (e) {
+    console.warn("GPU magic wand on the picture failed", e);
+    return null;
+  } finally {
+    if (acc) release(acc.t);
+    trimTextures();
   }
 }
 
@@ -1296,6 +1323,7 @@ void main() {
     if (q.x < 0.0 || q.y < 0.0 || q.x > uSize.x || q.y > uSize.y) continue;
     vec4 c = at(q);
     if (uKind == 0) { acc += c; wsum += 1.0; }
+    else if (uKind == 4) acc += c * exp(-float(k * k) / (2.0 * uV[0] * uV[0]));
     else if (uKind == 3) {
       vec4 u = unp(c);
       float d = dot(abs(u.rgb - u0.rgb), vec3(255.0));
@@ -1304,6 +1332,8 @@ void main() {
     } else { vec3 u = unp(c).rgb; mn = min(mn, u); mx = max(mx, u); }
   }
   if (uKind == 0) o = acc / max(wsum, 1.0);
+  // gaussian as the canvas's blur(): nothing beyond the edges, the weights over the whole kernel
+  else if (uKind == 4) o = acc / uV[1];
   else if (uKind == 3) o = pre(vec4(acc.rgb / max(wsum, 1e-6), u0.a));
   else o = pre(vec4(uKind == 1 ? mn : mx, u0.a));
 }`;
@@ -1316,6 +1346,20 @@ void main() {
   vec2 p = px();
   vec4 c = unp(at(p));
   vec4 b = unp(texture(uBlur, p / uSize));
+  vec3 d = (c.rgb - (b.a > 0.0 ? b.rgb : c.rgb)) * 255.0;
+  if (uKind == 0) c.rgb += mix(vec3(0.0), d * uV[0], step(uV[1], abs(d))) / 255.0;
+  else c.rgb = 0.5 + d / 255.0;
+  o = pre(c);
+}`;
+
+/** As DETAIL_FS with the roles turned round: the chain holds the blurred copy, `uOrig` the picture. */
+const DETAIL_ON_BLUR_FS = `${FLT_HEAD}
+uniform sampler2D uOrig;
+uniform int uKind;
+void main() {
+  vec2 p = px();
+  vec4 c = unp(texture(uOrig, p / uSize));
+  vec4 b = unp(at(p));
   vec3 d = (c.rgb - (b.a > 0.0 ? b.rgb : c.rgb)) * 255.0;
   if (uKind == 0) c.rgb += mix(vec3(0.0), d * uV[0], step(uV[1], abs(d))) / 255.0;
   else c.rgb = 0.5 + d / 255.0;
@@ -1411,6 +1455,25 @@ class FChain {
     this.own = out;
     this.cur = srcOfTgt(out);
     return this;
+  }
+  /** The current result, kept past the next pass (`release` it when done); null while it is still the source. */
+  keep(): Tgt | null {
+    const t = this.own;
+    this.own = null;
+    return t;
+  }
+  /**
+   * A gaussian blur like the canvas's `blur(sigma px)` (transparent beyond the edges) in two passes, or false when
+   * the kernel is too wide for one pass (3 sigma over 128 pixels).
+   */
+  gauss(sigma: number): boolean {
+    const r = Math.ceil(sigma * 3);
+    if (r > 128) return false;
+    if (sigma <= 0) return true;
+    let sum = 0;
+    for (let k = -r; k <= r; k++) sum += Math.exp(-(k * k) / (2 * sigma * sigma));
+    for (const dir of [[1, 0], [0, 1]]) this.pass("sep", SEP_FS, { uKind: 4, uR: r, uDir: dir, uV: [sigma, sum] }, ["uKind", "uR"]);
+    return true;
   }
   /** Lets go of the source's texture (filters run on big one-off canvases). */
   drop() {
@@ -1565,6 +1628,16 @@ export function runAdj(src: HTMLCanvasElement, a: Adj): HTMLCanvasElement {
   return gpuAdj(src, a) ?? applyAdj(src, a);
 }
 
+/** Unsharp mask (`kind` 0) or high pass (1) of the chain's picture against its gaussian blur, all on the card. */
+function detailOnCard(ch: FChain, sigma: number, kind: number, amount: number, thr: number): HTMLCanvasElement {
+  const kept = ch.keep();
+  const orig = kept ? kept.tex : ch.cur.tex;
+  ch.gauss(sigma);
+  ch.pass("detailb", DETAIL_ON_BLUR_FS, { uKind: kind, uV: [amount, thr] }, ["uKind"], [["uOrig", orig]]);
+  if (kept) release(kept);
+  return ch.done();
+}
+
 /**
  * The GPU version of a filter, or null when it has none (or the GPU is off); `v` are the filter's raw parameters.
  * Mosaic, offset, gaussian blur (the 2D canvas blur is on the GPU already) stay as they are.
@@ -1629,13 +1702,15 @@ export function gpuFilter(kind: string, src: HTMLCanvasElement, v: number[], cho
       case "sharpenMore":
       case "highPass": {
         const radius = kind === "unsharp" ? v[1] / 10 : kind === "sharpenMore" ? 1 : v[0] / 10;
+        const amount = kind === "unsharp" ? v[0] / 100 : kind === "sharpenMore" ? (v[0] * 1.5) / 100 : 0;
+        const thr = kind === "unsharp" ? v[2] : 0;
+        // the blur on the card too: through a 2D canvas the picture went to the CPU and back (285 ms at 8000²)
+        if (Math.ceil(radius * 3) <= 128) return detailOnCard(ch, radius, kind === "highPass" ? 1 : 0, amount, thr);
         const bl = canvas(w, h);
         const bg = ctx2d(bl);
         bg.filter = `blur(${radius}px)`;
         bg.drawImage(src, 0, 0);
         const bt = texOf(bl, true);
-        const amount = kind === "unsharp" ? v[0] / 100 : kind === "sharpenMore" ? (v[0] * 1.5) / 100 : 0;
-        const thr = kind === "unsharp" ? v[2] : 0;
         const out = ch.pass("detail", DETAIL_FS, { uKind: kind === "highPass" ? 1 : 0, uV: [amount, thr] }, ["uKind"], [["uBlur", bt.tex]]).done();
         gl!.deleteTexture(bt.tex);
         texCache.delete(bl);
@@ -1660,7 +1735,15 @@ export function gpuFilter(kind: string, src: HTMLCanvasElement, v: number[], cho
         return ch.done();
       }
       case "smartSharpen": {
-        // as the CPU: a light surface blur against noise, then unsharp masking with a threshold of 2
+        // as the CPU: a light surface blur against noise, then unsharp masking with a threshold of 2; one chain, one
+        // read back
+        if (Math.ceil((v[1] / 10) * 3) <= 128) {
+          if (v[2] > 0) {
+            const thr = 4 + v[2] * 0.3;
+            ch.pass("sep", SEP_FS, { uKind: 3, uR: 2, uDir: [1, 0], uV: [thr] }, ["uKind", "uR"]).pass("sep", SEP_FS, { uKind: 3, uR: 2, uDir: [0, 1], uV: [thr] }, ["uKind", "uR"]);
+          }
+          return detailOnCard(ch, v[1] / 10, 0, v[0] / 100, 2);
+        }
         ch.drop();
         const base = v[2] > 0 ? gpuFilter("surfaceBlur", src, [2, 4 + v[2] * 0.3], 0, colors) : src;
         if (!base) return null;
