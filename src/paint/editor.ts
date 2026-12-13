@@ -25,7 +25,7 @@ import { contentFillWorkspace } from "./caf";
 import { blendIn, border, dilate, erode, feather, heal, healAsync, pixelAdjust, regionBlur, regionCopy, regionFilter, regionTone, scratchCanvas, sharpenCanvas, type PixelAdjust, type ToneRange } from "./retouch";
 import { dragXf, drawXf, grabXf, hitXf, isAffine, renderXf, resetXf, setMode, snap, startXf, turnXf, xfCursor, xfMask, xfMatrix, type Handle, type Xf, type XfMode, type XfSnap } from "./transform";
 import { liquifyDialog } from "./liquify";
-import { gpuReadView, gpuStage, gpuState, gpuUsable, gpuViewReady, runAdj } from "./gpu";
+import { gpuReadLayer, gpuReadView, gpuStage, gpuState, gpuUsable, gpuViewReady, runAdj } from "./gpu";
 import { compsOpen, editFillLayer, fillLayerMenu, importPresets, refreshLayerComps, toggleLayerComps, vectorMaskMenu, type Host } from "./extras";
 import { psdHooks } from "./psd";
 import { alignHomography, mergeHdr, panoramaMasks, photomerge, stackMasks, warpByH } from "./stacks";
@@ -3693,8 +3693,9 @@ function pick(p: [number, number], secondary: boolean) {
   const w = Math.min(d.w, x0 + n) - x0,
     hh = Math.min(d.h, y0 + n) - y0;
   // the whole picture: read from the card's copy where the stage uses one (only the few pixels wanted)
+  // a 16-bit layer: from its copy on the card (reading the canvas itself held the first click for 0.66 s)
   const px = layerSrc
-    ? layerSrc.getContext("2d", { willReadFrequently: true })!.getImageData(x0, y0, w, hh).data
+    ? ((isDeep(layerSrc) && gpuReadLayer(layerSrc, [x0, y0, w, hh])) || layerSrc.getContext("2d", { willReadFrequently: true })!.getImageData(x0, y0, w, hh).data)
     : ((compOnCard && gpuReadView([x0, y0, w, hh])?.data) || composite(d).getContext("2d", { willReadFrequently: true })!.getImageData(x0, y0, w, hh).data);
   let r = 0,
     gg = 0,

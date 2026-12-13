@@ -1104,6 +1104,50 @@ export function gpuReadView(r: Rect): ImageData | null {
   return readRect(viewT.fb, viewT.h, r);
 }
 
+/** framebuffer for reading a layer's texture back */
+let readFb: WebGLFramebuffer | null = null;
+/**
+ * A few pixels of a layer, from its copy on the card (the one the compositor keeps): RGBA, not premultiplied, 0..255
+ * (with fractions from a 16-bit layer). The first getImageData on a 16-bit canvas took 0.66 s on a 4000² layer,
+ * however few pixels it asked for. Null when the card cannot.
+ */
+export function gpuReadLayer(c: HTMLCanvasElement, r: Rect): Float32Array | null {
+  const [x, y, w, h] = clampRect(r, c.width, c.height);
+  if (w <= 0 || h <= 0 || !gl || lost || !gpuUsable(c.width, c.height)) return null;
+  const g = gl;
+  try {
+    const e = texOf(c);
+    const deep = e.bpp === 8;
+    readFb ??= g.createFramebuffer();
+    g.bindFramebuffer(g.FRAMEBUFFER, readFb);
+    g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, e.tex, 0);
+    if (g.checkFramebufferStatus(g.FRAMEBUFFER) !== g.FRAMEBUFFER_COMPLETE) return null;
+    // the texture's rows run as the canvas's (sent without flipping): row y is canvas row y
+    const out = new Float32Array(w * h * 4);
+    if (deep) g.readPixels(x, y, w, h, g.RGBA, g.FLOAT, out);
+    else {
+      const raw = new Uint8Array(w * h * 4);
+      g.readPixels(x, y, w, h, g.RGBA, g.UNSIGNED_BYTE, raw);
+      for (let i = 0; i < raw.length; i++) out[i] = raw[i] / 255;
+    }
+    // stored premultiplied, 0..1
+    for (let i = 0; i < out.length; i += 4) {
+      const a = out[i + 3];
+      const k = a > 0 ? 255 / a : 0;
+      out[i] *= k;
+      out[i + 1] *= k;
+      out[i + 2] *= k;
+      out[i + 3] = a * 255;
+    }
+    return out;
+  } catch (err) {
+    console.warn("reading a layer from the card failed", err);
+    return null;
+  } finally {
+    g.bindFramebuffer(g.FRAMEBUFFER, null);
+  }
+}
+
 /** A rectangle cut to the picture, on whole pixels. */
 function clampRect(r: Rect, w: number, h: number): Rect {
   const x = Math.max(0, Math.floor(r[0])),
