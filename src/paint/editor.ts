@@ -6,7 +6,7 @@ import { S } from "../store";
 import { pause } from "../player";
 import { askName, dialog, field, h, icon, iconButton, select, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { BLENDS, PaintDoc, alphaToGrey, type SmartFilter, canvas, setDeep, isDeep, readPx, readPix, writePx, pixCanvas, MAX_SIDE, tooBig, tooBigError, clipToSelection, cloneCanvas, ctx2d, floodMask, greyCanvas, isPixel, liveText, liveVec, maskAlpha, maskBounds, maskEdge, type Blend, type Layer, type Override, type Rect } from "./doc";
-import { ADJ_KINDS, ADJ_LABEL, adjDialog, applyAdj, autoLevels, defaultAdj, equalize, shadowsHighlights, slider, type AdjKind } from "./adjust";
+import { ADJ_KINDS, ADJ_LABEL, adjDialog, autoLevels, defaultAdj, equalize, shadowsHighlights, slider, type AdjKind } from "./adjust";
 import { cloneSubs, drawPathUI, ellipseSub, flattenSub, hitPath, insidePath, mapSubs, maskToSubs, newPath, node, polySub, rectSub, renderVec, smoothSub, splitAt, subsPath, type PathData, type SubPath, type VecShape } from "./paths";
 import { FILTERS, FILTER_GROUPS, runFilter, type FilterKind } from "./filters";
 import { placedSmart, renderSmart, smartFilter, smartXf, toSmart } from "./smart";
@@ -25,7 +25,7 @@ import { contentFillWorkspace } from "./caf";
 import { blendIn, border, dilate, erode, feather, heal, healAsync, pixelAdjust, regionBlur, regionCopy, regionFilter, regionTone, scratchCanvas, sharpenCanvas, type PixelAdjust, type ToneRange } from "./retouch";
 import { dragXf, drawXf, grabXf, hitXf, isAffine, renderXf, resetXf, setMode, snap, startXf, turnXf, xfCursor, xfMask, xfMatrix, type Handle, type Xf, type XfMode, type XfSnap } from "./transform";
 import { liquifyDialog } from "./liquify";
-import { gpuReadView, gpuStage, gpuState, gpuUsable, gpuViewReady } from "./gpu";
+import { gpuReadView, gpuStage, gpuState, gpuUsable, gpuViewReady, runAdj } from "./gpu";
 import { compsOpen, editFillLayer, fillLayerMenu, importPresets, refreshLayerComps, toggleLayerComps, vectorMaskMenu, type Host } from "./extras";
 import { psdHooks } from "./psd";
 import { alignHomography, mergeHdr, panoramaMasks, photomerge, stackMasks, warpByH } from "./stacks";
@@ -5809,7 +5809,7 @@ function addMask(mode: "reveal" | "hide" | "revealSel" | "hideSel") {
   let m: HTMLCanvasElement;
   if ((mode === "revealSel" || mode === "hideSel") && d.sel) {
     m = alphaToGrey(d.sel.mask);
-    if (mode === "hideSel") m = applyAdj(m, defaultAdj("invert"));
+    if (mode === "hideSel") m = runAdj(m, defaultAdj("invert"));
   } else m = greyCanvas(d.w, d.h, mode !== "hide");
   d.setProps(l.id, { mask: m, maskOff: false }, true, t("pt.addMask"));
   if (mode === "revealSel" || mode === "hideSel") d.select(null, null, "replace", false);
@@ -5881,7 +5881,7 @@ function maskDialog(id: string) {
   const dl = dialog(t("pt.maskProps"), h("div", { class: "form" }, sl("pt.mask.density", 100, 100, (x) => (density = x)), sl("pt.featherRadius", 0, 250, (x) => (feath = x)),
     h("div", { class: "form-row" },
       h("button", { class: "btn btn-sm", onclick: () => { dl.close(); selectFromGrey(orig); } }, t("pt.loadSel")),
-      h("button", { class: "btn btn-sm", onclick: () => { dl.close(); d.setProps(id, { mask: applyAdj(orig, defaultAdj("invert")) }, true, t("pt.adjust.invert")); changed(); } }, t("pt.adjust.invert")),
+      h("button", { class: "btn btn-sm", onclick: () => { dl.close(); d.setProps(id, { mask: runAdj(orig, defaultAdj("invert")) }, true, t("pt.adjust.invert")); changed(); } }, t("pt.adjust.invert")),
     )), [
     h("button", { class: "btn", onclick: () => dl.close() }, t("dlg.cancel")),
     h("button", { class: "btn primary", onclick: () => { ok = true; const m = make(); preview = null; dl.close(); if (m !== orig) d.setProps(id, { mask: m }, true, t("pt.maskProps")); changed(); } }, t("dlg.ok")),
@@ -6712,7 +6712,7 @@ function toGreyscaleMode() {
   const d = doc;
   if (!d) return;
   d.push(t("pt.modeGrey"));
-  d.layers = d.layers.map((l) => (l.kind ? l : { ...l, canvas: applyAdj(l.canvas, { kind: "bw", v: [40, 60, 40, 60, 20, 80, 0, 0, 0] }), textFor: undefined, vecFor: undefined }));
+  d.layers = d.layers.map((l) => (l.kind ? l : { ...l, canvas: runAdj(l.canvas, { kind: "bw", v: [40, 60, 40, 60, 20, 80, 0, 0, 0] }), textFor: undefined, vecFor: undefined }));
   d.touch();
   changed();
 }
@@ -6812,19 +6812,19 @@ function imageAdjust(kind: AdjKind) {
   const label = t(ADJ_LABEL[kind]).replace(/…$/, "");
   if (kind === "invert") {
     lastCmd = label;
-    commitLayer(withinSel(orig, applyAdj(orig, defaultAdj("invert"))));
+    commitLayer(withinSel(orig, runAdj(orig, defaultAdj("invert"))));
     return changed();
   }
   adjDialog({
     title: label,
     adj: defaultAdj(kind),
     source: () => orig,
-    onInput: (a) => setPreview(withinSel(orig, applyAdj(orig, a))),
+    onInput: (a) => setPreview(withinSel(orig, runAdj(orig, a))),
     onOk: (a) => {
       preview = null;
       lastCmd = label;
       recordParams({ adj: { kind, json: JSON.stringify(a) } });
-      commitLayer(withinSel(orig, applyAdj(orig, a)));
+      commitLayer(withinSel(orig, runAdj(orig, a)));
       changed();
     },
     onCancel: () => {
@@ -6841,9 +6841,9 @@ function quickAdjust(kind: "autoTone" | "autoContrast" | "autoColor" | "desatura
   const labels = { autoTone: "adj.autoTone", autoContrast: "adj.autoContrast", autoColor: "adj.autoColor", desaturate: "pt.adjust.desaturate", equalize: "adj.equalize" } as const;
   lastCmd = t(labels[kind]);
   let out: HTMLCanvasElement;
-  if (kind === "desaturate") out = applyAdj(orig, { kind: "hsl", v: [0, -100, 0, 0] });
+  if (kind === "desaturate") out = runAdj(orig, { kind: "hsl", v: [0, -100, 0, 0] });
   else if (kind === "equalize") out = equalize(orig);
-  else out = applyAdj(orig, autoLevels(orig, kind === "autoTone" ? "tone" : kind === "autoContrast" ? "contrast" : "color"));
+  else out = runAdj(orig, autoLevels(orig, kind === "autoTone" ? "tone" : kind === "autoContrast" ? "contrast" : "color"));
   commitLayer(withinSel(orig, out));
   changed();
 }
@@ -8082,7 +8082,7 @@ async function playAction(a: PaintAction) {
       const tg = paintable();
       if (!tg) return;
       lastCmd = st.label;
-      commitLayer(withinSel(tg.canvas, applyAdj(tg.canvas, JSON.parse(st.adj.json))));
+      commitLayer(withinSel(tg.canvas, runAdj(tg.canvas, JSON.parse(st.adj.json))));
       changed();
     } else {
       const it = findItem(st.path);

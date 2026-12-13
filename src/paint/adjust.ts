@@ -98,13 +98,13 @@ const clamp = (v: number, a = 0, b = 255) => (v < a ? a : v > b ? b : v);
 /** A tone curve as a function: 0..255 in, 0..255 out (fractions are kept, for 16-bit pictures). */
 export type ToneFn = (x: number) => number;
 /** The function as a table of `n` entries spread over 0..255. */
-function tableOf(f: ToneFn, n: number): Float32Array {
+export function tableOf(f: ToneFn, n: number): Float32Array {
   const t = new Float32Array(n);
   for (let i = 0; i < n; i++) t[i] = f((i * 255) / (n - 1));
   return t;
 }
 /** Entries of the tables 16-bit pixels are looked up in (with linear interpolation between them). */
-const HI = 4096;
+export const HI = 4096;
 
 export function levelsFn(l: number[]): ToneFn {
   const [ib, gm, iw, ob, ow] = l;
@@ -197,6 +197,69 @@ function hsl2rgb(hh: number, s: number, l: number): [number, number, number] {
  * Applies a correction to RGBA pixels: 8-bit ones, or 16-bit ones as numbers 0..255 with fractions (see `readPx`),
  * which keep their precision (tone curves are looked up in 4096-entry tables and interpolated).
  */
+/**
+ * The per-channel tone functions of the corrections that are only that (brightness, levels, curves, exposure,
+ * invert, posterize), red, green, blue; null for the others. The CPU and the graphics card look them up the same way.
+ */
+export function toneFns(a0: Adj): [ToneFn, ToneFn, ToneFn] | null {
+  const a = fullAdj(a0);
+  const v = a.v;
+  const tri = (f: ToneFn): [ToneFn, ToneFn, ToneFn] => [f, f, f];
+  switch (a.kind) {
+    case "brightness": {
+      const b = v[0],
+        c = v[1];
+      const k = c >= 0 ? 1 + c / 50 : 1 + c / 100;
+      return tri((i) => {
+        // brightness lifts the midtones more than the ends, as in Photoshop's newer algorithm
+        const x = i / 255;
+        const br = b >= 0 ? x + (b / 150) * (1 - x) * Math.pow(1 - x * 0.5, 1) * 0.9 : x * (1 + b / 150);
+        return clamp(((br - 0.5) * k + 0.5) * 255);
+      });
+    }
+    case "levels": {
+      const lv = a.lv!;
+      const master = levelsFn(lv[0]);
+      const ch = [1, 2, 3].map((c): ToneFn => {
+        const l = levelsFn(lv[c]);
+        return (x) => clamp(master(clamp(l(x))));
+      });
+      return [ch[0], ch[1], ch[2]];
+    }
+    case "curves": {
+      const cv = a.cv!;
+      const master = curveFn(cv[0]);
+      const ch = [1, 2, 3].map((c): ToneFn => {
+        const l = curveFn(cv[c]);
+        return (x) => master(l(x));
+      });
+      return [ch[0], ch[1], ch[2]];
+    }
+    case "exposure": {
+      const e = Math.pow(2, v[0] / 100),
+        off = v[1] / 1000,
+        gm = Math.max(0.01, v[2] / 100);
+      return tri((i) => {
+        // in linear light, as Photoshop does
+        const s = i / 255;
+        const lin = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        let x = Math.max(0, lin * e + off);
+        x = Math.pow(x, 1 / gm);
+        const srgb = x <= 0.0031308 ? x * 12.92 : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
+        return clamp(srgb * 255);
+      });
+    }
+    case "invert": {
+      return tri((i) => 255 - i);
+    }
+    case "posterize": {
+      const n = Math.max(2, Math.round(v[0]));
+      return tri((i) => (Math.round((i / 255) * (n - 1)) / (n - 1)) * 255);
+    }
+  }
+  return null;
+}
+
 export function adjPixels(px: Uint8ClampedArray | Float32Array, a0: Adj) {
   const a = fullAdj(a0);
   const v = a.v;
@@ -226,53 +289,12 @@ export function adjPixels(px: Uint8ClampedArray | Float32Array, a0: Adj) {
     }
   };
   switch (a.kind) {
-    case "brightness": {
-      const b = v[0],
-        c = v[1];
-      const k = c >= 0 ? 1 + c / 50 : 1 + c / 100;
-      lutPass((i) => {
-        // brightness lifts the midtones more than the ends, as in Photoshop's newer algorithm
-        const x = i / 255;
-        const br = b >= 0 ? x + (b / 150) * (1 - x) * Math.pow(1 - x * 0.5, 1) * 0.9 : x * (1 + b / 150);
-        return clamp(((br - 0.5) * k + 0.5) * 255);
-      });
+    case "brightness":
+    case "levels":
+    case "curves":
+    case "exposure":
+      lutPass(...toneFns(a)!);
       break;
-    }
-    case "levels": {
-      const lv = a.lv!;
-      const master = levelsFn(lv[0]);
-      const ch = [1, 2, 3].map((c): ToneFn => {
-        const l = levelsFn(lv[c]);
-        return (x) => clamp(master(clamp(l(x))));
-      });
-      lutPass(ch[0], ch[1], ch[2]);
-      break;
-    }
-    case "curves": {
-      const cv = a.cv!;
-      const master = curveFn(cv[0]);
-      const ch = [1, 2, 3].map((c): ToneFn => {
-        const l = curveFn(cv[c]);
-        return (x) => master(l(x));
-      });
-      lutPass(ch[0], ch[1], ch[2]);
-      break;
-    }
-    case "exposure": {
-      const e = Math.pow(2, v[0] / 100),
-        off = v[1] / 1000,
-        gm = Math.max(0.01, v[2] / 100);
-      lutPass((i) => {
-        // in linear light, as Photoshop does
-        const s = i / 255;
-        const lin = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-        let x = Math.max(0, lin * e + off);
-        x = Math.pow(x, 1 / gm);
-        const srgb = x <= 0.0031308 ? x * 12.92 : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
-        return clamp(srgb * 255);
-      });
-      break;
-    }
     case "vibrance": {
       const vib = v[0] / 100,
         sat = v[1] / 100;
@@ -430,15 +452,10 @@ export function adjPixels(px: Uint8ClampedArray | Float32Array, a0: Adj) {
       }
       break;
     }
-    case "invert": {
-      lutPass((i) => 255 - i);
+    case "invert":
+    case "posterize":
+      lutPass(...toneFns(a)!);
       break;
-    }
-    case "posterize": {
-      const n = Math.max(2, Math.round(v[0]));
-      lutPass((i) => (Math.round((i / 255) * (n - 1)) / (n - 1)) * 255);
-      break;
-    }
     case "threshold": {
       const lv = v[0];
       for (let i = 0; i < N; i += 4) {

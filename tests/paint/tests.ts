@@ -8,7 +8,8 @@ import { readTiff, writeTiff } from "../../src/paint/tiff";
 import { readPsd, writePsd } from "../../src/paint/psd";
 import { openDocFile, serialize } from "../../src/paint/io";
 import { FILTERS, cpuFilter, type FilterKind } from "../../src/paint/filters";
-import { applyAdj, defaultAdj } from "../../src/paint/adjust";
+import { ADJ_KINDS, applyAdj, defaultAdj, toneFns } from "../../src/paint/adjust";
+import { gpuAdj, gpuFilter, gpuUsable } from "../../src/paint/gpu";
 import { labMerge, labPlane, toLabMode } from "../../src/paint/colormgmt";
 import { heal, healAsync } from "../../src/paint/retouch";
 import { catmullClark, cube, extrudeFaces, faceCenter, faceNormal, fill, deleteFaces, grid, insetFaces, loopCut, mirror, triangulate, uvSphere, vcount, type MeshData } from "../../src/scene3d/mesh";
@@ -416,6 +417,53 @@ test("8-bit median matches a plain median", () => {
         v.sort((p, q) => p - q);
         ok(out[(y * w + x) * 4 + k] === v[v.length >> 1], `pixel ${x},${y}`);
       }
+});
+
+/** An opaque 8-bit canvas of random colours (the same every run). */
+function noise8(w: number, h: number, seed = 7): HTMLCanvasElement {
+  const c = canvas(w, h, false);
+  const px = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < px.length; i++) px[i] = (i & 3) === 3 ? 255 : (seed = (seed * 1103515245 + 12345) >>> 0) >>> 24;
+  writePx(c, px, w, h);
+  return c;
+}
+
+test("graphics card corrections match the CPU", () => {
+  setDeep(false);
+  // without WebGL 2 the editor uses the CPU, which the other tests cover
+  if (!gpuUsable(96, 64)) return;
+  const c = noise8(96, 64, 11);
+  for (const kind of ADJ_KINDS) {
+    const a = defaultAdj(kind);
+    if (a.v.length) a.v[0] += 10;
+    if (a.lv) a.lv[0] = [20, 120, 230, 10, 240];
+    if (a.cv) a.cv[0] = [[0, 0], [90, 140], [255, 255]];
+    const g = gpuAdj(c, a);
+    ok(g, `${kind}: the graphics card gave nothing`);
+    const p = readPx(g),
+      q = readPx(applyAdj(c, a));
+    if (kind === "threshold") {
+      // a pixel right on the level may land either side
+      let off = 0;
+      for (let i = 0; i < p.length; i += 4) if (p[i] !== q[i]) off++;
+      below(off, (p.length / 4) * 0.01, "threshold: pixels on the other side");
+      continue;
+    }
+    // tone tables, vibrance and hue/saturation are the CPU's own; the rest go through a 65-entry colour table
+    below(maxDiff(p, q), toneFns(a) || kind === "vibrance" || kind === "hsl" ? 1 : 3, kind);
+  }
+});
+
+test("graphics card median and dust & scratches match the CPU", () => {
+  setDeep(false);
+  if (!gpuUsable(48, 32)) return;
+  const c = noise8(48, 32, 5);
+  const cases: [FilterKind, number[]][] = [["median", [2]], ["median", [5]], ["dust", [2, 12]]];
+  for (const [kind, v] of cases) {
+    const g = gpuFilter(kind, c, v, 0, [[0, 0, 0], [255, 255, 255]]);
+    ok(g, `${kind}: the graphics card gave nothing`);
+    below(maxDiff(readPx(g), readPx(cpuFilter(kind, c, v, 0, { color: "#000000", color2: "#ffffff" }))), 1, `${kind} ${v.join(", ")}`);
+  }
 });
 
 // ------------------------------------------------------------ other pixel routines
