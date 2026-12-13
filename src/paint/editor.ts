@@ -5,7 +5,7 @@ import { t, type I18nKey } from "../i18n";
 import { S } from "../store";
 import { pause } from "../player";
 import { askName, dialog, field, h, icon, iconButton, select, showMenu, toast, type IconName, type MenuItem } from "../ui";
-import { BLENDS, PaintDoc, alphaToGrey, type SmartFilter, canvas, setDeep, isDeep, readPx, readPix, writePx, pixCanvas, MAX_SIDE, tooBig, tooBigError, clipToSelection, cloneCanvas, ctx2d, floodMask, greyCanvas, isPixel, liveText, liveVec, maskAlpha, maskBounds, maskEdge, type Blend, type Layer, type Override, type Rect } from "./doc";
+import { BLENDS, PaintDoc, alphaToGrey, type SmartFilter, canvas, setDeep, isDeep, readPx, readPix, writePx, pixCanvas, MAX_SIDE, tooBig, tooBigError, clipToSelection, cloneCanvas, ctx2d, floodMask, floodMaskDoc, greyCanvas, isPixel, liveText, liveVec, maskAlpha, maskBounds, maskEdge, type Blend, type Layer, type Override, type Rect } from "./doc";
 import { ADJ_KINDS, ADJ_LABEL, adjDialog, autoLevels, defaultAdj, equalize, shadowsHighlights, slider, type AdjKind } from "./adjust";
 import { cloneSubs, drawPathUI, ellipseSub, flattenSub, hitPath, insidePath, mapSubs, maskToSubs, newPath, node, polySub, rectSub, renderVec, smoothSub, splitAt, subsPath, type PathData, type SubPath, type VecShape } from "./paths";
 import { FILTERS, FILTER_GROUPS, runFilter, type FilterKind } from "./filters";
@@ -3231,8 +3231,7 @@ function onDown(e: PointerEvent) {
     case "fill": {
       const layer = paintable();
       if (!layer) return;
-      const src = O.sampleAll && !greyTarget() ? d.flatten() : layer.canvas;
-      const m = floodMask(src, p[0], p[1], O.tolerance, O.contiguous);
+      const m = O.sampleAll && !greyTarget() ? floodMaskDoc(d, p[0], p[1], O.tolerance, O.contiguous) : floodMask(layer.canvas, p[0], p[1], O.tolerance, O.contiguous);
       const c = canvas(d.w, d.h);
       const x = ctx2d(c);
       x.fillStyle = col(O.color);
@@ -3247,15 +3246,13 @@ function onDown(e: PointerEvent) {
     case "magicEraser": {
       const layer = paintable();
       if (!layer) return;
-      const src = O.sampleAll ? d.flatten() : layer.canvas;
-      const m = clipToSelection(d, floodMask(src, p[0], p[1], O.tolerance, O.contiguous));
+      const m = clipToSelection(d, O.sampleAll ? floodMaskDoc(d, p[0], p[1], O.tolerance, O.contiguous) : floodMask(layer.canvas, p[0], p[1], O.tolerance, O.contiguous));
       commitLayer(paintOnto(layer, m, O.fillOpacity / 100, "destination-out"));
       changed();
       return;
     }
     case "wand": {
-      const src = O.sampleAll || !isPixel(layer) ? d.flatten() : layer!.canvas;
-      let m = floodMask(src, p[0], p[1], O.tolerance, O.contiguous);
+      let m = O.sampleAll || !isPixel(layer) ? floodMaskDoc(d, p[0], p[1], O.tolerance, O.contiguous) : floodMask(layer!.canvas, p[0], p[1], O.tolerance, O.contiguous);
       if (O.feather > 0) m = feather(m, O.feather);
       d.select(m, null, e.shiftKey ? "add" : e.altKey ? "subtract" : "replace");
       changed();
@@ -7521,11 +7518,10 @@ function transformSelection() {
 function growSimilar(similar: boolean) {
   const d = doc;
   if (!d?.sel) return;
-  const flat = d.flatten();
   const b = d.sel.bounds;
   const cxp = Math.floor(b[0] + b[2] / 2),
     cyp = Math.floor(b[1] + b[3] / 2);
-  let m = floodMask(flat, cxp, cyp, O.tolerance, !similar);
+  let m = floodMaskDoc(d, cxp, cyp, O.tolerance, !similar);
   const g2 = ctx2d(m);
   g2.drawImage(d.sel.mask, 0, 0);
   if (!similar) m = clipConnected(m, d.sel.mask);

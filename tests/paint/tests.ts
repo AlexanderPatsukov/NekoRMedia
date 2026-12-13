@@ -2,7 +2,7 @@
 // precision through filters and corrections, and a few pixel routines checked against plain versions. They run in a
 // browser (canvases, WebGL): `npm run test:paint` opens this page in headless Chrome; in a dev server it is
 // /tests/paint/index.html.
-import { PaintDoc, canvas, cloneCanvas, ctx2d, floodMask, historyLimits, isDeep, maskBounds, readPx, scratch, setDeep, writePx, type Px, type Override, type Rect } from "../../src/paint/doc";
+import { PaintDoc, canvas, cloneCanvas, ctx2d, floodMask, floodMaskDoc, historyLimits, isDeep, maskBounds, readPx, scratch, setDeep, writePx, type Px, type Override, type Rect } from "../../src/paint/doc";
 import { decodePng16, encodePng16 } from "../../src/paint/png16";
 import { readTiff, writeTiff } from "../../src/paint/tiff";
 import { readPsd, writePsd } from "../../src/paint/psd";
@@ -465,6 +465,38 @@ test("graphics card median and dust & scratches match the CPU", () => {
     ok(g, `${kind}: the graphics card gave nothing`);
     below(maxDiff(readPx(g), readPx(cpuFilter(kind, c, v, 0, { color: "#000000", color2: "#ffffff" }))), 1, `${kind} ${v.join(", ")}`);
   }
+});
+
+test("graphics card unsharp mask and high pass stay close to the canvas blur", () => {
+  setDeep(false);
+  if (!gpuUsable(160, 120)) return;
+  // the card blurs with an exact gaussian, the 2D canvas with its own close one
+  const c = sampleDoc(160, 120, 8).flatten();
+  const cases: [FilterKind, number[]][] = [["highPass", [30]], ["highPass", [100]], ["unsharp", [100, 20, 0]], ["unsharp", [150, 10, 2]]];
+  for (const [kind, v] of cases) {
+    const g = gpuFilter(kind, c, v, 0, [[0, 0, 0], [255, 255, 255]]);
+    ok(g, `${kind}: the graphics card gave nothing`);
+    const p = readPx(g),
+      q = readPx(cpuFilter(kind, c, v, 0, { color: "#000000", color2: "#ffffff" }));
+    let sum = 0;
+    for (let i = 0; i < p.length; i++) if ((i & 3) !== 3) sum += Math.abs(p[i] - q[i]);
+    below(sum / ((p.length / 4) * 3), 1.5, `${kind} ${v.join(", ")}: mean difference`);
+    below(maxDiff(p, q), 16, `${kind} ${v.join(", ")}: largest difference`);
+  }
+});
+
+test("16-bit wand and grow over the whole picture match the flattened picture", () => {
+  const d = sampleDoc(300, 200, 16);
+  if (!gpuUsable(300, 200)) return;
+  const flat = d.flatten();
+  for (const [x, y, tol, contiguous] of [[20, 20, 4, true], [150, 100, 12, true], [150, 100, 12, false], [290, 190, 30, true]] as const) {
+    const a = readPx(floodMaskDoc(d, x, y, tol, contiguous)),
+      b = readPx(floodMask(flat, x, y, tol, contiguous));
+    let bad = 0;
+    for (let i = 3; i < a.length; i += 4) if (a[i] > 127 !== b[i] > 127) bad++;
+    below(bad, 300 * 200 * 0.001, `at ${x}, ${y}, tolerance ${tol}${contiguous ? "" : ", not contiguous"}: pixels that differ`);
+  }
+  setDeep(false);
 });
 
 test("graphics card Liquify matches the CPU (8-bit and 16-bit)", () => {

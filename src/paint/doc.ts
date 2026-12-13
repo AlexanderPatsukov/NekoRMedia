@@ -10,7 +10,7 @@ import { drawLayer, type LayerFx } from "./layerfx";
 import type { TextData } from "./text";
 import { applyAdj, type Adj } from "./adjust";
 import { subsPath, type PathData, type SubPath, type VecShape } from "./paths";
-import { cssBlend, gpuCompose, gpuComposeView, gpuMaskBounds, gpuMaskOf, gpuNear, gpuReadPart, type ExtraBlend } from "./gpu";
+import { cssBlend, gpuCompose, gpuComposeView, gpuMaskBounds, gpuMaskOf, gpuNear, gpuNearComposed, gpuReadPart, type ExtraBlend } from "./gpu";
 import { fxPatterns } from "./layerfx";
 import { addStops, type Grad } from "./gradient";
 
@@ -1618,10 +1618,28 @@ export function floodMask(src: HTMLCanvasElement, x: number, y: number, tol: num
   return out;
 }
 
+/**
+ * `floodMask` over the whole picture (all visible layers). In a 16-bit document the picture is composited and
+ * compared on the graphics card; flattening read it back in floats first.
+ */
+export function floodMaskDoc(doc: PaintDoc, x: number, y: number, tol: number, contiguous: boolean): HTMLCanvasElement {
+  const w = doc.w,
+    h = doc.h;
+  x = Math.floor(x);
+  y = Math.floor(y);
+  if (x < 0 || y < 0 || x >= w || y >= h) return canvas(w, h);
+  if (deepNow) {
+    const g = contiguous ? floodBits(gpuNearComposed(doc, x, y, tol, true), w, h, x, y) : gpuNearComposed(doc, x, y, tol, false);
+    if (g) return g;
+  }
+  return floodMask(doc.flatten(), x, y, tol, contiguous);
+}
+
 /** Contiguous magic wand with the colour test on the graphics card: one bit a pixel comes back, the fill runs here. */
 function gpuFlood(src: HTMLCanvasElement, x: number, y: number, tol: number): HTMLCanvasElement | null {
-  const { width: w, height: h } = src;
-  const nb = gpuNear(src, x, y, tol, true);
+  return floodBits(gpuNear(src, x, y, tol, true), src.width, src.height, x, y);
+}
+function floodBits(nb: { bits: Uint8Array; rowBytes: number } | null, w: number, h: number, x: number, y: number): HTMLCanvasElement | null {
   if (!nb) return null;
   const { bits, rowBytes } = nb;
   const near = (px: number, py: number) => (bits[py * rowBytes + (px >> 3)] >> (px & 7)) & 1;
