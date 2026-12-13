@@ -110,6 +110,11 @@ export function videoFor(key: string): { el: HTMLVideoElement; fresh: boolean } 
   return s.shown ? { el: s.el, fresh: false } : null;
 }
 
+/** The media element playing `key` (a clip id, as in slotFor), whatever its state; for the speed measurements (bench/). */
+export function elementFor(key: string): HTMLMediaElement | null {
+  return pool.get(key)?.el ?? null;
+}
+
 function dbToGain(db: number) {
   return db <= -59.9 ? 0 : Math.pow(10, db / 20);
 }

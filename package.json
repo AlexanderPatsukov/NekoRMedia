@@ -9,6 +9,7 @@
     "tauri": "tauri",
     "raw:build": "node scripts/build-raw.mjs",
     "test:paint": "node scripts/test-paint.mjs",
+    "bench": "node scripts/bench.mjs",
     "app:dev": "node scripts/build-raw.mjs && tauri dev",
     "app:build": "node scripts/build-raw.mjs release && tauri build --config src-tauri/tauri.bundle.json"
   },

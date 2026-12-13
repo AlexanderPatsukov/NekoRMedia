@@ -134,6 +134,21 @@ Runs Paint's tests in headless Chrome or Edge (no extra packages; `CHROME_PATH` 
 npm run test:paint
 ```
 
+## Measure speed
+
+Times the editor's preview and Paint in the real app, on your graphics card, and writes `bench-results.md` (and `.json`). It makes test clips with the bundled ffmpeg once (H.264 8/10-bit, 4K60, MKV, HEVC 8/10-bit, ProRes, VP9 8/10-bit, AV1 8/10-bit, each frame numbered in the picture), starts the dev app (`tauri dev`, serving the dev server itself, so `npm run app:dev` must not be running) and drives it:
+
+- editing: which formats play without a remux or proxy and how long those take, missed frames playing each format, 4K60 and three 1080p60 layers with effects, paused seeks and frame steps (time and whether the right frame shows), sound and picture against the playback clock, the monitor against the exporter for every blend mode and effect, and the memory of the app and its WebView2;
+- Paint: ten-layer pictures of 4000² and 8000² (and 4000² 16-bit): brush frames, eyedropper, selections, Liquify, every filter and adjustment, with the pixels read back from the graphics card counted.
+
+Nothing it does is saved (projects, pictures and settings stay as they were). Close NekoRMedia first.
+
+```powershell
+npm run bench            # both
+npm run bench -- paint   # Paint only
+npm run bench -- video   # editing only
+```
+
 ## Test the exporter
 
 Renders a small keyframed project end to end. `NV_TEST_MEDIA` must point to a folder containing `gameplay.mp4`, `facecam.mkv` and `overlay.png`.
