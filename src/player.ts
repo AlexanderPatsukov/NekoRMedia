@@ -35,6 +35,8 @@ interface Native {
   w: number;
   h: number;
   img: ImageData | null;
+  /** the shared memory `img` lies on (given back to the webview when the next frame replaces it) */
+  mem: ArrayBuffer | null;
   /** source time of the frame in `img` */
   t: number | null;
   /** a request is on its way */
@@ -45,6 +47,8 @@ interface Native {
   seq: number;
   synced: number;
   fresh: boolean;
+  /** how long a frame takes to arrive while playing (seconds, smoothed): playback asks that far ahead */
+  lag: number;
 }
 
 const natives = new Map<string, Native>();
@@ -80,35 +84,121 @@ function nativeFor(c: Clip, key: string): Native | null {
     n = undefined;
   }
   if (!n) {
-    n = { path: m.path, height: m.height, w, h, img: null, t: null, busy: false, done: null, seq: 0, synced: 0, fresh: false };
+    n = { path: m.path, height: m.height, w, h, img: null, mem: null, t: null, busy: false, done: null, seq: 0, synced: 0, fresh: false, lag: 0 };
     natives.set(key, n);
   }
   return n;
 }
 
-/** Asks for the frame at source time `t` (one request at a time; the latest time wins on the next tick). */
-function pull(key: string, n: Native, t: number, mediaId: string) {
+/**
+ * WebView2's shared memory (Windows): frames arrive as an ArrayBuffer over memory the decoder wrote, tagged with the
+ * request they answer; an answer carrying an 8 MB frame took about 60 ms. Null where the webview has none.
+ */
+interface WebView2 {
+  addEventListener(type: "sharedbufferreceived", fn: (e: { getBuffer(): ArrayBuffer; additionalData?: { vdec?: number } }) => void): void;
+  releaseBuffer(b: ArrayBuffer): void;
+}
+const wv2: WebView2 | null = (globalThis as unknown as { chrome?: { webview?: WebView2 } }).chrome?.webview ?? null;
+/** frames that arrived before their answer, and answers waiting for their frame, by request id */
+const sharedIn = new Map<number, ArrayBuffer>();
+const sharedWait = new Map<number, (b: ArrayBuffer | null) => void>();
+let sharedId = 0;
+/** shared memory failed once (no frame came): frames come in the answers from then on */
+let sharedOff = !wv2;
+wv2?.addEventListener("sharedbufferreceived", (e) => {
+  const id = e.additionalData?.vdec;
+  if (typeof id !== "number") return;
+  const b = e.getBuffer();
+  const w = sharedWait.get(id);
+  if (w) {
+    sharedWait.delete(id);
+    w(b);
+  } else sharedIn.set(id, b);
+});
+/** How the own decoder's frames reach the page now (for the bench). */
+export function nativeVia(): "shared" | "answer" {
+  return sharedOff ? "answer" : "shared";
+}
+function sharedFrame(id: number): Promise<ArrayBuffer | null> {
+  const b = sharedIn.get(id);
+  if (b) {
+    sharedIn.delete(id);
+    return Promise.resolve(b);
+  }
+  return new Promise((done) => {
+    const to = setTimeout(() => {
+      sharedWait.delete(id);
+      done(null);
+    }, 1000);
+    sharedWait.set(id, (b) => (clearTimeout(to), done(b)));
+  });
+}
+function release(b: ArrayBuffer | null) {
+  if (!b || !wv2) return;
+  try {
+    wv2.releaseBuffer(b);
+  } catch {
+    // already given back
+  }
+}
+
+/**
+ * Asks for the frame at source time `t` (one request at a time; the latest time wins on the next tick). `rate`: how
+ * fast source time runs while playing, so the frame asked for is the one due when it arrives.
+ */
+function pull(key: string, n: Native, t: number, mediaId: string, rate = 0) {
   const playing = S.playing && S.playRate !== 0;
   if (n.busy || (!playing && n.done !== null && Math.abs(n.done - t) < 1e-6)) return;
   n.busy = true;
+  const id = sharedOff ? null : ++sharedId;
+  const ask = playing ? Math.max(0, t + Math.min(0.1, n.lag) * rate) : t;
+  const t0 = performance.now();
   api
-    .vdecFrame(key, n.path, n.w, n.h, n.height, t, n.t, playing ? 30 : 600)
-    .then((buf) => {
-      n.busy = false;
-      if (natives.get(key) !== n) return;
+    .vdecFrame(key, n.path, n.w, n.h, n.height, ask, n.t, playing ? 30 : 600, id)
+    .then(async (buf) => {
       const dv = new DataView(buf);
       const ft = dv.getFloat64(0, true);
       const w = dv.getUint32(8, true);
       const h = dv.getUint32(12, true);
-      if (w > 0 && buf.byteLength >= 16 + w * h * 4) {
-        if (!n.img || n.img.width !== w || n.img.height !== h) n.img = new ImageData(w, h);
-        n.img.data.set(new Uint8Array(buf, 16, w * h * 4));
+      let px: Uint8ClampedArray<ArrayBuffer> | null = null;
+      let mem: ArrayBuffer | null = null;
+      if (w > 0 && buf.byteLength >= 16 + w * h * 4) px = new Uint8ClampedArray(buf, 16, w * h * 4);
+      else if (w > 0 && id !== null) {
+        mem = await sharedFrame(id);
+        if (mem && mem.byteLength >= w * h * 4) px = new Uint8ClampedArray(mem, 0, w * h * 4);
+        else if (!mem) {
+          // no frame came: from now on they come in the answers
+          console.warn("own decoder: no frame through shared memory, sending them in the answers");
+          sharedOff = true;
+        }
+      }
+      n.busy = false;
+      if (natives.get(key) !== n) return release(mem);
+      if (playing) n.lag = n.lag ? n.lag * 0.8 + ((performance.now() - t0) / 1000) * 0.2 : (performance.now() - t0) / 1000;
+      if (px) {
+        // a frame on shared memory is shown as it lies there; the one it replaces goes back
+        let onMem: ImageData | null = null;
+        if (mem) {
+          try {
+            onMem = new ImageData(px, w, h);
+          } catch {
+            // a webview that will not lay a picture over read-only memory: copied, as from an answer
+          }
+        }
+        if (onMem) n.img = onMem;
+        else {
+          if (!n.img || n.mem || n.img.width !== w || n.img.height !== h) n.img = new ImageData(w, h);
+          n.img.data.set(px);
+        }
+        release(n.mem);
+        n.mem = onMem ? mem : null;
+        if (!onMem) release(mem);
         n.t = ft;
         n.seq++;
         invalidate();
-      }
+      } else release(mem);
       // a frame (new or the one already shown) answers this time; "not decoded yet" is asked again
-      n.done = ft >= 0 ? t : null;
+      n.done = ft >= 0 && (px || w === 0) ? t : null;
     })
     .catch((e) => {
       n.busy = false;
@@ -122,7 +212,10 @@ function pull(key: string, n: Native, t: number, mediaId: string) {
 }
 
 function dropNative(key: string) {
-  if (!natives.delete(key)) return;
+  const n = natives.get(key);
+  if (!n || !natives.delete(key)) return;
+  release(n.mem);
+  n.mem = null;
   void api.vdecClose(key).catch(() => {});
 }
 let playStartWall = 0;
@@ -300,7 +393,7 @@ function syncClips(p: Project, t: number, key: string, rate: number, onV: boolea
       alive.add(id);
       // about to start: the decoder gets ready on the clip's first frame
       const head = active || cue ? Math.max(0, sourceTime(c, t)) : c.in;
-      pull(id, n, head, c.mediaId!);
+      pull(id, n, head, c.mediaId!, active ? c.speed * rate * S.playRate : 0);
       continue;
     }
     const s = slotFor(c, id);

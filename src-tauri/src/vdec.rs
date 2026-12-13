@@ -42,9 +42,27 @@ struct State {
     eof: bool,
     stop: bool,
     error: Option<String>,
+    /// how far a frame's own time may lie past the time asked for: a container keeping times in whole milliseconds
+    /// (MKV, WebM) rounds frame 74 of 30 fps to 2.467 s, a moment past 74/30, and the frame before it showed instead
+    tol: f64,
 }
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
+
+trait LockState {
+    fn lock_state(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, State>>;
+}
+impl LockState for Shared {
+    fn lock_state(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, State>> {
+        self.0.lock()
+    }
+}
+
+/// How far past the time asked for a frame's time may lie and still be that frame: a whole tick of a coarse time base
+/// (a millisecond in MKV and WebM, where times are rounded to it), at most 4 ms.
+fn tolerance((n, d): (i64, i64)) -> f64 {
+    (n as f64 / d as f64).clamp(EPS, 0.004)
+}
 
 enum Got {
     Frame((f64, Arc<Vec<u8>>)),
@@ -84,6 +102,9 @@ struct Session {
     matrix: &'static str,
     /// the ffmpeg here takes -fps_mode (5.1 and later); older ones take -vsync
     fps_mode: bool,
+    /// decode on the graphics card: only pictures over 1080p, where the processor would fall behind; for the rest,
+    /// readying the card's decoder made every jump and step to a new run take a quarter of a second longer
+    hw: bool,
     run: Option<Run>,
     used: Instant,
 }
@@ -144,6 +165,7 @@ impl Session {
             duration,
             matrix: ffmpeg::source_matrix(path, height),
             fps_mode: true,
+            hw: height > 1100,
             run: None,
             used: Instant::now(),
         }
@@ -154,7 +176,13 @@ impl Session {
         let seek = (at - self.origin - LEAD).max(0.0);
         let mut cmd = ffmpeg::ffmpeg().map_err(|e| e.to_string())?;
         // showinfo logs at info level; no progress lines
-        cmd.args(["-loglevel", "level+info", "-nostats", "-hwaccel", "auto"]);
+        cmd.args(["-loglevel", "level+info", "-nostats"]);
+        if self.hw {
+            cmd.args(["-hwaccel", "auto"]);
+        } else {
+            // the processor's decoder, on as many threads as it likes
+            cmd.args(["-threads", "0"]);
+        }
         cmd.args(["-ss", &format!("{seek:.6}"), "-copyts"]).arg("-i").arg(&self.path);
         cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
         let vf = format!(
@@ -173,7 +201,7 @@ impl Session {
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let mut out = child.stdout.take().ok_or("no stdout")?;
         let err = child.stderr.take().ok_or("no stderr")?;
-        let shared: Shared = Arc::new((Mutex::new(State { cursor: at, ..Default::default() }), Condvar::new()));
+        let shared: Shared = Arc::new((Mutex::new(State { cursor: at, tol: EPS, ..Default::default() }), Condvar::new()));
 
         let (tx, rx) = mpsc::channel::<f64>();
         let sh = shared.clone();
@@ -184,6 +212,9 @@ impl Session {
                 let Ok(line) = line else { break };
                 if let Some(b) = time_base_of(&line) {
                     tb = Some(b);
+                    if let Ok(mut s) = sh.lock_state() {
+                        s.tol = tolerance(b);
+                    }
                 } else if let Some(t) = pts_of(&line, tb) {
                     if tx.send(t).is_err() {
                         break;
@@ -214,7 +245,7 @@ impl Session {
                 let Ok(t) = rx.recv() else { break };
                 let Ok(s) = m.lock() else { break };
                 // wait while the run is far enough ahead of the playhead
-                let mut s = match cv.wait_while(s, |s| !s.stop && s.frames.iter().filter(|f| f.t > s.cursor + EPS).count() >= AHEAD) {
+                let mut s = match cv.wait_while(s, |s| !s.stop && s.frames.iter().filter(|f| f.t > s.cursor + s.tol).count() >= AHEAD) {
                     Ok(g) => g,
                     Err(_) => break,
                 };
@@ -278,7 +309,7 @@ impl Session {
         cv.notify_all();
         loop {
             // the frame is known once a later one has arrived (or the file ended)
-            if s.eof || s.frames.back().is_some_and(|f| f.t > at + EPS) {
+            if s.eof || s.frames.back().is_some_and(|f| f.t > at + s.tol) {
                 break;
             }
             let now = Instant::now();
@@ -290,7 +321,7 @@ impl Session {
         if s.eof && s.frames.is_empty() {
             return Ok(Got::Nothing(s.error.clone()));
         }
-        let f = s.frames.iter().rev().find(|f| f.t <= at + EPS);
+        let f = s.frames.iter().rev().find(|f| f.t <= at + s.tol);
         Ok(match f {
             Some(f) => Got::Frame((f.t, f.data.clone())),
             None => Got::Pending,
@@ -306,7 +337,7 @@ impl Session {
             return false;
         }
         match (s.frames.front(), s.frames.back()) {
-            (Some(a), Some(b)) => at >= a.t - EPS && (s.eof || at <= b.t + SKIP_AHEAD),
+            (Some(a), Some(b)) => at >= a.t - s.tol && (s.eof || at <= b.t + SKIP_AHEAD),
             // nothing decoded yet: a run started at or just before this time gets there
             _ => !s.eof && at >= run.from - EPS && at <= run.from + SKIP_AHEAD,
         }
@@ -315,7 +346,7 @@ impl Session {
 
 /// Drops frames well behind the playhead: the one showing and BEHIND before it stay.
 fn trim(s: &mut State) {
-    let behind = s.frames.iter().filter(|f| f.t <= s.cursor + EPS).count();
+    let behind = s.frames.iter().filter(|f| f.t <= s.cursor + s.tol).count();
     for _ in 0..behind.saturating_sub(BEHIND + 1) {
         s.frames.pop_front();
     }
@@ -329,22 +360,36 @@ fn sessions() -> &'static Mutex<HashMap<String, Arc<Mutex<Session>>>> {
 /// Header of every answer: f64 time (seconds from the stream's start), u32 width, u32 height (0: no new picture).
 pub const HEADER: usize = 16;
 
-fn answer(t: f64, w: u32, h: u32, pixels: Option<&[u8]>) -> Vec<u8> {
-    let mut v = Vec::with_capacity(HEADER + pixels.map_or(0, |p| p.len()));
-    v.extend_from_slice(&t.to_le_bytes());
-    v.extend_from_slice(&w.to_le_bytes());
-    v.extend_from_slice(&h.to_le_bytes());
-    if let Some(p) = pixels {
-        v.extend_from_slice(p);
+/// A frame for the monitor: its time (seconds from the stream's start; -1: not decoded yet) and, when it is a new
+/// picture, its size and RGBA pixels.
+pub struct Reply {
+    pub t: f64,
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Option<Arc<Vec<u8>>>,
+}
+
+impl Reply {
+    /// The answer as bytes: the header, then the pixels when `with_pixels` (without them and with a size, the
+    /// pixels went another way: a buffer shared with the webview, see vshare.rs).
+    pub fn bytes(&self, with_pixels: bool) -> Vec<u8> {
+        let pixels = self.pixels.as_deref().filter(|_| with_pixels);
+        let mut v = Vec::with_capacity(HEADER + pixels.map_or(0, |p| p.len()));
+        v.extend_from_slice(&self.t.to_le_bytes());
+        v.extend_from_slice(&self.w.to_le_bytes());
+        v.extend_from_slice(&self.h.to_le_bytes());
+        if let Some(p) = pixels {
+            v.extend_from_slice(p);
+        }
+        v
     }
-    v
 }
 
 /// The frame of `path` at `t` seconds (from the file's start, as <video>'s currentTime), decoded at `w`×`h`.
-/// `have`: the time of the frame the monitor already has (then only the header comes back when it is still current).
+/// `have`: the time of the frame the monitor already has (then no pixels come back when it is still current).
 /// `height`: the file's own height (an untagged HD file is read as BT.709). `wait_ms`: how long to wait for it.
 #[allow(clippy::too_many_arguments)]
-pub fn frame(key: &str, path: &str, w: u32, h: u32, height: u32, t: f64, have: Option<f64>, wait_ms: u64) -> Result<Vec<u8>, String> {
+pub fn frame(key: &str, path: &str, w: u32, h: u32, height: u32, t: f64, have: Option<f64>, wait_ms: u64) -> Result<Reply, String> {
     let w = w.clamp(2, 8192) / 2 * 2;
     let h = h.clamp(2, 8192) / 2 * 2;
     let sess = {
@@ -359,17 +404,17 @@ pub fn frame(key: &str, path: &str, w: u32, h: u32, height: u32, t: f64, have: O
     };
     let mut s = sess.lock().map_err(|_| "poisoned")?;
     let at = s.origin + t.max(0.0);
-    match s.frame(at, Duration::from_millis(wait_ms.min(3000)))? {
+    Ok(match s.frame(at, Duration::from_millis(wait_ms.min(3000)))? {
         Some((ft, data)) => {
             let rel = ft - s.origin;
             if have.is_some_and(|h| (h - rel).abs() < EPS) {
-                Ok(answer(rel, 0, 0, None))
+                Reply { t: rel, w: 0, h: 0, pixels: None }
             } else {
-                Ok(answer(rel, s.w, s.h, Some(&data)))
+                Reply { t: rel, w: s.w, h: s.h, pixels: Some(data) }
             }
         }
-        None => Ok(answer(-1.0, 0, 0, None)),
-    }
+        None => Reply { t: -1.0, w: 0, h: 0, pixels: None },
+    })
 }
 
 /// Ends a clip's decoder (its clip left the screen).
@@ -412,7 +457,12 @@ mod tests {
         (((n * 37) % 200) as f64 * 255.0 / 219.0).round() as i32
     }
 
+    fn got(key: &str, path: &str, t: f64, have: Option<f64>) -> Vec<u8> {
+        frame(key, path, 64, 64, 64, t, have, 3000).unwrap().bytes(true)
+    }
+
     fn check(name: &str, ext: &str, enc: &[&str], tol: i32) {
+        let loose = ext == "mkv" || ext == "webm";
         if ffmpeg::ffmpeg_path().is_none() {
             return;
         }
@@ -428,23 +478,34 @@ mod tests {
         let time = |v: &[u8]| f64::from_le_bytes(v[..8].try_into().unwrap());
         // jumps, forwards and back, a frame's time exactly and a moment inside it
         for (t, n) in [(0.0, 0), (1.0, 30), (1.0 + 1e-3, 30), (1.033, 30), (1.0334, 31), (0.5, 15), (2.9, 87), (1.2, 36)] {
-            let v = frame(&key, &path, 64, 64, 64, t, None, 3000).unwrap();
+            if loose && t == 1.033 {
+                // a whole-millisecond container rounds frame 31 to 1.033 s itself
+                continue;
+            }
+            let v = got(&key, &path, t, None);
             assert!(v.len() > HEADER, "{name}: frame at {t}");
             assert!((time(&v) - n as f64 / 30.0).abs() < 1e-3, "{name}: time at {t}: {}", time(&v));
             assert!((lum(&v) - grey(n)).abs() <= tol, "{name}: picture at {t}: {} (want {})", lum(&v), grey(n));
         }
         // playing on: frame after frame from the run, and the one already shown comes back as a header only
         for n in 40..60 {
-            let v = frame(&key, &path, 64, 64, 64, n as f64 / 30.0 + 1e-3, None, 3000).unwrap();
+            let v = got(&key, &path, n as f64 / 30.0 + 1e-3, None);
             assert!((lum(&v) - grey(n)).abs() <= tol, "{name}: frame {n}: {} (want {})", lum(&v), grey(n));
         }
-        let v = frame(&key, &path, 64, 64, 64, 59.0 / 30.0 + 0.01, Some(59.0 / 30.0), 3000).unwrap();
+        let shown = time(&got(&key, &path, 59.0 / 30.0 + 1e-3, None));
+        let v = got(&key, &path, 59.0 / 30.0 + 0.01, Some(shown));
         assert_eq!(v.len(), HEADER, "{name}: same frame again");
         // a step back within the kept frames, and past the end: the last frame
-        let v = frame(&key, &path, 64, 64, 64, 58.0 / 30.0 + 1e-3, None, 3000).unwrap();
+        let v = got(&key, &path, 58.0 / 30.0 + 1e-3, None);
         assert!((lum(&v) - grey(58)).abs() <= tol, "{name}: step back: {}", lum(&v));
-        let v = frame(&key, &path, 64, 64, 64, 10.0, None, 3000).unwrap();
+        let v = got(&key, &path, 10.0, None);
         assert!((lum(&v) - grey(119)).abs() <= tol, "{name}: last: {} (want {})", lum(&v), grey(119));
+        // frames by their exact times, as the monitor asks for them (a whole-millisecond container showed the one
+        // before a third of them)
+        for n in [74, 92, 53, 25, 23, 26, 31, 1] {
+            let v = got(&key, &path, n as f64 / 30.0, None);
+            assert!((lum(&v) - grey(n)).abs() <= tol, "{name}: frame {n} by its time: {} (want {})", lum(&v), grey(n));
+        }
         close(&key);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -462,6 +523,16 @@ mod tests {
     #[test]
     fn exact_frames_av1_10bit() {
         check("av1", "mp4", &["-c:v", "libsvtav1", "-crf", "8", "-pix_fmt", "yuv420p10le"], 4);
+    }
+
+    #[test]
+    fn exact_frames_h264_mkv() {
+        check("h264mkv", "mkv", &["-c:v", "libx264", "-qp", "0", "-bf", "3", "-pix_fmt", "yuv444p"], 1);
+    }
+
+    #[test]
+    fn exact_frames_vp9_webm() {
+        check("vp9", "webm", &["-c:v", "libvpx-vp9", "-lossless", "1", "-pix_fmt", "yuv444p", "-deadline", "realtime", "-cpu-used", "8"], 2);
     }
 
     #[test]
@@ -487,7 +558,7 @@ mod tests {
         let mut n = 0;
         for i in 0..300 {
             let v = frame("speed", &path, 1920, 1080, 1080, i as f64 / 60.0 + 1e-3, None, 3000).unwrap();
-            assert!(v.len() > HEADER);
+            assert!(v.pixels.is_some());
             n += 1;
         }
         let s = t0.elapsed().as_secs_f64();

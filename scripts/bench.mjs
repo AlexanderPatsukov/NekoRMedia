@@ -58,38 +58,74 @@ const SPECS = [
 const SECS = 6;
 const clips = [];
 const missing = new Set();
+/** frames whose number (the grey blocks) no longer reads back after compression: decoded here with ffmpeg */
+async function badMarks(path, h, frames) {
+  const B = Math.round(h / 8);
+  const { stdout } = await run(ffmpeg, ["-v", "error", "-i", path, "-vf", `format=rgb24,crop=${3 * B}:${B}:0:0`, "-f", "rawvideo", "-"], {
+    encoding: "buffer",
+    maxBuffer: 1 << 30,
+  });
+  const size = 3 * B * B * 3;
+  const level = (v) => Math.max(0, Math.min(15, Math.round((v - 8) / 16)));
+  let bad = Math.abs(frames - Math.floor(stdout.length / size));
+  for (let k = 0; k * size + size <= stdout.length; k++) {
+    let n = 0;
+    for (let i = 0; i < 3; i++) n += level(stdout[k * size + (Math.floor(B / 2) * 3 * B + Math.floor((i + 0.5) * B)) * 3]) * 16 ** i;
+    if (n !== k) bad++;
+  }
+  return bad;
+}
+/** the same encoder at a higher quality, for a clip whose frame numbers the first try smeared */
+const finer = (args) =>
+  args.map((a, i) => (args[i - 1] === "-crf" ? String(Math.min(Number(a), 16)) : args[i - 1] === "-qp" ? String(Math.min(Number(a), 40)) : a));
 for (const [name, file, codec, w, h, fps, bits, enc, args, pix, sound] of SPECS) {
   const path = join(clipDir, file);
   if (!args || !has(enc)) {
     missing.add(enc);
     continue;
   }
-  if (!existsSync(path)) {
-    console.log(`making the test clip ${name}…`);
+  const make = async (encArgs) => {
     // the frame's number in three grey blocks at the top left, 4 bits each (16·digit + 8, so compression keeps it)
     const B = Math.round(h / 8);
     const E = `16*mod(floor(N/pow(16,floor(X/${B}))),16)+8`;
     const graph = `[1:v]format=gbrp,geq=r='${E}':g='${E}':b='${E}'[m];[0:v][m]overlay=0:0:shortest=1,format=${pix}[v]`;
-    try {
-      await run(
-        ffmpeg,
-        [
-          "-hide_banner", "-loglevel", "error", "-y",
-          "-f", "lavfi", "-i", `testsrc2=size=${w}x${h}:rate=${fps}:duration=${SECS}`,
-          "-f", "lavfi", "-i", `color=c=black:size=${3 * B}x${B}:rate=${fps}:duration=${SECS}`,
-          ...(sound ? ["-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${SECS}`] : []),
-          "-filter_complex", graph, "-map", "[v]", ...(sound ? ["-map", "2:a", "-c:a", "aac", "-b:a", "160k"] : []),
-          ...args, "-g", String(fps * 2), "-r", String(fps), path,
-        ],
-        { maxBuffer: 1 << 24 },
-      );
-    } catch (e) {
-      console.log(`  could not: ${String(e.stderr || e.message).trim().split("\n").pop()}`);
-      missing.add(`${enc} (${pix})`);
-      continue;
+    await run(
+      ffmpeg,
+      [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", `testsrc2=size=${w}x${h}:rate=${fps}:duration=${SECS}`,
+        "-f", "lavfi", "-i", `color=c=black:size=${3 * B}x${B}:rate=${fps}:duration=${SECS}`,
+        ...(sound ? ["-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${SECS}`] : []),
+        "-filter_complex", graph, "-map", "[v]", ...(sound ? ["-map", "2:a", "-c:a", "aac", "-b:a", "160k"] : []),
+        ...encArgs, "-g", String(fps * 2), "-r", String(fps), path,
+      ],
+      { maxBuffer: 1 << 24 },
+    );
+  };
+  // a clip is checked once, when made: `.marks` beside it says its numbers read back
+  const checked = `${path}.marks`;
+  let bad = 0;
+  try {
+    if (!existsSync(path) || !existsSync(checked)) {
+      if (!existsSync(path)) {
+        console.log(`making the test clip ${name}…`);
+        await make(args);
+      }
+      bad = await badMarks(path, h, fps * SECS);
+      if (bad) {
+        console.log(`  ${bad} frame numbers of ${name} do not read back, making it again at a higher quality…`);
+        await make(finer(args));
+        bad = await badMarks(path, h, fps * SECS);
+      }
+      if (!bad) writeFileSync(checked, "ok");
     }
+  } catch (e) {
+    console.log(`  could not: ${String(e.stderr || e.message).trim().split("\n").pop()}`);
+    missing.add(`${enc} (${pix})`);
+    continue;
   }
-  clips.push({ name, path, codec, width: w, height: h, fps, bits, marked: true });
+  if (bad) console.log(`  ${bad} frame numbers of ${name} still do not read back: its frame checks are left out`);
+  clips.push({ name, path, codec, width: w, height: h, fps, bits, marked: !bad });
 }
 
 // ------------------------------------------------------------ the app

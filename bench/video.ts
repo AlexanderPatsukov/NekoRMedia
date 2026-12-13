@@ -9,7 +9,7 @@ import { RT, importPaths, placeMedia, rt } from "../src/media";
 import { newProject, type Clip as PClip } from "../src/model";
 import { monitorFrame, step } from "../src/monitor";
 import { compare } from "../src/parity";
-import { elementFor, framesReceived, onTick, pause, play, setNativeDecode, sourceTime, videoFor } from "../src/player";
+import { elementFor, framesReceived, nativeVia, onTick, pause, play, setNativeDecode, sourceTime, videoFor } from "../src/player";
 import { S, emit, setTime } from "../src/store";
 import { errText, frame, frames, inFrame, log, mb, memory, ms, sleep, stats, table, until, type BenchConfig, type Clip, type Stats } from "./lib";
 
@@ -462,6 +462,9 @@ export async function benchVideo(cfg: BenchConfig, refresh: number): Promise<{ m
 
   const md: string[] = ["## Монтаж", ""];
   if (cfg.missing.length) md.push(`Встроенный ffmpeg не умеет кодировать: ${cfg.missing.join(", ")}, этих клипов в замере нет.`, "");
+  const unmarked = cfg.clips.filter((c) => !c.marked).map((c) => c.name);
+  if (unmarked.length) md.push(`Номера кадров не читаются после сжатия: ${unmarked.join(", ")}; их «Точно» и промахи не в счёт.`, "");
+  md.push(`Кадры своего декодера идут в окно: ${nativeVia() === "shared" ? "через общую память" : "в ответе команды (общей памяти нет)"}.`, "");
   md.push("### Форматы", "");
   md.push(
     table(
