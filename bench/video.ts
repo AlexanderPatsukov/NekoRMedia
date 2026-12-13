@@ -9,7 +9,7 @@ import { RT, importPaths, placeMedia, rt } from "../src/media";
 import { newProject, type Clip as PClip } from "../src/model";
 import { monitorFrame, step } from "../src/monitor";
 import { compare } from "../src/parity";
-import { elementFor, framesReceived, nativeVia, onTick, pause, play, setNativeDecode, sourceTime, videoFor } from "../src/player";
+import { elementFor, framesReceived, nativeVia, onTick, pause, play, setNativeDecode, setPreviewRes, sourceTime, videoFor } from "../src/player";
 import { S, emit, setTime } from "../src/store";
 import { errText, frame, frames, inFrame, log, mb, memory, ms, sleep, stats, table, until, type BenchConfig, type Clip, type Stats } from "./lib";
 
@@ -347,15 +347,19 @@ export async function benchLayers(cfg: BenchConfig, refresh: number): Promise<{ 
   const c60 = cfg.clips.find((c) => c.codec === "h264" && c.width === 1920 && c.fps === 60 && c.bits === 8);
   const picks = [c60, cfg.clips.find((c) => c.codec === "h264" && c.width === 3840), cfg.clips.find((c) => c.codec === "hevc" && c.width === 3840)];
   const rows: FormatRow[] = [];
-  const three: [Decoder, Play | string][] = [];
-  for (const d of ["native", "webview"] as const) {
+  const three: [string, Play | string][] = [];
+  // the own decoder at its playback resolution "auto" (the default) and at 100%, then <video>
+  for (const [d, res, name] of [["native", "auto", "свой, Авто"], ["native", "1", "свой, 100%"], ["webview", "auto", "<video>"]] as const) {
     useDecoder(d);
-    three.push([d, c60 ? await layers3(c60, refresh) : "нет клипа 1080p60"]);
+    setPreviewRes(res);
+    three.push([name, c60 ? await layers3(c60, refresh) : "нет клипа 1080p60"]);
   }
+  setPreviewRes("1");
   useDecoder("native");
   for (const c of picks) if (c) rows.push(await oneFormat(c, refresh));
   const c30 = cfg.clips.find((c) => c.codec === "h264" && c.width === 1920 && c.fps === 30);
   const par = c30 ? await parity(c30, 1) : [];
+  setPreviewRes("auto");
   fresh(1920, 1080, 30);
   const md: string[] = ["## Монтаж, быстрый прогон", ""];
   md.push(`Кадры своего декодера идут в окно: ${nativeVia() === "shared" ? "через общую память" : "в ответе команды (общей памяти нет)"}.`, "");
@@ -365,13 +369,13 @@ export async function benchLayers(cfg: BenchConfig, refresh: number): Promise<{ 
       ["Декодер", "Выпало кадров декодера", "Показано кадров", "Поздние кадры экрана", "Промежуток p95 / max, мс", "Работа кадра p50 / p95, мс"],
       three.map(([d, t]) =>
         typeof t === "string"
-          ? [decoderName(d), t, "", "", "", ""]
-          : [decoderName(d), `${t.dropped} из ${t.decoded}`, pct(t.shown), pct(t.late), `${ms(t.gaps.p95)} / ${ms(t.gaps.max)}`, `${ms(t.work.p50)} / ${ms(t.work.p95)}`],
+          ? [d, t, "", "", "", ""]
+          : [d, `${t.dropped} из ${t.decoded}`, pct(t.shown), pct(t.late), `${ms(t.gaps.p95)} / ${ms(t.gaps.max)}`, `${ms(t.work.p50)} / ${ms(t.work.p95)}`],
       ),
     ),
     "",
   );
-  md.push("### Один слой, свой декодер", "");
+  md.push("### Один слой, свой декодер, 100%", "");
   md.push(
     table(
       ["Клип", "Показано кадров", "Поздние кадры экрана", "Работа кадра p95, мс", "Прыжок p50 / p95, мс", "Точно", "Шаг p50 / p95, мс", "Точно", "Ошибка"],

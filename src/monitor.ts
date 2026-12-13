@@ -7,7 +7,7 @@ import type { Clip, Project, PropName } from "./model";
 import { MAX_NEST_DEPTH, clipEnd, nestedProject, sequenceDuration } from "./model";
 import { rt } from "./media";
 import { buildScopes, updateScopes } from "./scopes";
-import { consumeDirty, invalidate, onTick, pause, play, togglePlay, videoFor } from "./player";
+import { consumeDirty, invalidate, layerOnScreen, onTick, onViewScale, pause, play, previewRes, setPreviewRes, togglePlay, videoFor, type PreviewRes } from "./player";
 import { S, commit, emit, on, primaryClip, selectClip, setTime, snapshot, trackById } from "./store";
 import { rasterRatio, renderText } from "./text";
 import { hitLayer, layerXf, toLayer, toSeq, type LayerXf } from "./transform";
@@ -58,6 +58,15 @@ export function buildMonitor(host: HTMLElement) {
     },
   );
   zoomSel.classList.add("sel-sm");
+  // playback resolution of the own decoder: auto follows each layer's size on screen
+  const resSel = select(
+    [["auto", t("mon.resAuto")], ["1", "100%"], ["0.5", "50%"], ["0.25", "25%"]],
+    previewRes(),
+    (v) => setPreviewRes(v as PreviewRes),
+  );
+  resSel.classList.add("sel-sm");
+  resSel.title = t("mon.res");
+  onViewScale(() => view.s * (devicePixelRatio || 1));
   const safeBtn = iconButton("safe", t("mon.safe"), () => {
     safe = !safe;
     safeBtn.classList.toggle("on", safe);
@@ -66,7 +75,7 @@ export function buildMonitor(host: HTMLElement) {
   const bar = h(
     "div",
     { class: "mon-bar" },
-    h("div", { class: "mon-bar-l" }, tcEl, zoomSel, scopes.picker),
+    h("div", { class: "mon-bar-l" }, tcEl, zoomSel, resSel, scopes.picker),
     h(
       "div",
       { class: "mon-bar-c" },
@@ -222,7 +231,8 @@ export function layerMatrix(d: LayerDraw, p: Project = S.project): { m: Mat; x: 
  * sub-sequence at the clip's local time into an offscreen texture first, then draws that like any other layer
  * (transform, effects, blend). `key` / `chain`: the nest clips and sequences above, for element keys and cycles.
  */
-function drawLayers(g: GLRenderer, p: Project, time: number, key: string, chain: string[]) {
+/** `k`: screen pixels per pixel of `p`'s sequence (how large its layers end up on screen). */
+function drawLayers(g: GLRenderer, p: Project, time: number, key: string, chain: string[], k: number) {
   const { width: W, height: H } = p.seq;
   for (const d of planFrame(p, time)) {
     const { m, x } = layerMatrix(d, p);
@@ -236,13 +246,15 @@ function drawLayers(g: GLRenderer, p: Project, time: number, key: string, chain:
       const sub = c.seqId && !chain.includes(c.seqId) && chain.length + 1 < MAX_NEST_DEPTH ? nestedProject(p, c) : null;
       if (!sub) continue;
       g.beginOffscreen(sub.seq.width, sub.seq.height);
-      drawLayers(g, sub, d.srcTime, `${key}${c.id}/`, [...chain, c.seqId!]);
+      drawLayers(g, sub, d.srcTime, `${key}${c.id}/`, [...chain, c.seqId!], k * Math.max(Math.hypot(m.a, m.b), Math.hypot(m.c, m.d)) * (x.w / sub.seq.width));
       g.drawLayer(g.endOffscreen(), null, [x.w, x.h], m, opacity, d.fx, d.tx, false, [W, H], blend);
     } else if (c.kind === "solid") g.drawLayer(null, c.color ?? "#ffffff", [x.w, x.h], m, opacity, d.fx, d.tx, false, [W, H], blend);
     else {
       const src = sourceFor(c, key);
       // a video's picture is uploaded again only when it is current (while its element seeks, the last one stays)
       const v = c.kind === "video" ? videoFor(key + c.id) : null;
+      // how large the file's pixels end up on screen: the own decoder's "auto" size
+      if (c.kind === "video") layerOnScreen(key + c.id, k * Math.max(Math.hypot(m.a, m.b), Math.hypot(m.c, m.d)));
       const fresh = !!v?.fresh;
       // decoding or building a preview file: show the layer bounds instead of a hole
       if (src) g.drawLayer(src, null, [x.w, x.h], m, opacity, d.fx, d.tx, fresh, [W, H], blend, v?.texKey);
@@ -257,7 +269,7 @@ function draw() {
   const { width: W, height: H, background } = S.project.seq;
   if (gl) {
     gl.begin({ ...view, dpr }, W, H, background, "#151515");
-    drawLayers(gl, S.project, S.time, "", []);
+    drawLayers(gl, S.project, S.time, "", [], view.s * dpr);
   }
   if (gl) updateScopes(glCanvas, [view.ox * dpr, view.oy * dpr, W * view.s * dpr, H * view.s * dpr], S.playing);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
