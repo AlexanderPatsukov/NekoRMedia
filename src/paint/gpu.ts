@@ -9,7 +9,7 @@ import type { Layer, Override, PaintDoc, Rect } from "./doc";
 import { blendIfFlat, blendIfOn, canvas, ctx2d, deepMode, isDeep, layerMask, maskedPixels, writePx } from "./doc";
 const BIF_NONE = new Array(32).fill(0);
 
-import { adjPixels, fullAdj, type Adj } from "./adjust";
+import { adjPixels, applyAdj, fullAdj, HI, tableOf, toneFns, type Adj, type ToneFn } from "./adjust";
 import { hasFx, partsOf } from "./layerfx";
 
 /** Photoshop's blend modes the canvas 2D API does not have (the GPU path draws them exactly). */
@@ -230,6 +230,7 @@ let frame = 0;
 const TEX_BUDGET = 1.2e9;
 
 function resetCaches() {
+  viewT = null;
   texCache.clear();
   lutCache.clear();
   pool.length = 0;
@@ -507,11 +508,10 @@ void main() {
 const LUT_N = 33;
 const lutCache = new Map<string, WebGLTexture>();
 /** A correction as a 3D colour table (every adjustment is a per-pixel colour mapping). */
-function lutOf(a: Adj): WebGLTexture {
-  const key = JSON.stringify(a);
+function lutOf(a: Adj, N = LUT_N): WebGLTexture {
+  const key = `${N}|${JSON.stringify(a)}`;
   const hit = lutCache.get(key);
   if (hit) return hit;
-  const N = LUT_N;
   // the table is worked out and kept in floats (half floats on the card), so its entries are not rounded to 8 bits
   const fl = gpuState.float;
   const px = fl ? new Float32Array(N * N * N * 4) : new Uint8ClampedArray(N * N * N * 4);
@@ -730,49 +730,177 @@ function readBack(t: Tgt): HTMLCanvasElement {
   return out;
 }
 
-/** Max alpha over T×T tiles (T ≤ 16), as 0 / 255 for each tile. */
-const TILES_FS = `
+/** For each column (`uAxis` 0) or row (1): whether any pixel in it is not transparent, as an 8-bit read would see it. */
+const EDGES_FS = `
 uniform sampler2D uSrc;
 uniform ivec2 uSize;
-uniform int uT;
+uniform int uAxis;
 void main() {
-  ivec2 b = ivec2(gl_FragCoord.xy) * uT;
+  int i = int(gl_FragCoord.x);
   float m = 0.0;
-  for (int y = 0; y < 16; y++) {
-    int yy = b.y + y;
-    if (y >= uT || yy >= uSize.y) break;
-    for (int x = 0; x < 16; x++) {
-      int xx = b.x + x;
-      if (x >= uT || xx >= uSize.x) break;
-      m = max(m, texelFetch(uSrc, ivec2(xx, yy), 0).a);
-    }
-  }
-  o = vec4(m > 0.0 ? 1.0 : 0.0);
+  if (uAxis == 0)
+    for (int y = 0; y < uSize.y; y++) m = max(m, texelFetch(uSrc, ivec2(i, y), 0).a);
+  else
+    for (int x = 0; x < uSize.x; x++) m = max(m, texelFetch(uSrc, ivec2(x, i), 0).a);
+  o = vec4(m * 255.0 >= 0.5 ? 1.0 : 0.0);
 }`;
 /**
- * Which `T`×`T` tiles of a canvas hold any pixel that is not fully transparent (1 byte a tile, rows top first), worked
- * out on the graphics card; null without one. Finding a big layer's bounds this way reads a tiny picture back
- * instead of all its pixels.
+ * The box around a canvas's pixels that are not fully transparent, worked out on the graphics card: only one byte a
+ * column and a row comes back, never the pixels (reading a part of a 16-bit canvas back is slow). null: nothing
+ * there; undefined: no graphics card.
  */
-export function gpuAlphaTiles(c: HTMLCanvasElement, T = 16): { tw: number; th: number; on: Uint8Array } | null {
+export function gpuMaskBounds(c: HTMLCanvasElement): Rect | null | undefined {
   const { width: w, height: h } = c;
+  if (!gpuUsable(w, h)) return undefined;
+  try {
+    const g = gl!;
+    const had = texCache.has(c);
+    const tex = texOf(c).tex;
+    const line = (axis: number, n: number) => {
+      const t = target(n, 1, false, false);
+      run(prog("edges", EDGES_FS), t.fb, n, 1, [["uSrc", tex]], { uSize: [w, h], uAxis: axis }, ["uSize", "uAxis"]);
+      const px = new Uint8Array(n * 4);
+      g.readPixels(0, 0, n, 1, g.RGBA, g.UNSIGNED_BYTE, px);
+      release(t);
+      return px;
+    };
+    const cols = line(0, w),
+      rows = line(1, h);
+    if (!had) dropTex(c);
+    const first = (px: Uint8Array, n: number) => {
+      for (let i = 0; i < n; i++) if (px[i * 4 + 3] > 127) return i;
+      return -1;
+    };
+    const last = (px: Uint8Array, n: number) => {
+      for (let i = n - 1; i >= 0; i--) if (px[i * 4 + 3] > 127) return i;
+      return -1;
+    };
+    const x0 = first(cols, w),
+      y0 = first(rows, h);
+    if (x0 < 0 || y0 < 0) return null;
+    return [x0, y0, last(cols, w) - x0 + 1, last(rows, h) - y0 + 1];
+  } catch (e) {
+    console.warn("GPU bounds failed", e);
+    return undefined;
+  }
+}
+/** Forgets a one-off canvas's texture. */
+function dropTex(c: HTMLCanvasElement) {
+  const e = texCache.get(c);
+  if (!e) return;
+  gl!.deleteTexture(e.tex);
+  texCache.delete(c);
+}
+
+/**
+ * Magic wand / fill: which pixels are within `uTol` (each channel, 0..255, as getImageData reads it) of the seed
+ * pixel. `uBits` 1: 32 pixels a texel, one bit each (the CPU then follows the connected ones); 0: a mask (black, opaque
+ * where near).
+ */
+const NEAR_FS = `
+uniform sampler2D uSrc;
+uniform ivec2 uSize, uSeed;
+uniform float uTol;
+uniform int uBits;
+vec4 eight(vec4 c) {
+  vec3 s = c.a > 0.0 ? clamp(c.rgb / c.a, 0.0, 1.0) : vec3(0.0);
+  return floor(vec4(s, c.a) * 255.0 + 0.5);
+}
+bool near(vec4 a, vec4 b) { return all(lessThanEqual(abs(a - b), vec4(uTol))); }
+void main() {
+  vec4 seed = eight(texelFetch(uSrc, uSeed, 0));
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  if (uBits == 0) {
+    o = near(eight(texelFetch(uSrc, p, 0)), seed) ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0);
+    return;
+  }
+  vec4 v = vec4(0.0);
+  for (int c = 0; c < 4; c++) {
+    int b = 0;
+    for (int k = 0; k < 8; k++) {
+      int x = p.x * 32 + c * 8 + k;
+      if (x < uSize.x && near(eight(texelFetch(uSrc, ivec2(x, p.y), 0)), seed)) b |= 1 << k;
+    }
+    v[c] = float(b) / 255.0;
+  }
+  o = v;
+}`;
+/** A target drawn onto a new canvas (the document's depth), through the GL canvas. */
+function toCanvas(t: Tgt): HTMLCanvasElement {
+  present(t, false);
+  const out = canvas(t.w, t.h);
+  const x = ctx2d(out);
+  x.globalCompositeOperation = "copy";
+  x.drawImage(glc!, 0, 0);
+  x.globalCompositeOperation = "source-over";
+  return out;
+}
+/**
+ * The pixels of `src` near the colour at (x, y). With `bits` the answer is one bit a pixel (row `y` starts at byte
+ * `y * rowBytes`, pixel `x` is bit `x & 7` of byte `x >> 3`), for the CPU to follow the connected ones; without, the
+ * finished mask canvas. null without a graphics card.
+ */
+export function gpuNear(src: HTMLCanvasElement, x: number, y: number, tol: number, bits: true): { bits: Uint8Array; rowBytes: number } | null;
+export function gpuNear(src: HTMLCanvasElement, x: number, y: number, tol: number, bits: false): HTMLCanvasElement | null;
+export function gpuNear(src: HTMLCanvasElement, x: number, y: number, tol: number, bits: boolean): { bits: Uint8Array; rowBytes: number } | HTMLCanvasElement | null {
+  const { width: w, height: h } = src;
   if (!gpuUsable(w, h)) return null;
   try {
     const g = gl!;
-    const tw = Math.ceil(w / T),
-      th = Math.ceil(h / T);
-    const t = target(tw, th, false);
-    run(prog("tiles", TILES_FS), t.fb, tw, th, [["uSrc", texOf(c).tex]], { uSize: [w, h], uT: T }, ["uSize", "uT"]);
-    const px = new Uint8Array(tw * th * 4);
-    g.bindFramebuffer(g.FRAMEBUFFER, t.fb);
-    g.readPixels(0, 0, tw, th, g.RGBA, g.UNSIGNED_BYTE, px);
-    release(t);
-    const on = new Uint8Array(tw * th);
-    for (let i = 0; i < on.length; i++) on[i] = px[i * 4 + 3] > 127 ? 1 : 0;
-    return { tw, th, on };
+    const had = texCache.has(src);
+    const tex = texOf(src).tex;
+    const tw = bits ? Math.ceil(w / 32) : w;
+    const t = target(tw, h, false, false);
+    let out: { bits: Uint8Array; rowBytes: number } | HTMLCanvasElement;
+    try {
+      run(prog("near", NEAR_FS), t.fb, tw, h, [["uSrc", tex]], { uSize: [w, h], uSeed: [x, y], uTol: tol, uBits: bits ? 1 : 0 }, ["uSize", "uSeed", "uBits"]);
+      if (bits) {
+        const px = new Uint8Array(tw * h * 4);
+        g.readPixels(0, 0, tw, h, g.RGBA, g.UNSIGNED_BYTE, px);
+        out = { bits: px, rowBytes: tw * 4 };
+      } else out = toCanvas(t);
+    } finally {
+      release(t);
+    }
+    if (!had) dropTex(src);
+    return out;
   } catch (e) {
-    console.warn("GPU tiles failed", e);
+    console.warn("GPU magic wand failed", e);
     return null;
+  }
+}
+
+const MASK_FS = `
+uniform sampler2D uM;
+void main() { o = texelFetch(uM, ivec2(gl_FragCoord.xy), 0).r > 0.0 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0); }`;
+/** A mask canvas (black, opaque where `m` is not 0; one byte a pixel, rows top first) made on the graphics card; null without one. */
+export function gpuMaskOf(m: Uint8Array, w: number, h: number): HTMLCanvasElement | null {
+  if (!gpuUsable(w, h)) return null;
+  const g = gl!;
+  let tex: WebGLTexture | null = null;
+  try {
+    tex = g.createTexture()!;
+    g.bindTexture(g.TEXTURE_2D, tex);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.NEAREST);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.NEAREST);
+    g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+    g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    g.pixelStorei(g.UNPACK_ALIGNMENT, 1);
+    g.texImage2D(g.TEXTURE_2D, 0, g.R8, w, h, 0, g.RED, g.UNSIGNED_BYTE, m);
+    g.pixelStorei(g.UNPACK_ALIGNMENT, 4);
+    const t = target(w, h, false, false);
+    try {
+      run(prog("maskOf", MASK_FS), t.fb, w, h, [["uM", tex]], {});
+      return toCanvas(t);
+    } finally {
+      release(t);
+    }
+  } catch (e) {
+    console.warn("GPU mask failed", e);
+    g.pixelStorei(g.UNPACK_ALIGNMENT, 4);
+    return null;
+  } finally {
+    if (tex) g.deleteTexture(tex);
   }
 }
 
@@ -832,15 +960,18 @@ export function gpuCompose(doc: PaintDoc, items: Layer[], ov?: Override, deep = 
  * Reading only the part is far quicker than drawing the GL canvas into a canvas kept in memory, which reads it all.
  */
 export function gpuReadPart(r: Rect): ImageData | null {
-  const g = gl,
-    c = glc;
-  if (!g || !c || lost) return null;
+  if (!gl || !glc || lost) return null;
+  return readRect(null, glc.height, r);
+}
+/** A rectangle of an upright buffer (`fb`, null: the GL canvas, `H` rows high), unpremultiplied, rows top first. */
+function readRect(fb: WebGLFramebuffer | null, H: number, r: Rect): ImageData | null {
+  const g = gl!;
   const [x, y, w, h] = r;
   if (w <= 0 || h <= 0) return null;
   const raw = new Uint8Array(w * h * 4);
-  // the GL canvas is upright, its rows counted from the bottom
-  g.bindFramebuffer(g.FRAMEBUFFER, null);
-  g.readPixels(x, c.height - y - h, w, h, g.RGBA, g.UNSIGNED_BYTE, raw);
+  // the buffer is upright, its rows counted from the bottom
+  g.bindFramebuffer(g.FRAMEBUFFER, fb);
+  g.readPixels(x, H - y - h, w, h, g.RGBA, g.UNSIGNED_BYTE, raw);
   const out = new ImageData(w, h);
   const o = out.data,
     row = w * 4;
@@ -859,6 +990,120 @@ export function gpuReadPart(r: Rect): ImageData | null {
   }
   return out;
 }
+// ------------------------------------------------------------ the screen's picture
+
+/**
+ * The picture as the stage shows it (8-bit, dithered, premultiplied, rows upright like the GL canvas), kept on the
+ * card between frames: a stroke redoes only its rectangle, and the stage is drawn from it without reading it back.
+ */
+let viewT: Tgt | null = null;
+function dropView() {
+  if (viewT && gl) {
+    gl.deleteTexture(viewT.tex);
+    gl.deleteFramebuffer(viewT.fb);
+  }
+  viewT = null;
+}
+/** Whether the card holds a picture of this size for the stage (false: compose it in full first). */
+export const gpuViewReady = (w: number, h: number) => !!viewT && !lost && viewT.w === w && viewT.h === h;
+/**
+ * Composites the document for the stage into the picture kept on the card (with `region` only that rectangle;
+ * the rest stays as it was). False when the GPU cannot: the caller composes on the CPU.
+ */
+export function gpuComposeView(doc: PaintDoc, items: Layer[], ov?: Override, region?: Rect): boolean {
+  const w = doc.w,
+    h = doc.h;
+  if (!gpuUsable(w, h)) return false;
+  const g = gl!;
+  if (!gpuViewReady(w, h)) {
+    dropView();
+    viewT = target(w, h, false);
+    region = undefined;
+  }
+  // layer styles are made on the CPU from whole buffers, so with any of them everything is redone
+  const r = region && !doc.layers.some((l) => l.visible && l.fx && hasFx(l.fx)) ? clampRect(region, w, h) : null;
+  if (region && r && (r[2] <= 0 || r[3] <= 0)) return true;
+  try {
+    frame++;
+    const f16 = gpuState.float && w * h * 8 * 6 < 2.5e9;
+    const ctx: Ctx = { doc, ov, w, h, f16 };
+    if (r) {
+      g.enable(g.SCISSOR_TEST);
+      g.scissor(r[0], r[1], r[2], r[3]);
+    }
+    const acc: Acc = { t: target(w, h, f16) };
+    composeItems(ctx, acc, items);
+    if (r) g.scissor(r[0], h - r[1] - r[3], r[2], r[3]);
+    run(prog("present", PRESENT_FS), viewT!.fb, w, h, [["uSrc", acc.t.tex]], { uH: h, uDither: f16 ? 1 : 0 }, ["uH", "uDither"]);
+    release(acc.t);
+    trimTextures();
+    return true;
+  } catch (e) {
+    console.warn("GPU compositing failed, using the CPU", e);
+    gpuState.error = String(e);
+    gpuState.enabled = false;
+    dropView();
+    return false;
+  } finally {
+    if (r) g.disable(g.SCISSOR_TEST);
+  }
+}
+
+const STAGE_FS = `
+uniform sampler2D uSrc;
+uniform vec2 uDoc, uOrg;
+uniform float uK, uRot, uOutH;
+uniform int uNearest;
+vec2 toDoc(vec2 s) {
+  vec2 d = s - uOrg;
+  float c = cos(uRot), n = sin(uRot);
+  return vec2(c * d.x + n * d.y, -n * d.x + c * d.y) / uK;
+}
+vec4 at(vec2 d) {
+  if (d.x < 0.0 || d.y < 0.0 || d.x >= uDoc.x || d.y >= uDoc.y) return vec4(0.0);
+  return texture(uSrc, vec2(d.x / uDoc.x, 1.0 - d.y / uDoc.y));
+}
+void main() {
+  // device pixels, counted from the top left
+  vec2 s = vec2(gl_FragCoord.x, uOutH - gl_FragCoord.y);
+  if (uNearest == 1) {
+    vec2 d = floor(toDoc(s));
+    o = d.x < 0.0 || d.y < 0.0 || d.x >= uDoc.x || d.y >= uDoc.y ? vec4(0.0) : texelFetch(uSrc, ivec2(d.x, uDoc.y - 1.0 - d.y), 0);
+    return;
+  }
+  // zoomed out: several filtered taps over the screen pixel, so detail does not shimmer
+  int n = int(clamp(ceil(0.5 / uK), 1.0, 8.0));
+  vec4 sum = vec4(0.0);
+  for (int j = 0; j < n; j++)
+    for (int i = 0; i < n; i++) sum += at(toDoc(s + (vec2(i, j) + 0.5) / float(n) - 0.5));
+  o = sum / float(n * n);
+}`;
+/**
+ * Draws the picture kept on the card onto the GL canvas at screen size: `ox`, `oy` where the picture's corner lands
+ * and `k` screen pixels a picture pixel, all in device pixels, turned by `rot`. Returns the GL canvas (a drawImage
+ * source until the next GPU call), or null when there is no picture on the card.
+ */
+export function gpuStage(cw: number, ch: number, ox: number, oy: number, k: number, rot: number, nearest: boolean): HTMLCanvasElement | null {
+  if (!viewT || lost || !gl || cw <= 0 || ch <= 0) return null;
+  try {
+    const c = glc!;
+    if (c.width !== cw || c.height !== ch) {
+      c.width = cw;
+      c.height = ch;
+    }
+    run(prog("stage", STAGE_FS), null, cw, ch, [["uSrc", viewT.tex]], { uDoc: [viewT.w, viewT.h], uOrg: [ox, oy], uK: k, uRot: rot, uOutH: ch, uNearest: nearest ? 1 : 0 }, ["uNearest"]);
+    return c;
+  } catch (e) {
+    console.warn("GPU stage failed", e);
+    return null;
+  }
+}
+/** One rectangle of the picture kept on the card, as ImageData (`r` within the picture, whole pixels). */
+export function gpuReadView(r: Rect): ImageData | null {
+  if (!viewT || lost || !gl) return null;
+  return readRect(viewT.fb, viewT.h, r);
+}
+
 /** A rectangle cut to the picture, on whole pixels. */
 function clampRect(r: Rect, w: number, h: number): Rect {
   const x = Math.max(0, Math.floor(r[0])),
@@ -1036,6 +1281,49 @@ void main() {
 const GAMMA_FS = `${FLT_HEAD}
 void main() { vec4 c = unp(at(px())); c.rgb = pow(c.rgb, vec3(uV[0])); o = pre(c); }`;
 
+/**
+ * Median per channel over a (2r+1)² window with edges clamped, as the CPU's: for each channel the smallest bin with
+ * more than half the window at or below it, found by halving the range (8 steps; 12 with 16-bit bins of 1/16).
+ * `uThr` ≥ 0: dust & scratches, only pixels that far from the median change.
+ */
+const MEDIAN_FS = `${FLT_HEAD}
+uniform int uR, uQ;
+uniform float uThr;
+vec3 val(ivec2 q) {
+  vec4 c = texelFetch(uSrc, clamp(q, ivec2(0), ivec2(uSize) - 1), 0);
+  return c.a > 0.0 ? c.rgb / c.a : vec3(0.0);
+}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int side = 2 * uR + 1;
+  float hn = float((side * side) >> 1);
+  float q = float(uQ);
+  vec3 lo = vec3(0.0), hi = vec3(255.0 * q);
+  int steps = uQ > 1 ? 12 : 8;
+  for (int k = 0; k < steps; k++) {
+    vec3 mid = floor((lo + hi) * 0.5);
+    vec3 cnt = vec3(0.0);
+    for (int dy = -uR; dy <= uR; dy++)
+      for (int dx = -uR; dx <= uR; dx++) cnt += step(floor(clamp(val(p + ivec2(dx, dy)) * 255.0, 0.0, 255.0) * q + 0.5), mid);
+    vec3 up = vec3(greaterThan(cnt, vec3(hn)));
+    hi = mix(hi, mid, up);
+    lo = mix(mid + 1.0, lo, up);
+  }
+  vec3 m = lo / q;
+  vec4 s = texelFetch(uSrc, p, 0);
+  vec3 sv = s.a > 0.0 ? s.rgb / s.a * 255.0 : vec3(0.0);
+  vec3 r = uThr < 0.0 ? m : mix(sv, m, vec3(greaterThan(abs(sv - m), vec3(uThr))));
+  o = vec4(clamp(r / 255.0, 0.0, 1.0) * s.a, s.a);
+}`;
+/** Some of the original back over a smoothed picture (reduce noise's detail). */
+const MIXBACK_FS = `${FLT_HEAD}
+uniform sampler2D uOrig;
+void main() {
+  vec4 a = unp(at(px()));
+  vec4 b = unp(texture(uOrig, px() / uSize));
+  o = pre(vec4(a.rgb + (b.rgb - a.rgb) * uV[0], a.a));
+}`;
+
 /** A canvas through a filter shader chain; returns a new 2D canvas. */
 class FChain {
   w: number;
@@ -1047,10 +1335,34 @@ class FChain {
     this.h = src.height;
     this.cur = srcOfCanvas(src, 0, 0, true);
   }
-  pass(fsKey: string, fs: string, uni: Record<string, Uni>, ints: string[] = [], extra: [string, WebGLTexture][] = []) {
+  pass(fsKey: string, fs: string, uni: Record<string, Uni>, ints: string[] = [], extra: [string, WebGLTexture | null, (3 | 2)?][] = []) {
     const out = target(this.w, this.h, gpuState.float, false);
     const v = (uni.uV as number[] | undefined) ?? [];
     run(prog(fsKey, fs), out.fb, this.w, this.h, [["uSrc", this.cur.tex], ...extra], { ...uni, uV: [...v, 0, 0, 0, 0, 0, 0, 0, 0].slice(0, 8), uSize: [this.w, this.h], uFlip: 0 }, ["uFlip", ...ints]);
+    if (this.own) release(this.own);
+    this.own = out;
+    this.cur = srcOfTgt(out);
+    return this;
+  }
+  /**
+   * Like `pass`, drawn in strips of `rows` rows with a flush after each, so a heavy shader on a big picture never
+   * keeps the card busy long enough for Windows to reset it.
+   */
+  strips(fsKey: string, fs: string, uni: Record<string, Uni>, ints: string[], rows: number) {
+    const g = gl!;
+    const out = target(this.w, this.h, gpuState.float, false);
+    const v = (uni.uV as number[] | undefined) ?? [];
+    const pr = prog(fsKey, fs);
+    g.enable(g.SCISSOR_TEST);
+    try {
+      for (let y = 0; y < this.h; y += rows) {
+        g.scissor(0, y, this.w, Math.min(rows, this.h - y));
+        run(pr, out.fb, this.w, this.h, [["uSrc", this.cur.tex]], { ...uni, uV: [...v, 0, 0, 0, 0, 0, 0, 0, 0].slice(0, 8), uSize: [this.w, this.h], uFlip: 0 }, ["uFlip", ...ints]);
+        g.flush();
+      }
+    } finally {
+      g.disable(g.SCISSOR_TEST);
+    }
     if (this.own) release(this.own);
     this.own = out;
     this.cur = srcOfTgt(out);
@@ -1076,9 +1388,142 @@ class FChain {
   }
 }
 
+// ------------------------------------------------------------ corrections applied to a canvas
+
+/** Per-channel tone tables (rows red, green, blue; `uTabN` entries over 0..1, looked up between entries as the CPU does). */
+const TONE_FS = `${FLT_HEAD}
+uniform highp sampler2D uTab;
+uniform int uTabN;
+float tone(float v, int ch) {
+  float p = clamp(v, 0.0, 1.0) * float(uTabN - 1);
+  int j = min(uTabN - 2, int(p));
+  return mix(texelFetch(uTab, ivec2(j, ch), 0).r, texelFetch(uTab, ivec2(j + 1, ch), 0).r, p - float(j));
+}
+void main() {
+  vec4 c = unp(at(px()));
+  if (c.a <= 0.0) { o = vec4(0.0); return; }
+  o = pre(vec4(tone(c.r, 0), tone(c.g, 1), tone(c.b, 2), c.a));
+}`;
+/**
+ * Any other correction through a fine 3D colour table; threshold, vibrance and hue/saturation worked out per pixel
+ * with the CPU's formulas (a table bends their hue edges by several levels).
+ */
+const CLUT_FS = `${FLT_HEAD}
+uniform highp sampler3D uLut;
+uniform int uKind;
+uniform float uN;
+vec3 rgb2hsl(vec3 c) {
+  float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+  float l = (mx + mn) * 0.5;
+  if (mx == mn) return vec3(0.0, 0.0, l);
+  float d = mx - mn;
+  float s = l > 0.5 ? d / (2.0 - mx - mn) : d / (mx + mn);
+  float h = mx == c.r ? (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0) : mx == c.g ? (c.b - c.r) / d + 2.0 : (c.r - c.g) / d + 4.0;
+  return vec3(h * 60.0, s, l);
+}
+float hue2(float p, float q, float t) {
+  if (t < 0.0) t += 1.0;
+  if (t > 1.0) t -= 1.0;
+  if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+  if (t < 0.5) return q;
+  if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+  return p;
+}
+vec3 hsl2rgb(float h, float s, float l) {
+  if (s <= 0.0) return vec3(l);
+  float q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+  float p = 2.0 * l - q;
+  float k = mod(mod(h, 360.0) + 360.0, 360.0) / 360.0;
+  return vec3(hue2(p, q, k + 1.0 / 3.0), hue2(p, q, k), hue2(p, q, k - 1.0 / 3.0));
+}
+void main() {
+  vec4 c = unp(at(px()));
+  if (c.a <= 0.0) { o = vec4(0.0); return; }
+  vec3 a;
+  if (uKind == 1) a = vec3(lumW(c.rgb) * 255.0 >= uV[0] ? 1.0 : 0.0);
+  else if (uKind == 2) {
+    float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+    float s0 = mx > 0.0 ? (mx - mn) / mx : 0.0;
+    float skin = c.r > c.g && c.g > c.b ? 0.5 : 1.0;
+    float k = 1.0 + uV[1] + uV[0] * (1.0 - s0) * skin * (uV[0] > 0.0 ? 1.5 : 1.0);
+    float L = lumW(c.rgb);
+    a = L + (c.rgb - L) * k;
+  } else if (uKind == 3) {
+    vec3 x = rgb2hsl(c.rgb);
+    float hh = x.x, s = x.y, l = x.z, ds = uV[1], dl = uV[2];
+    if (uV[3] != 0.0) {
+      hh = mod(mod(uV[0], 360.0) + 360.0, 360.0);
+      s = clamp((ds + 1.0) * 0.25, 0.0, 1.0);
+    } else {
+      hh += uV[0];
+      s = clamp(ds >= 0.0 ? s + (1.0 - s) * ds * s * 1.5 + s * ds * 0.5 : s * (1.0 + ds), 0.0, 1.0);
+    }
+    l = dl >= 0.0 ? l + (1.0 - l) * dl : l * (1.0 + dl);
+    a = hsl2rgb(hh, s, l);
+  } else a = texture(uLut, c.rgb * ((uN - 1.0) / uN) + 0.5 / uN).rgb;
+  o = pre(vec4(a, c.a));
+}`;
+/** Entries a side of the colour table for corrections applied to pixels (finer than the adjustment layers' preview). */
+const CLUT_N = 65;
+function toneTex(f: [ToneFn, ToneFn, ToneFn], n: number): WebGLTexture {
+  const g = gl!;
+  const data = new Float32Array(n * 3);
+  f.forEach((fn, c) => {
+    const t = tableOf(fn, n);
+    for (let i = 0; i < n; i++) data[c * n + i] = t[i] / 255;
+  });
+  const tex = g.createTexture()!;
+  g.bindTexture(g.TEXTURE_2D, tex);
+  g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.NEAREST);
+  g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.NEAREST);
+  g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+  g.pixelStorei(g.UNPACK_ROW_LENGTH, 0);
+  g.pixelStorei(g.UNPACK_SKIP_PIXELS, 0);
+  g.pixelStorei(g.UNPACK_SKIP_ROWS, 0);
+  g.texImage2D(g.TEXTURE_2D, 0, g.R32F, n, 3, 0, g.RED, g.FLOAT, data);
+  return tex;
+}
+/**
+ * A correction applied to a canvas on the graphics card (a new canvas), or null without one. Tone corrections use
+ * the same tables as the CPU, threshold, vibrance and hue/saturation the same formulas; the rest go through a
+ * 65-entry 3D colour table (within a level or so of the CPU).
+ */
+export function gpuAdj(src: HTMLCanvasElement, a0: Adj): HTMLCanvasElement | null {
+  const { width: w, height: h } = src;
+  if (!w || !h || !gpuUsable(w, h)) return null;
+  const a = fullAdj(a0);
+  let tab: WebGLTexture | null = null;
+  try {
+    const ch = new FChain(src);
+    const tf = toneFns(a);
+    if (tf) {
+      // 16-bit pixels are looked up in finer tables, between entries
+      const n = isDeep(src) ? HI : 256;
+      tab = toneTex(tf, n);
+      ch.pass("tone", TONE_FS, { uTabN: n }, ["uTabN"], [["uTab", tab]]);
+    } else {
+      const v = a.v;
+      const [kind, uV] =
+        a.kind === "threshold" ? [1, [v[0] ?? 128]] : a.kind === "vibrance" ? [2, [v[0] / 100, v[1] / 100]] : a.kind === "hsl" ? [3, [v[0], v[1] / 100, v[2] / 100, v[3] ? 1 : 0]] : [0, []];
+      ch.pass("clut", CLUT_FS, { uKind: kind, uN: CLUT_N, uV }, ["uKind"], [["uLut", kind ? null : lutOf(a, CLUT_N), 3]]);
+    }
+    return ch.done();
+  } catch (e) {
+    console.warn("GPU correction failed, using the CPU", e);
+    return null;
+  } finally {
+    if (tab) gl?.deleteTexture(tab);
+  }
+}
+/** A correction applied to a canvas (a new canvas): on the graphics card where it can, else on the CPU. */
+export function runAdj(src: HTMLCanvasElement, a: Adj): HTMLCanvasElement {
+  return gpuAdj(src, a) ?? applyAdj(src, a);
+}
+
 /**
  * The GPU version of a filter, or null when it has none (or the GPU is off); `v` are the filter's raw parameters.
- * Median, dust & scratches, mosaic, offset, gaussian blur (the 2D canvas blur is on the GPU already) stay as they are.
+ * Mosaic, offset, gaussian blur (the 2D canvas blur is on the GPU already) stay as they are.
  */
 export function gpuFilter(kind: string, src: HTMLCanvasElement, v: number[], choice: number, colors: [number, number, number][]): HTMLCanvasElement | null {
   const { width: w, height: h } = src;
@@ -1152,6 +1597,31 @@ export function gpuFilter(kind: string, src: HTMLCanvasElement, v: number[], cho
         texCache.delete(bl);
         return out;
       }
+      case "median":
+      case "dust": {
+        const r = Math.max(1, Math.min(20, Math.round(v[0])));
+        const q = isDeep(src) && gpuState.float ? 16 : 1;
+        const perPx = (2 * r + 1) ** 2 * (q > 1 ? 12 : 8);
+        // about 3e9 lookups a strip: well under a second even on a small card
+        const rows = Math.max(1, Math.floor(3e9 / (w * perPx)));
+        return ch.strips("median", MEDIAN_FS, { uR: r, uQ: q, uThr: kind === "dust" ? v[1] : -1 }, ["uR", "uQ"], rows).done();
+      }
+      case "reduceNoise": {
+        // as the CPU: a surface blur, then some of the detail back
+        const r = Math.min(128, Math.round(1 + v[0] / 3)),
+          thr = 6 + v[0] * 3;
+        const orig = ch.cur.tex;
+        ch.pass("sep", SEP_FS, { uKind: 3, uR: r, uDir: [1, 0], uV: [thr] }, ["uKind", "uR"]).pass("sep", SEP_FS, { uKind: 3, uR: r, uDir: [0, 1], uV: [thr] }, ["uKind", "uR"]);
+        if (v[1] > 0) ch.pass("mixback", MIXBACK_FS, { uV: [(v[1] / 100) * 0.45] }, [], [["uOrig", orig]]);
+        return ch.done();
+      }
+      case "smartSharpen": {
+        // as the CPU: a light surface blur against noise, then unsharp masking with a threshold of 2
+        ch.drop();
+        const base = v[2] > 0 ? gpuFilter("surfaceBlur", src, [2, 4 + v[2] * 0.3], 0, colors) : src;
+        if (!base) return null;
+        return gpuFilter("unsharp", base, [v[0], v[1], 2], 0, colors);
+      }
       case "lensBlur": {
         // bright parts bloom: blur in a brighter space, then back
         const gamma = 1 + (v[1] / 100) * 2.5;
@@ -1164,6 +1634,304 @@ export function gpuFilter(kind: string, src: HTMLCanvasElement, v: number[], cho
     return null;
   } catch (e) {
     console.warn("GPU filter failed, using the CPU", e);
+    return null;
+  }
+}
+
+// ------------------------------------------------------------ Liquify
+
+/** Shared by the Liquify shaders: the displacement field (RG32F, where each pixel takes its colour from) read as the CPU does. */
+const LQ_HEAD = `
+uniform sampler2D uF;
+uniform vec2 uWH;
+vec2 fAt(ivec2 p) { return texelFetch(uF, p, 0).xy; }
+// the field between pixels, its corners clamped like the CPU's sampleD
+vec2 fLerp(vec2 q) {
+  vec2 a = clamp(floor(q), vec2(0.0), uWH - 2.0);
+  vec2 f = clamp(q - a, 0.0, 1.0);
+  ivec2 i = ivec2(a);
+  return mix(mix(fAt(i), fAt(i + ivec2(1, 0)), f.x), mix(fAt(i + ivec2(0, 1)), fAt(i + ivec2(1, 1)), f.x), f.y);
+}
+`;
+/** One brush dab: the new field over the dab's rectangle, drawn into a scratch buffer (rows are picture rows). */
+const LQ_DAB_FS = `${LQ_HEAD}
+uniform sampler2D uFz;
+uniform ivec2 uOrg;
+uniform vec2 uC, uMv;
+uniform float uR, uPr, uRt, uAmt;
+uniform int uKind;
+void main() {
+  ivec2 p = uOrg + ivec2(gl_FragCoord.xy);
+  vec2 xy = vec2(p);
+  vec2 cur = fAt(p);
+  o = vec4(cur, 0.0, 1.0);
+  float d = length(xy - uC) / uR;
+  if (d >= 1.0) return;
+  float w = (1.0 - d * d) * (1.0 - d * d) * uPr * (1.0 - texelFetch(uFz, p, 0).r);
+  if (w <= 0.0) return;
+  vec2 e = vec2(0.0);
+  vec2 q = xy - uC;
+  if (uKind == 0) e = -uMv * w;
+  else if (uKind == 1) e = vec2(uMv.y, -uMv.x) * w;
+  else if (uKind == 2) {
+    float a = uAmt * w;
+    e = vec2(cos(a) * q.x - sin(a) * q.y, sin(a) * q.x + cos(a) * q.y) - q;
+  } else if (uKind == 3) e = q * (uAmt * w);
+  else if (uKind == 4) {
+    o.xy = cur * (1.0 - w * uRt * 0.5);
+    return;
+  } else if (uKind == 5) {
+    vec2 avg = (fLerp(xy - vec2(3.0, 0.0)) + fLerp(xy + vec2(3.0, 0.0)) + fLerp(xy - vec2(0.0, 3.0)) + fLerp(xy + vec2(0.0, 3.0))) / 4.0;
+    o.xy = cur + (avg - cur) * w * uRt;
+    return;
+  }
+  // compose: the field where this pixel now samples from, plus the step
+  o.xy = fLerp(xy + e) + e;
+}`;
+/** Freeze / thaw: the frozen amount over the dab's rectangle. */
+const LQ_FREEZE_FS = `
+uniform sampler2D uFz;
+uniform ivec2 uOrg;
+uniform vec2 uC;
+uniform float uR, uPr, uSign;
+void main() {
+  ivec2 p = uOrg + ivec2(gl_FragCoord.xy);
+  float f = texelFetch(uFz, p, 0).r;
+  float d = length(vec2(p) - uC) / uR;
+  o = vec4(d >= 1.0 ? f : clamp(f + uSign * (1.0 - d * d) * uPr, 0.0, 1.0), 0.0, 0.0, 1.0);
+}`;
+/** Reconstruct all: the field goes back to nothing where nothing is frozen (frozen pixels are left alone). */
+const LQ_CLEAR_FS = `
+uniform sampler2D uFz;
+void main() {
+  if (texelFetch(uFz, ivec2(gl_FragCoord.xy), 0).r > 0.0) discard;
+  o = vec4(0.0);
+}`;
+/** The picture moved by the field, as the CPU's sampleInto: four source pixels weighted by their alpha (premultiplied). */
+const LQ_SAMPLE = `
+uniform sampler2D uSrc;
+vec4 srcAt(vec2 s) {
+  vec2 a = floor(s);
+  vec2 f = s - a;
+  vec4 sum = vec4(0.0);
+  for (int n = 0; n < 4; n++) {
+    ivec2 i = ivec2(clamp(a + vec2(n & 1, n >> 1), vec2(0.0), uWH - 1.0));
+    float wt = ((n & 1) == 1 ? f.x : 1.0 - f.x) * ((n >> 1) == 1 ? f.y : 1.0 - f.y);
+    sum += texelFetch(uSrc, i, 0) * wt;
+  }
+  return sum;
+}
+`;
+/** The finished picture at full size (rows are picture rows). */
+const LQ_OUT_FS = `${LQ_HEAD}${LQ_SAMPLE}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  o = srcAt(vec2(p) + fAt(p));
+}`;
+/** The dialog's view: the moved picture at screen size (several taps a screen pixel when zoomed out) and the frozen mask in red. */
+const LQ_VIEW_FS = `${LQ_HEAD}${LQ_SAMPLE}
+uniform sampler2D uFz;
+uniform float uK, uOutH;
+uniform int uMask;
+void main() {
+  // screen pixels from the top left, then picture pixels (pixel i sits at i, as on the CPU)
+  vec2 s = vec2(gl_FragCoord.x, uOutH - gl_FragCoord.y);
+  int n = int(clamp(ceil(0.5 / uK), 1.0, 8.0));
+  vec4 sum = vec4(0.0);
+  for (int j = 0; j < n; j++)
+    for (int i = 0; i < n; i++) {
+      vec2 q = clamp((s - 0.5 + (vec2(i, j) + 0.5) / float(n)) / uK - 0.5, vec2(0.0), uWH - 1.0);
+      vec4 c = srcAt(q + fLerp(q));
+      if (uMask == 1) {
+        float m = texture(uFz, (q + 0.5) / uWH).r * 120.0 / 255.0;
+        c = c * (1.0 - m) + vec4(1.0, 40.0 / 255.0, 40.0 / 255.0, 1.0) * m;
+      }
+      sum += c;
+    }
+  o = sum / float(n * n);
+}`;
+
+/** Liquify's state kept on the graphics card: the source, the displacement field and the frozen mask. */
+export interface LqGpu {
+  /** One dab of a field tool (0 warp, 1 push left, 2 twirl, 3 pucker / bloat, 4 reconstruct, 5 smooth); `amt` is the twirl angle or the pucker scale. */
+  dab(kind: number, cx: number, cy: number, r: number, pr: number, rt: number, amt: number, mv: [number, number]): boolean;
+  /** Freeze (+1) or thaw (−1) under a dab. */
+  freeze(sign: number, cx: number, cy: number, r: number, pr: number): boolean;
+  /** Restore all (`reconstruct` keeps frozen parts). */
+  reset(reconstruct: boolean): boolean;
+  thawAll(): boolean;
+  /** The view at `cw`×`ch` device pixels covering the whole picture; the GL canvas until the next GPU call, or null. */
+  view(cw: number, ch: number, mask: boolean): HTMLCanvasElement | null;
+  /** The finished picture (16-bit when the source is), or null. */
+  result(): HTMLCanvasElement | null;
+  free(): void;
+}
+
+/** Sets up Liquify on the card for `src`, or null when the card cannot (float buffers missing, too big, out of memory). */
+export function gpuLiquify(src: HTMLCanvasElement): LqGpu | null {
+  const W = src.width,
+    H = src.height;
+  if (W < 2 || H < 2 || !gpuUsable(W, H)) return null;
+  const g = gl!;
+  // float32 targets for the field
+  if (!g.getExtension("EXT_color_buffer_float")) return null;
+  const made: { t: WebGLTexture[]; f: WebGLFramebuffer[] } = { t: [], f: [] };
+  const free = () => {
+    if (lost || gl !== g) return;
+    for (const t of made.t) g.deleteTexture(t);
+    for (const f of made.f) g.deleteFramebuffer(f);
+    made.t.length = made.f.length = 0;
+  };
+  const tex = (fmt: number, w: number, h: number, linear: boolean) => {
+    const t = g.createTexture()!;
+    made.t.push(t);
+    g.bindTexture(g.TEXTURE_2D, t);
+    const f = linear ? g.LINEAR : g.NEAREST;
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, f);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, f);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE);
+    if (fmt === g.RG32F) g.texImage2D(g.TEXTURE_2D, 0, g.RG32F, w, h, 0, g.RG, g.FLOAT, null);
+    else g.texImage2D(g.TEXTURE_2D, 0, g.R16F, w, h, 0, g.RED, g.HALF_FLOAT, null);
+    return t;
+  };
+  const fbOf = (t: WebGLTexture) => {
+    const f = g.createFramebuffer()!;
+    made.f.push(f);
+    g.bindFramebuffer(g.FRAMEBUFFER, f);
+    g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, t, 0);
+    if (g.checkFramebufferStatus(g.FRAMEBUFFER) !== g.FRAMEBUFFER_COMPLETE) throw new Error("framebuffer incomplete");
+    return f;
+  };
+  try {
+    g.getError();
+    // the source: its own texture, so trimming the editor's textures meanwhile cannot take it away
+    const sTex = g.createTexture()!;
+    made.t.push(sTex);
+    g.bindTexture(g.TEXTURE_2D, sTex);
+    for (const [p, v] of [[g.TEXTURE_MIN_FILTER, g.NEAREST], [g.TEXTURE_MAG_FILTER, g.NEAREST], [g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE], [g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE]]) g.texParameteri(g.TEXTURE_2D, p, v);
+    unpackOpts();
+    const deep = isDeep(src);
+    if (deep) g.texImage2D(g.TEXTURE_2D, 0, g.RGBA16F, g.RGBA, g.HALF_FLOAT, src);
+    else g.texImage2D(g.TEXTURE_2D, 0, g.RGBA8, g.RGBA, g.UNSIGNED_BYTE, src);
+    // new textures start at zero: no displacement, nothing frozen
+    const fTex = tex(g.RG32F, W, H, false);
+    const fFb = fbOf(fTex);
+    const zTex = tex(g.R16F, W, H, true);
+    const zFb = fbOf(zTex);
+    if (g.getError() !== g.NO_ERROR) throw new Error("out of memory for Liquify");
+    // scratch buffers for one dab, grown to the biggest brush used
+    const scr: Record<"f" | "z", { t: WebGLTexture; fb: WebGLFramebuffer; w: number; h: number } | null> = { f: null, z: null };
+    const scratch = (k: "f" | "z", w: number, h: number) => {
+      const s = scr[k];
+      if (s && s.w >= w && s.h >= h) return s;
+      if (s) {
+        g.deleteTexture(s.t);
+        g.deleteFramebuffer(s.fb);
+        made.t.splice(made.t.indexOf(s.t), 1);
+        made.f.splice(made.f.indexOf(s.fb), 1);
+      }
+      const nw = Math.max(w, s?.w ?? 0),
+        nh = Math.max(h, s?.h ?? 0);
+      const t = tex(k === "f" ? g.RG32F : g.R16F, nw, nh, false);
+      return (scr[k] = { t, fb: fbOf(t), w: nw, h: nh });
+    };
+    /** The dab's rectangle as the CPU takes it, or null when it misses the picture. */
+    const rectOf = (cx: number, cy: number, r: number): [number, number, number, number] | null => {
+      const x0 = Math.max(0, Math.floor(cx - r)),
+        y0 = Math.max(0, Math.floor(cy - r));
+      const x1 = Math.min(W, Math.ceil(cx + r)),
+        y1 = Math.min(H, Math.ceil(cy + r));
+      return x1 > x0 && y1 > y0 ? [x0, y0, x1 - x0, y1 - y0] : null;
+    };
+    /** Copies the scratch buffer's corner back over the rectangle. */
+    const back = (s: { fb: WebGLFramebuffer }, dst: WebGLFramebuffer, [x, y, w, h]: [number, number, number, number]) => {
+      g.bindFramebuffer(g.READ_FRAMEBUFFER, s.fb);
+      g.bindFramebuffer(g.DRAW_FRAMEBUFFER, dst);
+      g.blitFramebuffer(0, 0, w, h, x, y, x + w, y + h, g.COLOR_BUFFER_BIT, g.NEAREST);
+      g.bindFramebuffer(g.FRAMEBUFFER, null);
+    };
+    const guard = (f: () => void) => {
+      if (lost || gl !== g) return false;
+      try {
+        f();
+        return true;
+      } catch (e) {
+        console.warn("GPU Liquify failed", e);
+        return false;
+      }
+    };
+    return {
+      dab: (kind, cx, cy, r, pr, rt, amt, mv) =>
+        guard(() => {
+          const rc = rectOf(cx, cy, r);
+          if (!rc) return;
+          const s = scratch("f", rc[2], rc[3]);
+          run(prog("lq.dab", LQ_DAB_FS), s.fb, rc[2], rc[3], [["uF", fTex], ["uFz", zTex]], { uWH: [W, H], uOrg: [rc[0], rc[1]], uC: [cx, cy], uMv: mv, uR: r, uPr: pr, uRt: rt, uAmt: amt, uKind: kind }, ["uOrg", "uKind"]);
+          back(s, fFb, rc);
+        }),
+      freeze: (sign, cx, cy, r, pr) =>
+        guard(() => {
+          const rc = rectOf(cx, cy, r);
+          if (!rc) return;
+          const s = scratch("z", rc[2], rc[3]);
+          run(prog("lq.frz", LQ_FREEZE_FS), s.fb, rc[2], rc[3], [["uFz", zTex]], { uOrg: [rc[0], rc[1]], uC: [cx, cy], uR: r, uPr: pr, uSign: sign }, ["uOrg"]);
+          back(s, zFb, rc);
+        }),
+      reset: (reconstruct) =>
+        guard(() => {
+          if (reconstruct) run(prog("lq.clr", LQ_CLEAR_FS), fFb, W, H, [["uFz", zTex]], {});
+          else {
+            g.bindFramebuffer(g.FRAMEBUFFER, fFb);
+            g.viewport(0, 0, W, H);
+            g.clearColor(0, 0, 0, 0);
+            g.clear(g.COLOR_BUFFER_BIT);
+          }
+        }),
+      thawAll: () =>
+        guard(() => {
+          g.bindFramebuffer(g.FRAMEBUFFER, zFb);
+          g.viewport(0, 0, W, H);
+          g.clearColor(0, 0, 0, 0);
+          g.clear(g.COLOR_BUFFER_BIT);
+        }),
+      view: (cw, ch, mask) => {
+        let out: HTMLCanvasElement | null = null;
+        guard(() => {
+          if (cw <= 0 || ch <= 0) return;
+          const c = glc!;
+          if (c.width !== cw || c.height !== ch) {
+            c.width = cw;
+            c.height = ch;
+          }
+          run(prog("lq.view", LQ_VIEW_FS), null, cw, ch, [["uF", fTex], ["uSrc", sTex], ["uFz", zTex]], { uWH: [W, H], uK: Math.min(cw / W, ch / H), uOutH: ch, uMask: mask ? 1 : 0 }, ["uMask"]);
+          out = c;
+        });
+        return out;
+      },
+      result: () => {
+        let out: HTMLCanvasElement | null = null;
+        guard(() => {
+          const t = target(W, H, gpuState.float, false);
+          try {
+            run(prog("lq.out", LQ_OUT_FS), t.fb, W, H, [["uF", fTex], ["uSrc", sTex]], { uWH: [W, H] });
+            if (deep && t.f16) out = readDeep(t);
+            else {
+              present(t, false);
+              out = canvas(W, H, false);
+              ctx2d(out).drawImage(glc!, 0, 0);
+            }
+          } finally {
+            release(t);
+          }
+        });
+        return out;
+      },
+      free,
+    };
+  } catch (e) {
+    console.warn("GPU Liquify unavailable, using the CPU", e);
+    free();
     return null;
   }
 }

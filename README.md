@@ -89,7 +89,8 @@ What matters before the app is **distributed** (an installer given or sold to ot
 | ffmpeg / ffprobe (the "full" build from gyan.dev) | **GPL-3.0** (built with `--enable-gpl --enable-version3`) | Separate programs the app runs | Ship its licence text and say where its source is (gyan.dev / ffmpeg.org). The app's own code is not affected, because it only runs ffmpeg as a separate program |
 | [pdf.js](https://github.com/mozilla/pdf.js) (`pdfjs-dist`, PDF import) | Apache-2.0 | Bundled JavaScript | Keep its licence and notices |
 | [ag-psd](https://github.com/Agamnentzar/ag-psd) (PSD read/write) | MIT | Bundled JavaScript | Keep its licence text |
-| onnxruntime-web | MIT | Bundled JavaScript + WASM | Keep its licence text |
+| [ONNX Runtime](https://github.com/microsoft/onnxruntime) 1.24.4 with DirectML, through the [ort](https://github.com/pykeio/ort) crate (background removal, the render denoiser, the whole-body tracker) | MIT (ort: MIT or Apache-2.0) | `onnxruntime.dll` next to the app, loaded when a model first opens; from Microsoft's NuGet package by `scripts/build-raw.mjs` | Keep its licence text (`onnxruntime-LICENSE.txt`, installed with it) |
+| DirectML 1.15.4 (`DirectML.dll`, ONNX Runtime's graphics card backend on Windows) | Microsoft's DirectML licence (not open source); it allows shipping it inside Windows apps built with machine learning frameworks | Next to the app; from Microsoft's NuGet package by `scripts/build-raw.mjs` | Its licence terms (`DirectML-LICENSE.txt`, installed with it); no reverse engineering, notices kept |
 | [@mediapipe/tasks-vision](https://github.com/google-ai-edge/mediapipe) 1.2.3 (VTuber face, hand and body tracking) | Apache-2.0 | Bundled JavaScript + WASM; its three model files (face, hand, pose landmarkers, also Apache-2.0) are downloaded on first use after the user agrees | Keep its licence and notices |
 | [@pixiv/three-vrm](https://github.com/pixiv/three-vrm) 3.5.5 (VRM avatars) | MIT | Bundled JavaScript | Keep its licence text |
 | lucide (icons) | ISC | Bundled JavaScript | Keep its licence text |
@@ -132,6 +133,21 @@ Runs Paint's tests in headless Chrome or Edge (no extra packages; `CHROME_PATH` 
 
 ```powershell
 npm run test:paint
+```
+
+## Measure speed
+
+Times the editor's preview and Paint in the real app, on your graphics card, and writes `bench-results.md` (and `.json`). It makes test clips with the bundled ffmpeg once (H.264 8/10-bit, 4K60, MKV, HEVC 8/10-bit, ProRes, VP9 8/10-bit, AV1 8/10-bit, each frame numbered in the picture), starts the dev app (`tauri dev`, serving the dev server itself, so `npm run app:dev` must not be running) and drives it:
+
+- editing: which formats play without a remux or proxy and how long those take, missed frames playing each format, 4K60 and three 1080p60 layers with effects, paused seeks and frame steps (time and whether the right frame shows), sound and picture against the playback clock, the monitor against the exporter for every blend mode and effect, and the memory of the app and its WebView2;
+- Paint: ten-layer pictures of 4000² and 8000² (and 4000² 16-bit): brush frames, eyedropper, selections, Liquify, every filter and adjustment, with the pixels read back from the graphics card counted.
+
+Nothing it does is saved (projects, pictures and settings stay as they were). Close NekoRMedia first.
+
+```powershell
+npm run bench            # both
+npm run bench -- paint   # Paint only
+npm run bench -- video   # editing only
 ```
 
 ## Test the exporter

@@ -2,13 +2,15 @@
 // precision through filters and corrections, and a few pixel routines checked against plain versions. They run in a
 // browser (canvases, WebGL): `npm run test:paint` opens this page in headless Chrome; in a dev server it is
 // /tests/paint/index.html.
-import { PaintDoc, canvas, cloneCanvas, ctx2d, historyLimits, isDeep, maskBounds, readPx, scratch, setDeep, writePx, type Px, type Override, type Rect } from "../../src/paint/doc";
+import { PaintDoc, canvas, cloneCanvas, ctx2d, floodMask, historyLimits, isDeep, maskBounds, readPx, scratch, setDeep, writePx, type Px, type Override, type Rect } from "../../src/paint/doc";
 import { decodePng16, encodePng16 } from "../../src/paint/png16";
 import { readTiff, writeTiff } from "../../src/paint/tiff";
 import { readPsd, writePsd } from "../../src/paint/psd";
 import { openDocFile, serialize } from "../../src/paint/io";
 import { FILTERS, cpuFilter, type FilterKind } from "../../src/paint/filters";
-import { applyAdj, defaultAdj } from "../../src/paint/adjust";
+import { ADJ_KINDS, applyAdj, defaultAdj, toneFns } from "../../src/paint/adjust";
+import { gpuAdj, gpuFilter, gpuUsable } from "../../src/paint/gpu";
+import { liquifyEngine, type LqTool } from "../../src/paint/liquify";
 import { labMerge, labPlane, toLabMode } from "../../src/paint/colormgmt";
 import { heal, healAsync } from "../../src/paint/retouch";
 import { catmullClark, cube, extrudeFaces, faceCenter, faceNormal, fill, deleteFaces, grid, insetFaces, loopCut, mirror, triangulate, uvSphere, vcount, type MeshData } from "../../src/scene3d/mesh";
@@ -111,7 +113,7 @@ import { instTime, makeCrowd, strideOf, walkCrowd } from "../../src/scene3d/crow
 import { defaultRagdoll } from "../../src/scene3d/model";
 
 import { setWeightsSource } from "../../src/scene3d/denoise";
-import { Denoiser, OIDN_WEIGHTS, parseTza, sha256, unetOnnx } from "../../src/scene3d/denoise";
+import { Denoiser, OIDN_WEIGHTS, parseTza, sha256, unetOnnx, type Tensor as DnTensor } from "../../src/scene3d/denoise";
 
 
 import { startAhead, stopAhead, unstick } from "../../src/scene3d/ahead";
@@ -418,6 +420,89 @@ test("8-bit median matches a plain median", () => {
       }
 });
 
+/** An opaque 8-bit canvas of random colours (the same every run). */
+function noise8(w: number, h: number, seed = 7): HTMLCanvasElement {
+  const c = canvas(w, h, false);
+  const px = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < px.length; i++) px[i] = (i & 3) === 3 ? 255 : (seed = (seed * 1103515245 + 12345) >>> 0) >>> 24;
+  writePx(c, px, w, h);
+  return c;
+}
+
+test("graphics card corrections match the CPU", () => {
+  setDeep(false);
+  // without WebGL 2 the editor uses the CPU, which the other tests cover
+  if (!gpuUsable(96, 64)) return;
+  const c = noise8(96, 64, 11);
+  for (const kind of ADJ_KINDS) {
+    const a = defaultAdj(kind);
+    if (a.v.length) a.v[0] += 10;
+    if (a.lv) a.lv[0] = [20, 120, 230, 10, 240];
+    if (a.cv) a.cv[0] = [[0, 0], [90, 140], [255, 255]];
+    const g = gpuAdj(c, a);
+    ok(g, `${kind}: the graphics card gave nothing`);
+    const p = readPx(g),
+      q = readPx(applyAdj(c, a));
+    if (kind === "threshold") {
+      // a pixel right on the level may land either side
+      let off = 0;
+      for (let i = 0; i < p.length; i += 4) if (p[i] !== q[i]) off++;
+      below(off, (p.length / 4) * 0.01, "threshold: pixels on the other side");
+      continue;
+    }
+    // tone tables, vibrance and hue/saturation are the CPU's own; the rest go through a 65-entry colour table
+    below(maxDiff(p, q), toneFns(a) || kind === "vibrance" || kind === "hsl" ? 1 : 3, kind);
+  }
+});
+
+test("graphics card median and dust & scratches match the CPU", () => {
+  setDeep(false);
+  if (!gpuUsable(48, 32)) return;
+  const c = noise8(48, 32, 5);
+  const cases: [FilterKind, number[]][] = [["median", [2]], ["median", [5]], ["dust", [2, 12]]];
+  for (const [kind, v] of cases) {
+    const g = gpuFilter(kind, c, v, 0, [[0, 0, 0], [255, 255, 255]]);
+    ok(g, `${kind}: the graphics card gave nothing`);
+    below(maxDiff(readPx(g), readPx(cpuFilter(kind, c, v, 0, { color: "#000000", color2: "#ffffff" }))), 1, `${kind} ${v.join(", ")}`);
+  }
+});
+
+test("graphics card Liquify matches the CPU (8-bit and 16-bit)", () => {
+  setDeep(false);
+  if (!gpuUsable(80, 60)) return;
+  const c8 = noise8(80, 60, 3);
+  // a 16-bit picture with values between the 8-bit steps
+  const c16 = canvas(80, 60, true);
+  writePx(c16, Float32Array.from(readPx(c8), (v, i) => ((i & 3) === 3 ? v : v * 0.97 + 0.37)), 80, 60);
+  const steps: [LqTool, number, number, [number, number]][] = [
+    ["freeze", 60, 45, [0, 0]],
+    ["warp", 30, 20, [4, 3]],
+    ["warp", 34, 23, [4, 3]],
+    ["twirlCw", 40, 30, [0, 0]],
+    ["twirlCcw", 22, 18, [0, 0]],
+    ["bloat", 20, 40, [0, 0]],
+    ["pucker", 55, 25, [0, 0]],
+    ["pushLeft", 45, 35, [-3, 2]],
+    ["warp", 2, 58, [6, -4]],
+    ["smooth", 38, 28, [0, 0]],
+    ["reconstruct", 30, 22, [0, 0]],
+    ["thaw", 62, 47, [0, 0]],
+    ["warp", 58, 44, [5, -2]],
+  ];
+  for (const [src, tol] of [[c8, 2], [c16, 0.5]] as const) {
+    const g = liquifyEngine(src, true);
+    // a card without float buffers keeps Liquify on the CPU
+    if (!g) return;
+    const p = liquifyEngine(src, false)!;
+    for (const e of [g, p]) for (const [lt, x, y, mv] of steps) e.dab(lt, x, y, 14, 0.6, 0.5, mv);
+    const a = g.result();
+    g.free();
+    ok(a, "the graphics card gave nothing");
+    ok(isDeep(a) === isDeep(src), "the result keeps the picture's depth");
+    below(maxDiff(readPx(a), readPx(p.result()!)), tol, isDeep(src) ? "16-bit" : "8-bit");
+  }
+});
+
 // ------------------------------------------------------------ other pixel routines
 
 test("layer bounds (graphics card) match a full scan", () => {
@@ -445,10 +530,77 @@ test("layer bounds (graphics card) match a full scan", () => {
     ["shapes", (g) => ((g.fillStyle = "#f00"), g.fillRect(13, 2201, 40, 40), g.fillRect(2333, 17, 5, 9))],
     ["edge to edge", (g) => ((g.fillStyle = "#0f0"), g.fillRect(0, 0, 2500, 2100))],
   ];
-  for (const [name, draw] of cases) {
-    const c = canvas(2500, 2100, false);
-    draw(ctx2d(c));
-    ok(JSON.stringify(maskBounds(c)) === JSON.stringify(exact(c)), `${name}: ${JSON.stringify(maskBounds(c))} vs ${JSON.stringify(exact(c))}`);
+  // 16-bit canvases too: their bounds are always found on the graphics card
+  for (const deep of [false, true])
+    for (const [name, draw] of cases) {
+      const c = canvas(2500, 2100, deep);
+      draw(ctx2d(c));
+      ok(JSON.stringify(maskBounds(c)) === JSON.stringify(exact(c)), `${name}${deep ? " (16-bit)" : ""}: ${JSON.stringify(maskBounds(c))} vs ${JSON.stringify(exact(c))}`);
+    }
+});
+
+test("magic wand (graphics card) matches a plain flood fill, 8-bit and 16-bit", () => {
+  setDeep(false);
+  const w = 1100,
+    h = 1000;
+  const c = canvas(w, h, false);
+  const g = ctx2d(c);
+  g.fillStyle = "#3a6ea5";
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = "rgba(200,40,40,0.5)";
+  g.fillRect(100, 100, 600, 400);
+  // close to the background colour, cut off from it by a dark line
+  g.fillStyle = "#000";
+  g.fillRect(0, 550, w, 3);
+  g.fillStyle = "#3d72a8";
+  g.fillRect(300, 600, 500, 300);
+  g.clearRect(900, 50, 150, 150);
+  // a noisy band, where the tolerance decides
+  const band = readPx(c, 0, 800, 200, 200);
+  let seed = 9;
+  for (let i = 0; i < band.length; i++) band[i] = (i & 3) === 3 ? 255 : 100 + ((seed = (seed * 1103515245 + 12345) >>> 0) >>> 26);
+  writePx(c, band, 200, 200, 0, 800);
+  const px = readPx(c);
+  const plain = (x: number, y: number, tol: number, contiguous: boolean) => {
+    const s = (y * w + x) * 4;
+    const near = (i: number) => Math.abs(px[i * 4] - px[s]) <= tol && Math.abs(px[i * 4 + 1] - px[s + 1]) <= tol && Math.abs(px[i * 4 + 2] - px[s + 2]) <= tol && Math.abs(px[i * 4 + 3] - px[s + 3]) <= tol;
+    const m = new Uint8Array(w * h);
+    if (!contiguous) {
+      for (let i = 0; i < m.length; i++) m[i] = near(i) ? 1 : 0;
+      return m;
+    }
+    const stack = [y * w + x];
+    m[y * w + x] = 1;
+    while (stack.length) {
+      const i = stack.pop()!;
+      const ix = i % w;
+      for (const j of [ix > 0 ? i - 1 : -1, ix < w - 1 ? i + 1 : -1, i - w, i + w])
+        if (j >= 0 && j < m.length && !m[j] && near(j)) {
+          m[j] = 1;
+          stack.push(j);
+        }
+    }
+    return m;
+  };
+  const cases: [number, number, number, boolean][] = [
+    [50, 50, 2, true],
+    [50, 50, 4, true],
+    [50, 50, 4, false],
+    [400, 300, 0, true],
+    [950, 100, 0, true],
+    [100, 900, 20, true],
+    [100, 900, 20, false],
+  ];
+  for (const deep of [false, true]) {
+    const src = deep ? canvas(w, h, true) : c;
+    if (deep) ctx2d(src).drawImage(c, 0, 0);
+    for (const [x, y, tol, contiguous] of cases) {
+      const got = readPx(floodMask(src, x, y, tol, contiguous));
+      const want = plain(x, y, tol, contiguous);
+      let bad = 0;
+      for (let i = 0; i < want.length; i++) if ((got[i * 4 + 3] > 127 ? 1 : 0) !== want[i]) bad++;
+      ok(bad === 0, `${deep ? "16-bit" : "8-bit"} wand at ${x}, ${y}, tolerance ${tol}${contiguous ? "" : ", not contiguous"}: ${bad} pixels differ`);
+    }
   }
 });
 
@@ -4991,85 +5143,189 @@ async function oidnWeights(): Promise<Uint8Array> {
   return new Uint8Array(await r.arrayBuffer());
 }
 
+// The network now runs in the app (ONNX Runtime, src-tauri/src/ml.rs), which these browser tests do not have. So the
+// graph the app runs is read back here and worked through op by op, and checked against OIDN's U-Net worked out by
+// hand; the hand U-Net then stands in for the app in the denoiser's own tests (tiles, exposure, the path tracer).
+type T3 = { c: number; h: number; w: number; d: Float32Array };
+function dnConv(wts: Map<string, DnTensor>, x: T3, name: string, relu = true): T3 {
+  const W = wts.get(`${name}.weight`)!,
+    B = wts.get(`${name}.bias`)!;
+  return conv3(x, W, B, relu);
+}
+function conv3(x: T3, W: DnTensor, B: DnTensor, relu: boolean): T3 {
+  const [oc, ic] = W.dims;
+  const out = new Float32Array(oc * x.h * x.w);
+  const plane = x.h * x.w;
+  for (let o = 0; o < oc; o++) {
+    const acc = out.subarray(o * plane, (o + 1) * plane);
+    acc.fill(B.data[o]);
+    for (let i = 0; i < ic; i++) {
+      const src = x.d.subarray(i * plane, (i + 1) * plane);
+      for (let ky = 0; ky < 3; ky++)
+        for (let kx = 0; kx < 3; kx++) {
+          const wv = W.data[((o * ic + i) * 3 + ky) * 3 + kx];
+          if (!wv) continue;
+          const dy = ky - 1,
+            dx = kx - 1;
+          for (let y = Math.max(0, -dy); y < Math.min(x.h, x.h - dy); y++) {
+            const r = y * x.w,
+              rs = (y + dy) * x.w + dx;
+            for (let xx = Math.max(0, -dx); xx < Math.min(x.w, x.w - dx); xx++) acc[r + xx] += wv * src[rs + xx];
+          }
+        }
+    }
+    if (relu) for (let k = 0; k < plane; k++) if (acc[k] < 0) acc[k] = 0;
+  }
+  return { c: oc, h: x.h, w: x.w, d: out };
+}
+function pool2(x: T3): T3 {
+  const h = x.h / 2,
+    w = x.w / 2;
+  const d = new Float32Array(x.c * h * w);
+  for (let c = 0; c < x.c; c++)
+    for (let y = 0; y < h; y++)
+      for (let xx = 0; xx < w; xx++) {
+        const at = (yy: number, xq: number) => x.d[(c * x.h + yy) * x.w + xq];
+        d[(c * h + y) * w + xx] = Math.max(at(2 * y, 2 * xx), at(2 * y, 2 * xx + 1), at(2 * y + 1, 2 * xx), at(2 * y + 1, 2 * xx + 1));
+      }
+  return { c: x.c, h, w, d };
+}
+function up2(x: T3): T3 {
+  const h = x.h * 2,
+    w = x.w * 2;
+  const d = new Float32Array(x.c * h * w);
+  for (let c = 0; c < x.c; c++) for (let y = 0; y < h; y++) for (let xx = 0; xx < w; xx++) d[(c * h + y) * w + xx] = x.d[(c * x.h + (y >> 1)) * x.w + (xx >> 1)];
+  return { c: x.c, h, w, d };
+}
+function cat(a: T3, b: T3): T3 {
+  const d = new Float32Array((a.c + b.c) * a.h * a.w);
+  d.set(a.d);
+  d.set(b.d, a.d.length);
+  return { c: a.c + b.c, h: a.h, w: a.w, d };
+}
+/** OIDN's "rt" U-Net, by hand. */
+function handUnet(wts: Map<string, DnTensor>, input: T3): T3 {
+  const conv = (x: T3, n: string, relu = true) => dnConv(wts, x, n, relu);
+  let x = conv(input, "enc_conv0");
+  const p1 = pool2(conv(x, "enc_conv1"));
+  const p2 = pool2(conv(p1, "enc_conv2"));
+  const p3 = pool2(conv(p2, "enc_conv3"));
+  const p4 = pool2(conv(p3, "enc_conv4"));
+  x = conv(conv(p4, "enc_conv5a"), "enc_conv5b");
+  x = conv(conv(cat(up2(x), p3), "dec_conv4a"), "dec_conv4b");
+  x = conv(conv(cat(up2(x), p2), "dec_conv3a"), "dec_conv3b");
+  x = conv(conv(cat(up2(x), p1), "dec_conv2a"), "dec_conv2b");
+  x = conv(conv(cat(up2(x), input), "dec_conv1a"), "dec_conv1b");
+  return conv(x, "dec_conv0", false);
+}
+/** The denoiser on the hand U-Net, as the app's would be on its network. */
+async function handDenoiser(tza?: Uint8Array): Promise<Denoiser> {
+  const wts = parseTza(tza ?? (await oidnWeights()));
+  return new Denoiser({
+    backend: "the tests' U-Net",
+    run: async (input, dims) => handUnet(wts, { c: dims[1], h: dims[2], w: dims[3], d: input }).d,
+    release: () => {},
+  });
+}
+
+/** Just enough of protobuf to read the ONNX model back: each field of a message, by number. */
+function pbFields(b: Uint8Array): Map<number, (number | Uint8Array)[]> {
+  const out = new Map<number, (number | Uint8Array)[]>();
+  let p = 0;
+  const varint = () => {
+    let v = 0,
+      m = 1;
+    for (;;) {
+      const x = b[p++];
+      v += (x & 0x7f) * m;
+      if (x < 0x80) return v;
+      m *= 128;
+    }
+  };
+  while (p < b.length) {
+    const key = varint(),
+      f = Math.floor(key / 8),
+      wt = key & 7;
+    let v: number | Uint8Array;
+    if (wt === 0) v = varint();
+    else if (wt === 2) {
+      const n = varint();
+      v = b.subarray(p, p + n);
+      p += n;
+    } else throw new Error(`wire type ${wt}`);
+    (out.get(f) ?? out.set(f, []).get(f)!).push(v);
+  }
+  return out;
+}
+const pbStr = (v: number | Uint8Array | undefined) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : "");
+
+/** Works the ONNX model through, op by op, for the ops the U-Net uses; checks each op's attributes as it goes. */
+function runOnnx(model: Uint8Array, input: T3): T3 {
+  const graph = pbFields(pbFields(model).get(7)![0] as Uint8Array);
+  const vals = new Map<string, T3 | DnTensor>([["input", input]]);
+  for (const t of (graph.get(5) ?? []) as Uint8Array[]) {
+    const f = pbFields(t);
+    const raw = f.get(9)![0] as Uint8Array;
+    const data = new Float32Array(raw.slice().buffer);
+    vals.set(pbStr(f.get(8)?.[0]), { dims: (f.get(1) ?? []) as number[], data });
+  }
+  const t3 = (n: string) => vals.get(n) as T3;
+  for (const nb of (graph.get(1) ?? []) as Uint8Array[]) {
+    const n = pbFields(nb);
+    const ins = (n.get(1) ?? []).map(pbStr),
+      outs = (n.get(2) ?? []).map(pbStr),
+      op = pbStr(n.get(4)?.[0]);
+    const attrs = new Map<string, number | number[] | string>();
+    for (const ab of (n.get(5) ?? []) as Uint8Array[]) {
+      const a = pbFields(ab);
+      attrs.set(pbStr(a.get(1)?.[0]), a.get(4) ? pbStr(a.get(4)![0]) : a.get(8) ? (a.get(8) as number[]) : (a.get(3)?.[0] as number));
+    }
+    const want = (k: string, v: string) => {
+      if (String(attrs.get(k)) !== v) throw new Error(`${op} ${outs[0]}: ${k} is ${attrs.get(k)}, not ${v}`);
+    };
+    let r: T3;
+    if (op === "Conv") {
+      want("kernel_shape", "3,3"), want("pads", "1,1,1,1"), want("strides", "1,1");
+      r = conv3(t3(ins[0]), vals.get(ins[1]) as DnTensor, vals.get(ins[2]) as DnTensor, false);
+    } else if (op === "Relu") {
+      const x = t3(ins[0]);
+      r = { ...x, d: x.d.map((v) => Math.max(0, v)) };
+    } else if (op === "MaxPool") {
+      want("kernel_shape", "2,2"), want("strides", "2,2");
+      r = pool2(t3(ins[0]));
+    } else if (op === "Resize") {
+      want("mode", "nearest"), want("coordinate_transformation_mode", "asymmetric"), want("nearest_mode", "floor");
+      const sc = (vals.get(ins[2]) as DnTensor).data.join(",");
+      if (sc !== "1,1,2,2") throw new Error(`Resize scales ${sc}`);
+      r = up2(t3(ins[0]));
+    } else if (op === "Concat") {
+      want("axis", "1");
+      r = cat(t3(ins[0]), t3(ins[1]));
+    } else if (op === "Identity") r = t3(ins[0]);
+    else throw new Error(`op ${op}`);
+    vals.set(outs[0], r);
+  }
+  return t3("output");
+}
+
 test("3D AI denoiser: OIDN's weights as an ONNX graph give what the U-Net worked out by hand gives", async () => {
   const tza = await oidnWeights();
   ok((await sha256(tza)) === OIDN_WEIGHTS.sha256, "the weights are the ones the app downloads");
   const wts = parseTza(tza);
   ok(wts.size === 32 && wts.get("dec_conv1a.weight")!.dims.join("x") === "64x73x3x3", `${wts.size} tensors`);
-  // the network by hand, over a 16×16 input
-  type T3 = { c: number; h: number; w: number; d: Float32Array };
-  const conv = (x: T3, name: string, relu = true): T3 => {
-    const W = wts.get(`${name}.weight`)!,
-      B = wts.get(`${name}.bias`)!;
-    const [oc, ic] = W.dims;
-    const out = new Float32Array(oc * x.h * x.w);
-    for (let o = 0; o < oc; o++)
-      for (let y = 0; y < x.h; y++)
-        for (let xx = 0; xx < x.w; xx++) {
-          let s = B.data[o];
-          for (let i = 0; i < ic; i++)
-            for (let ky = 0; ky < 3; ky++) {
-              const sy = y + ky - 1;
-              if (sy < 0 || sy >= x.h) continue;
-              for (let kx = 0; kx < 3; kx++) {
-                const sx = xx + kx - 1;
-                if (sx < 0 || sx >= x.w) continue;
-                s += W.data[((o * ic + i) * 3 + ky) * 3 + kx] * x.d[(i * x.h + sy) * x.w + sx];
-              }
-            }
-          out[(o * x.h + y) * x.w + xx] = relu ? Math.max(0, s) : s;
-        }
-    return { c: oc, h: x.h, w: x.w, d: out };
-  };
-  const pool = (x: T3): T3 => {
-    const h = x.h / 2,
-      w = x.w / 2;
-    const d = new Float32Array(x.c * h * w);
-    for (let c = 0; c < x.c; c++)
-      for (let y = 0; y < h; y++)
-        for (let xx = 0; xx < w; xx++) {
-          const at = (yy: number, xq: number) => x.d[(c * x.h + yy) * x.w + xq];
-          d[(c * h + y) * w + xx] = Math.max(at(2 * y, 2 * xx), at(2 * y, 2 * xx + 1), at(2 * y + 1, 2 * xx), at(2 * y + 1, 2 * xx + 1));
-        }
-    return { c: x.c, h, w, d };
-  };
-  const upCat = (x: T3, skip: T3): T3 => {
-    const h = x.h * 2,
-      w = x.w * 2;
-    const d = new Float32Array((x.c + skip.c) * h * w);
-    for (let c = 0; c < x.c; c++) for (let y = 0; y < h; y++) for (let xx = 0; xx < w; xx++) d[(c * h + y) * w + xx] = x.d[(c * x.h + (y >> 1)) * x.w + (xx >> 1)];
-    d.set(skip.d, x.c * h * w);
-    return { c: x.c + skip.c, h, w, d };
-  };
   let seed = 3;
   const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
   const input: T3 = { c: 9, h: 16, w: 16, d: Float32Array.from({ length: 9 * 256 }, rnd) };
-  let x = conv(input, "enc_conv0");
-  const p1 = pool(conv(x, "enc_conv1"));
-  const p2 = pool(conv(p1, "enc_conv2"));
-  const p3 = pool(conv(p2, "enc_conv3"));
-  const p4 = pool(conv(p3, "enc_conv4"));
-  x = conv(conv(p4, "enc_conv5a"), "enc_conv5b");
-  x = conv(conv(upCat(x, p3), "dec_conv4a"), "dec_conv4b");
-  x = conv(conv(upCat(x, p2), "dec_conv3a"), "dec_conv3b");
-  x = conv(conv(upCat(x, p1), "dec_conv2a"), "dec_conv2b");
-  x = conv(conv(upCat(x, input), "dec_conv1a"), "dec_conv1b");
-  x = conv(x, "dec_conv0", false);
-  const ort = await import("onnxruntime-web");
-  const wasm = await import("onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url");
-  ort.env.wasm.numThreads = 1;
-  ort.env.wasm.wasmPaths = { wasm: wasm.default };
-  const sess = await ort.InferenceSession.create(unetOnnx(wts), { executionProviders: ["wasm"] });
-  const res = await sess.run({ input: new ort.Tensor("float32", input.d, [1, 9, 16, 16]) });
-  const got = res.output.data as Float32Array;
+  const want = handUnet(wts, input);
+  // the model the app is given, read back and worked through
+  const got = runOnnx(unetOnnx(wts), input);
   let worst = 0;
-  for (let i = 0; i < x.d.length; i++) worst = Math.max(worst, Math.abs(got[i] - x.d[i]));
-  ok(got.length === 3 * 256 && worst < 1e-3, `the same within ${worst.toExponential(1)}`);
-  await sess.release();
+  for (let i = 0; i < want.d.length; i++) worst = Math.max(worst, Math.abs(got.d[i] - want.d[i]));
+  ok(got.c === 3 && got.d.length === 3 * 256 && worst < 1e-4, `the same within ${worst.toExponential(1)}`);
 });
 
 test("3D AI denoiser: a noisy render comes out close to the clean picture, and the same in tiles", async () => {
-  const dn = await Denoiser.create(await oidnWeights(), "wasm");
+  const dn = await handDenoiser();
   const W = 96,
     H = 96;
   const clean = new Float32Array(W * H * 3),
@@ -5123,7 +5379,7 @@ test("3D AI denoiser: a noisy render comes out close to the clean picture, and t
 });
 
 test("3D AI denoiser in the path tracer: a few samples come out smooth, close to many samples", async () => {
-  setWeightsSource(oidnWeights);
+  setWeightsSource(oidnWeights, handDenoiser);
   const s = newScene("dn", { cube: "Cube", light: "Light", camera: "Camera" });
   s.render.engine = "path";
   s.render.w = 128;

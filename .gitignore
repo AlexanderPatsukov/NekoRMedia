@@ -9,6 +9,8 @@ src-tauri/binaries/
 Projects/
 
 # local test data and scratch
+bench-results.md
+bench-results.json
 .psd-samples/
 .vt-test/
 .claude-check/
