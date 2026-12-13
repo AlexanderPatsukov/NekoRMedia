@@ -16,6 +16,8 @@ interface Slot {
   seeking: boolean;
   /** it has had a picture to show (while it seeks or waits for data, the monitor keeps showing the last one) */
   shown: boolean;
+  /** while playing: the rate factor that pulls it back in step (1: none) */
+  fix: number;
 }
 
 const pool = new Map<string, Slot>();
@@ -56,7 +58,7 @@ function slotFor(c: Clip, key: string): Slot | null {
     if (el instanceof HTMLVideoElement) el.playsInline = true;
     el.muted = c.kind !== "audio";
     el.src = url;
-    const slot: Slot = { el, url, want: null, seeking: false, shown: false };
+    const slot: Slot = { el, url, want: null, seeking: false, shown: false, fix: 1 };
     el.addEventListener("seeked", () => {
       slot.seeking = false;
       if (slot.want !== null && Math.abs(el.currentTime - slot.want) > 1e-3 && el.paused) {
@@ -179,7 +181,10 @@ function syncClips(p: Project, t: number, key: string, rate: number, onV: boolea
       if ((soon || cue) && el.readyState >= 1 && Math.abs(el.currentTime - head) > 0.05 && !s.seeking) seek(s, head);
       continue;
     }
-    const want = Math.max(0, sourceTime(c, t));
+    // a moment past the frame's start: a time right on the boundary (as the frame's own time rounds) can show the
+    // frame before it, which a third of paused jumps and frame steps did
+    const mfps = (c.mediaId && S.project.media.find((m) => m.id === c.mediaId)?.fps) || S.project.seq.fps;
+    const want = Math.max(0, sourceTime(c, t)) + Math.min(1e-3, 0.25 / mfps);
     if (c.kind === "audio") {
       const tr = p.tracks.find((x) => x.id === c.trackId);
       const vol = dbToGain(propAt(c, "volume", t, [0])[0]);
@@ -188,20 +193,35 @@ function syncClips(p: Project, t: number, key: string, rate: number, onV: boolea
     }
     const speed = c.speed * rate;
     if (S.playing && S.playRate > 0) {
-      el.playbackRate = speed * S.playRate;
       if (el.paused) {
+        s.fix = 1;
+        setRate(el, speed * S.playRate);
         if (Math.abs(el.currentTime - want) > 0.04) el.currentTime = want;
         el.play().catch(() => {});
       } else {
         const drift = el.currentTime - want;
-        if (Math.abs(drift) > 0.3) el.currentTime = want;
-        else if (Math.abs(drift) > 0.04) el.playbackRate = speed * S.playRate * (drift > 0 ? 0.97 : 1.03);
+        if (Math.abs(drift) > 0.3) {
+          s.fix = 1;
+          el.currentTime = want;
+        } else if (Math.abs(drift) > 0.04) s.fix = drift > 0 ? 0.97 : 1.03;
+        // pulled until well in step, so the rate does not flip back and forth at the edge
+        else if (Math.abs(drift) < 0.01) s.fix = 1;
+        setRate(el, speed * S.playRate * s.fix);
       }
     } else {
       if (!el.paused) el.pause();
       if (Math.abs(el.currentTime - want) > 0.5 / S.project.seq.fps || s.want !== null) seek(s, want);
     }
   }
+}
+
+/**
+ * Sets an element's rate only when it changes. The rate used to be set to the plain value and then to the corrected
+ * one on every frame: a file with sound restarts its audio clock on each change, so its picture slipped behind the
+ * clock (140 ms typical, up to 300 ms where it was pulled back by a seek) while files without sound kept to 3 ms.
+ */
+function setRate(el: HTMLMediaElement, r: number) {
+  if (Math.abs(el.playbackRate - r) > 1e-6) el.playbackRate = r;
 }
 
 function tick() {
