@@ -252,8 +252,9 @@ export const api = {
   thumbnails: (info: MediaInfo, count: number) => invoke<string[]>("media_thumbnails", { info, count }),
   waveform: (path: string) => invoke<ArrayBuffer>("media_waveform", { path }),
   /** a frame from the monitor's own decoder: 16-byte header (f64 time, u32 width, u32 height; width 0: no new picture) and RGBA */
-  vdecFrame: (key: string, path: string, w: number, h: number, height: number, t: number, have: number | null, waitMs: number) =>
-    invoke<ArrayBuffer>("vdec_frame", { key, path, w, h, height, t, have, waitMs }),
+  /** `shared`: a request id; the pixels then come through shared memory (Windows: "sharedbufferreceived" tagged with it) */
+  vdecFrame: (key: string, path: string, w: number, h: number, height: number, t: number, have: number | null, waitMs: number, shared: number | null) =>
+    invoke<ArrayBuffer>("vdec_frame", { key, path, w, h, height, t, have, waitMs, shared }),
   vdecClose: (key: string) => invoke<void>("vdec_close", { key }),
   /** a camera raw file, demosaiced to linear RGB (see src-tauri/src/raw.rs for the layout) */
   decodeRaw: (path: string) => invoke<ArrayBuffer>("decode_raw", { path }),

@@ -2682,7 +2682,9 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-global-shortcut",
+ "webview2-com",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 
