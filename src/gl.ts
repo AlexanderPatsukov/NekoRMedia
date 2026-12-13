@@ -460,9 +460,15 @@ export class GLRenderer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
-  private texFor(src: Src, dynamic: boolean): { tex: WebGLTexture; w: number; h: number } {
+  /**
+   * The texture of a picture source. `texKey`: what the texture belongs to when the source object changes with
+   * every frame (the own decoder hands a new ImageData each time): the texture is then kept and refilled in place.
+   * Keyed by the ImageData itself, three 1080p layers made three new 8 MB textures every frame, and 87% of frames
+   * came late.
+   */
+  private texFor(src: Src, dynamic: boolean, texKey?: object): { tex: WebGLTexture; w: number; h: number } {
     const gl = this.gl;
-    const key = src as unknown as object;
+    const key = texKey ?? (src as unknown as object);
     let e = this.texCache.get(key);
     const w = (src as HTMLVideoElement).videoWidth || (src as HTMLImageElement).naturalWidth || (src as HTMLCanvasElement).width;
     const h = (src as HTMLVideoElement).videoHeight || (src as HTMLImageElement).naturalHeight || (src as HTMLCanvasElement).height;
@@ -478,7 +484,9 @@ export class GLRenderer {
     }
     if (e.stamp < 0 || (dynamic && e.stamp !== this.stamp)) {
       gl.bindTexture(gl.TEXTURE_2D, e.tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+      // the same size as last time: filled in place, no new storage
+      if (texKey && src instanceof ImageData && e.w === w && e.h === h) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, src);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
       e.w = w;
       e.h = h;
       e.stamp = this.stamp;
@@ -614,6 +622,7 @@ export class GLRenderer {
     dynamic: boolean,
     seq: [number, number],
     blend: BlendMode = "normal",
+    texKey?: object,
   ) {
     const gl = this.gl;
     const v = this.view;
@@ -630,7 +639,7 @@ export class GLRenderer {
       texH = src.h;
       bottomUp = true;
     } else if (src) {
-      const t = this.texFor(src, dynamic);
+      const t = this.texFor(src, dynamic, texKey);
       tex = t.tex;
       texW = t.w || natural[0];
       texH = t.h || natural[1];

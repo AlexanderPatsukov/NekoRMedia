@@ -177,7 +177,13 @@ impl Session {
         let mut cmd = ffmpeg::ffmpeg().map_err(|e| e.to_string())?;
         // showinfo logs at info level; no progress lines
         cmd.args(["-loglevel", "level+info", "-nostats"]);
-        if self.hw {
+        // Windows: frames stay on the card until the seek's trim has dropped the ones before the wanted time; with
+        // "-hwaccel auto" every frame since the keyframe was copied to memory first (24 MB each in 4K), and a jump in
+        // 4K took 0.42-0.47 s against 0.12 s at 1080p
+        let on_card = self.hw && cfg!(windows);
+        if on_card {
+            cmd.args(["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"]);
+        } else if self.hw {
             cmd.args(["-hwaccel", "auto"]);
         } else {
             // the processor's decoder, on as many threads as it likes
@@ -186,8 +192,11 @@ impl Session {
         cmd.args(["-ss", &format!("{seek:.6}"), "-copyts"]).arg("-i").arg(&self.path);
         cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
         let vf = format!(
-            "scale={}:{}:flags=bicubic:in_color_matrix={},format=rgba,showinfo=checksum=0",
-            self.w, self.h, self.matrix
+            "{}scale={}:{}:flags=bicubic:in_color_matrix={},format=rgba,showinfo=checksum=0",
+            if on_card { "hwdownload,format=nv12|p010le," } else { "" },
+            self.w,
+            self.h,
+            self.matrix
         );
         cmd.args(["-vf", &vf]);
         // every decoded frame once, as it is: frames are matched to showinfo's lines one for one
@@ -282,6 +291,12 @@ impl Session {
                     // an ffmpeg without -fps_mode: once more with -vsync
                     if self.fps_mode && e.contains("fps_mode") {
                         self.fps_mode = false;
+                        self.start(at)?;
+                        continue;
+                    }
+                    // the card could not take this file: on the processor from now on
+                    if self.hw {
+                        self.hw = false;
                         self.start(at)?;
                         continue;
                     }
