@@ -840,4 +840,8 @@ void play;
 void rebaseClock;
 
 // dev-only handle for automated checks
-if (import.meta.env.DEV) (window as any).__nv = { S, importPaths, insertAtPlayhead, emit };
+if (import.meta.env.DEV) {
+  (window as any).__nv = { S, importPaths, insertAtPlayhead, emit, setWorkspace };
+  // `npm run bench` (scripts/bench.mjs) starts the app with this set: the speed measurements in bench/ run
+  if (import.meta.env.VITE_NV_BENCH) void import("../bench/run");
+}
