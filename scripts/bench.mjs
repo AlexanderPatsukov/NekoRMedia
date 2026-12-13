@@ -36,6 +36,13 @@ const av1 = has("libsvtav1")
     : has("librav1e")
       ? ["librav1e", ["-c:v", "librav1e", "-speed", "10", "-qp", "100"]]
       : ["an AV1 encoder", null];
+// other ways to make the AV1 clips, for an encoder whose output smears the frame numbers whatever the quality (the
+// screen-content tools of newer SVT-AV1 copy and repaint the flat grey blocks): SVT-AV1 without them, libaom, rav1e
+const av1Alts = [
+  ["libsvtav1", ["-c:v", "libsvtav1", "-preset", "10", "-crf", "20", "-svtav1-params", "scm=0:enable-tf=0"]],
+  ["libaom-av1", ["-c:v", "libaom-av1", "-cpu-used", "8", "-row-mt", "1", "-crf", "20", "-b:v", "0", "-aq-mode", "0"]],
+  ["librav1e", ["-c:v", "librav1e", "-speed", "10", "-qp", "40"]],
+].filter(([e]) => has(e));
 const x264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"];
 const x265 = ["-c:v", "libx265", "-preset", "ultrafast", "-crf", "24", "-tag:v", "hvc1", "-x265-params", "log-level=error"];
 const vp9 = ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "34", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1"];
@@ -112,10 +119,17 @@ for (const [name, file, codec, w, h, fps, bits, enc, args, pix, sound] of SPECS)
         await make(args);
       }
       bad = await badMarks(path, h, fps * SECS);
-      if (bad) {
-        console.log(`  ${bad} frame numbers of ${name} do not read back, making it again at a higher quality…`);
-        await make(finer(args));
-        bad = await badMarks(path, h, fps * SECS);
+      // again at a higher quality, then (AV1) with the other encoders
+      const tries = [[enc, finer(args)], ...(codec === "av1" ? av1Alts : [])];
+      for (const [e2, a2] of tries) {
+        if (!bad) break;
+        console.log(`  ${bad} frame numbers of ${name} do not read back, making it again with ${e2} (${a2.slice(2).join(" ")})…`);
+        try {
+          await make(a2);
+          bad = await badMarks(path, h, fps * SECS);
+        } catch (e) {
+          console.log(`  could not: ${String(e.stderr || e.message).trim().split("\n").pop()}`);
+        }
       }
       if (!bad) writeFileSync(checked, "ok");
     }
