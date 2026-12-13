@@ -33,6 +33,8 @@ interface Native {
   path: string;
   /** the file's own height (an untagged HD file is read as BT.709) */
   height: number;
+  /** the share of the file's size it decodes at (see decodeShare) and that size */
+  share: number;
   w: number;
   h: number;
   /** the frame shown (NV12, on the clip's ring of shared memory or in an answer) */
@@ -70,24 +72,66 @@ export function setNativeDecode(on: boolean) {
   invalidate();
 }
 
-/** At most this many pixels on the longer side: enough for the monitor (frames cross from Rust uncompressed). */
-const NATIVE_MAX = 1920;
+/**
+ * Playback resolution of the own decoder (the monitor's bar, as in other editors): the share of the file's own size
+ * it decodes at, or "auto": the size the layer takes on screen (a picture-in-picture at half size, or the whole frame
+ * in a monitor showing it at 40%, decodes at half: a quarter of the bytes and of the processor's work).
+ */
+export type PreviewRes = "auto" | "1" | "0.5" | "0.25";
+export function previewRes(): PreviewRes {
+  const v = localStorage.getItem("nv.previewRes");
+  return v === "1" || v === "0.5" || v === "0.25" ? v : "auto";
+}
+export function setPreviewRes(v: PreviewRes) {
+  localStorage.setItem("nv.previewRes", v);
+  invalidate();
+}
+/** shares "auto" picks from: a layer decodes at the smallest one that still has a pixel for each pixel on screen */
+const AUTO_STEPS = [0.125, 0.25, 0.5, 1];
+/** file pixels to screen pixels of each video layer, as last drawn (by clip key) */
+const onScreen = new Map<string, number>();
+/** The monitor tells how large it drew a video layer: screen pixels per pixel of the file. */
+export function layerOnScreen(key: string, k: number) {
+  onScreen.set(key, k);
+}
+/** screen pixels per sequence pixel (the monitor's zoom): the guess for a layer not drawn yet */
+let viewScale = () => 0.5;
+export function onViewScale(fn: () => number) {
+  viewScale = fn;
+}
+
+/** The share of the file's size clip `key` decodes at now; `cur`: the one it decodes at (null: none yet). */
+function decodeShare(key: string, mediaW: number, cur: number | null): number {
+  const res = previewRes();
+  if (res !== "auto") return Number(res);
+  const k = onScreen.get(key) ?? viewScale() * (S.project.seq.width / mediaW);
+  // a tenth below a step still decodes at it (sharp enough, and a small zoom does not restart the decoder)
+  const want = AUTO_STEPS.find((b) => b >= k * 0.9) ?? 1;
+  // a smaller size waits for a pause: playback goes on undisturbed when a layer shrinks
+  return cur !== null && want < cur && S.playing ? cur : want;
+}
 
 function nativeFor(c: Clip, key: string): Native | null {
   if (!nativeDecode() || c.kind !== "video" || !c.mediaId || nativeFailed.has(c.mediaId)) return null;
   const m = S.project.media.find((x) => x.id === c.mediaId);
   if (!m || !m.hasVideo || !m.width || !m.height || rt(m.id).offline) return null;
-  const k = Math.min(1, NATIVE_MAX / Math.max(m.width, m.height));
-  const w = Math.max(2, Math.round((m.width * k) / 2) * 2);
-  const h = Math.max(2, Math.round((m.height * k) / 2) * 2);
   let n = natives.get(key);
-  if (n && (n.path !== m.path || n.w !== w || n.h !== h)) {
+  if (n && n.path !== m.path) {
     dropNative(key);
     n = undefined;
   }
+  const share = decodeShare(key, m.width, n ? n.share : null);
+  const w = Math.max(2, Math.round((m.width * share) / 2) * 2);
+  const h = Math.max(2, Math.round((m.height * share) / 2) * 2);
   if (!n) {
-    n = { path: m.path, height: m.height, w, h, img: null, ring: 0, t: null, busy: false, done: null, seq: 0, synced: 0, fresh: false, lag: 0 };
+    n = { path: m.path, height: m.height, share, w, h, img: null, ring: 0, t: null, busy: false, done: null, seq: 0, synced: 0, fresh: false, lag: 0 };
     natives.set(key, n);
+  } else if (n.w !== w || n.h !== h) {
+    // another size: the frame shown stays until the first one at the new size replaces it
+    n.share = share;
+    n.w = w;
+    n.h = h;
+    n.done = null;
   }
   return n;
 }
@@ -162,7 +206,8 @@ function pull(key: string, n: Native, t: number, mediaId: string, rate = 0) {
   const ask = playing ? Math.max(0, t + Math.min(0.1, n.lag) * rate) : t;
   const t0 = performance.now();
   api
-    .vdecFrame(key, n.path, n.w, n.h, n.height, ask, n.t, playing ? 30 : 600, sharedOff ? null : n.ring)
+    // the frame shown is "had" only at the size asked for now: after a size change the same time comes again, sharper
+    .vdecFrame(key, n.path, n.w, n.h, n.height, ask, n.img && n.img.w === n.w ? n.t : null, playing ? 30 : 600, sharedOff ? null : n.ring)
     .then(async (buf) => {
       const dv = new DataView(buf);
       const ft = dv.getFloat64(0, true);
@@ -174,11 +219,13 @@ function pull(key: string, n: Native, t: number, mediaId: string, rate = 0) {
       const len = (w * h * 3) / 2;
       let mem: ArrayBuffer | null = null;
       let at = HEADER;
+      // the decoder made the clip a new ring (a new size): the old one is not written any more, and goes once the
+      // frame on it is replaced
+      let oldRing = 0;
       if (w > 0 && ring === 0 && buf.byteLength >= HEADER + len) mem = buf;
       else if (w > 0 && ring !== 0) {
         if (natives.get(key) === n && ring !== n.ring) {
-          // the decoder made the clip a new ring: the old one is not written any more
-          if (n.ring) dropRing(n.ring);
+          oldRing = n.ring;
           n.ring = ring;
         }
         mem = await ringSlot(ring, slot);
@@ -200,6 +247,8 @@ function pull(key: string, n: Native, t: number, mediaId: string, rate = 0) {
         n.seq++;
         invalidate();
       }
+      // (no frame came through the new ring: shared memory is off now, and the old frame stays on screen with its ring)
+      if (oldRing && mem) dropRing(oldRing);
       // a frame (new or the one already shown) answers this time; "not decoded yet" is asked again
       n.done = ft >= 0 && (mem || w === 0) ? t : null;
     })
@@ -219,6 +268,7 @@ function dropNative(key: string) {
   if (!n || !natives.delete(key)) return;
   if (n.ring) dropRing(n.ring);
   n.img = null;
+  onScreen.delete(key);
   void api.vdecClose(key).catch(() => {});
 }
 let playStartWall = 0;
