@@ -19,6 +19,7 @@ mod media;
 mod micfx;
 mod model;
 mod raw;
+mod vdec;
 
 use serde::Serialize;
 use std::path::PathBuf;
@@ -225,6 +226,22 @@ async fn media_waveform(app: AppHandle, path: String) -> Result<tauri::ipc::Resp
         .map_err(err)?
         .map_err(err)?;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// A frame of a video file for the monitor, from its own decoder (see vdec.rs): a 16-byte header (f64 time, u32
+/// width, u32 height; width 0 when there is no new picture) and RGBA pixels.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn vdec_frame(key: String, path: String, w: u32, h: u32, height: u32, t: f64, have: Option<f64>, wait_ms: u64) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || vdec::frame(&key, &path, w, h, height, t, have, wait_ms))
+        .await
+        .map_err(err)??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+async fn vdec_close(key: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || vdec::close(&key)).await;
 }
 
 /// A picture file the webview cannot read (HEIC, AVIF, JPEG XL, EXR, HDR, TGA, ...), as PNG or float pixels.
@@ -869,6 +886,8 @@ pub fn run() {
             prepare_media,
             media_thumbnails,
             media_waveform,
+            vdec_frame,
+            vdec_close,
             decode_raw,
             decode_image,
             encode_image,

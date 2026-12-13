@@ -6,6 +6,7 @@ import { MAX_NEST_DEPTH, audible, clipEnd, nestedProject, sequenceDuration } fro
 import { rt } from "./media";
 import { applyAudio, onDenoiseReady, processedUrl, resumeAudio } from "./audiofx";
 import { S, emit, emitNow } from "./store";
+import { api, isTauri } from "./backend";
 
 interface Slot {
   /** a video clip's: a <video>; an audio clip's: an <audio>, which leaves a file's picture undecoded */
@@ -21,6 +22,109 @@ interface Slot {
 }
 
 const pool = new Map<string, Slot>();
+
+/**
+ * A video clip shown through the app's own decoder (vdec.rs): ffmpeg reads the original file, any codec, on the
+ * graphics card where it can, and hands over frames by their own timestamps. The webview's <video> showed a third of
+ * jumps a frame early, missed AV1 jumps by tens of frames and could not play HEVC or ProRes without a proxy.
+ */
+interface Native {
+  path: string;
+  /** the file's own height (an untagged HD file is read as BT.709) */
+  height: number;
+  w: number;
+  h: number;
+  img: ImageData | null;
+  /** source time of the frame in `img` */
+  t: number | null;
+  /** a request is on its way */
+  busy: boolean;
+  /** paused: the time last asked for and answered (asked again only when it changes) */
+  done: number | null;
+  /** frames received, and as of the last sync: the monitor uploads a frame again only in the tick it arrives */
+  seq: number;
+  synced: number;
+  fresh: boolean;
+}
+
+const natives = new Map<string, Native>();
+/** media the own decoder failed on: they play through <video> */
+const nativeFailed = new Set<string>();
+
+/** Whether video plays through the app's own decoder (Settings: "Video preview"); <video> is the fallback. */
+export function nativeDecode(): boolean {
+  return isTauri() && localStorage.getItem("nv.decoder") !== "webview";
+}
+
+export function setNativeDecode(on: boolean) {
+  localStorage.setItem("nv.decoder", on ? "native" : "webview");
+  for (const k of [...natives.keys()]) dropNative(k);
+  for (const k of [...pool.keys()]) drop(k);
+  nativeFailed.clear();
+  invalidate();
+}
+
+/** At most this many pixels on the longer side: enough for the monitor, and frames cross from Rust as RGBA. */
+const NATIVE_MAX = 1920;
+
+function nativeFor(c: Clip, key: string): Native | null {
+  if (!nativeDecode() || c.kind !== "video" || !c.mediaId || nativeFailed.has(c.mediaId)) return null;
+  const m = S.project.media.find((x) => x.id === c.mediaId);
+  if (!m || !m.hasVideo || !m.width || !m.height || rt(m.id).offline) return null;
+  const k = Math.min(1, NATIVE_MAX / Math.max(m.width, m.height));
+  const w = Math.max(2, Math.round((m.width * k) / 2) * 2);
+  const h = Math.max(2, Math.round((m.height * k) / 2) * 2);
+  let n = natives.get(key);
+  if (n && (n.path !== m.path || n.w !== w || n.h !== h)) {
+    dropNative(key);
+    n = undefined;
+  }
+  if (!n) {
+    n = { path: m.path, height: m.height, w, h, img: null, t: null, busy: false, done: null, seq: 0, synced: 0, fresh: false };
+    natives.set(key, n);
+  }
+  return n;
+}
+
+/** Asks for the frame at source time `t` (one request at a time; the latest time wins on the next tick). */
+function pull(key: string, n: Native, t: number, mediaId: string) {
+  const playing = S.playing && S.playRate !== 0;
+  if (n.busy || (!playing && n.done !== null && Math.abs(n.done - t) < 1e-6)) return;
+  n.busy = true;
+  api
+    .vdecFrame(key, n.path, n.w, n.h, n.height, t, n.t, playing ? 30 : 600)
+    .then((buf) => {
+      n.busy = false;
+      if (natives.get(key) !== n) return;
+      const dv = new DataView(buf);
+      const ft = dv.getFloat64(0, true);
+      const w = dv.getUint32(8, true);
+      const h = dv.getUint32(12, true);
+      if (w > 0 && buf.byteLength >= 16 + w * h * 4) {
+        if (!n.img || n.img.width !== w || n.img.height !== h) n.img = new ImageData(w, h);
+        n.img.data.set(new Uint8Array(buf, 16, w * h * 4));
+        n.t = ft;
+        n.seq++;
+        invalidate();
+      }
+      // a frame (new or the one already shown) answers this time; "not decoded yet" is asked again
+      n.done = ft >= 0 ? t : null;
+    })
+    .catch((e) => {
+      n.busy = false;
+      if (natives.get(key) !== n) return;
+      // this file plays through <video> from now on
+      console.warn("own decoder failed, using <video>:", e);
+      nativeFailed.add(mediaId);
+      dropNative(key);
+      invalidate();
+    });
+}
+
+function dropNative(key: string) {
+  if (!natives.delete(key)) return;
+  void api.vdecClose(key).catch(() => {});
+}
 let playStartWall = 0;
 let playStartTime = 0;
 let raf = 0;
@@ -102,19 +206,26 @@ function drop(id: string) {
  * is current. While it seeks or waits for data it has none: the monitor keeps the last one it drew (it used to draw an
  * empty grey box, which blinked whenever playback pulled the element back in step). None before its first picture.
  */
-export function videoFor(key: string): { el: HTMLVideoElement; fresh: boolean } | null {
+export function videoFor(key: string): { el: TexImageSource; fresh: boolean; time: number | null } | null {
+  const n = natives.get(key);
+  if (n) return n.img ? { el: n.img, fresh: n.fresh, time: n.t } : null;
   const s = pool.get(key);
   if (!s || !(s.el instanceof HTMLVideoElement)) return null;
   if (s.el.readyState >= 2 && !s.el.seeking) {
     s.shown = true;
-    return { el: s.el, fresh: true };
+    return { el: s.el, fresh: true, time: s.el.currentTime };
   }
-  return s.shown ? { el: s.el, fresh: false } : null;
+  return s.shown ? { el: s.el, fresh: false, time: null } : null;
 }
 
 /** The media element playing `key` (a clip id, as in slotFor), whatever its state; for the speed measurements (bench/). */
 export function elementFor(key: string): HTMLMediaElement | null {
   return pool.get(key)?.el ?? null;
+}
+
+/** Frames the own decoder has handed `key` so far (null: it plays through <video>); for the bench. */
+export function framesReceived(key: string): number | null {
+  return natives.get(key)?.seq ?? null;
 }
 
 function dbToGain(db: number) {
@@ -141,6 +252,14 @@ function sync() {
   const alive = new Set<string>();
   syncClips(S.project, S.time, "", 1, true, true, alive, []);
   for (const id of [...pool.keys()]) if (!alive.has(id)) drop(id);
+  for (const [id, n] of [...natives]) {
+    if (!alive.has(id)) dropNative(id);
+    else {
+      // a frame that arrived since the last tick is uploaded in this one
+      n.fresh = n.seq !== n.synced;
+      n.synced = n.seq;
+    }
+  }
 }
 
 /**
@@ -175,7 +294,15 @@ function syncClips(p: Project, t: number, key: string, rate: number, onV: boolea
     const soon = on && S.playing && c.start > t && c.start - t < 2;
     const near = c.start - 20 < t && clipEnd(c) + 20 > t;
     if (!near && !inRange) continue;
-    if (!active && !cue && !soon && !pool.has(id)) continue;
+    if (!active && !cue && !soon && !pool.has(id) && !natives.has(id)) continue;
+    const n = nativeFor(c, id);
+    if (n) {
+      alive.add(id);
+      // about to start: the decoder gets ready on the clip's first frame
+      const head = active || cue ? Math.max(0, sourceTime(c, t)) : c.in;
+      pull(id, n, head, c.mediaId!);
+      continue;
+    }
     const s = slotFor(c, id);
     if (!s) continue;
     alive.add(id);
