@@ -25,7 +25,7 @@ import { contentFillWorkspace } from "./caf";
 import { blendIn, border, dilate, erode, feather, heal, healAsync, pixelAdjust, regionBlur, regionCopy, regionFilter, regionTone, scratchCanvas, sharpenCanvas, type PixelAdjust, type ToneRange } from "./retouch";
 import { dragXf, drawXf, grabXf, hitXf, isAffine, renderXf, resetXf, setMode, snap, startXf, turnXf, xfCursor, xfMask, xfMatrix, type Handle, type Xf, type XfMode, type XfSnap } from "./transform";
 import { liquifyDialog } from "./liquify";
-import { gpuState, gpuUsable } from "./gpu";
+import { gpuReadView, gpuStage, gpuState, gpuUsable, gpuViewReady } from "./gpu";
 import { compsOpen, editFillLayer, fillLayerMenu, importPresets, refreshLayerComps, toggleLayerComps, vectorMaskMenu, type Host } from "./extras";
 import { psdHooks } from "./psd";
 import { alignHomography, mergeHdr, panoramaMasks, photomerge, stackMasks, warpByH } from "./stacks";
@@ -291,6 +291,12 @@ let compPvRev = -1;
 /** counts changes to `comp`; `compPart` is what the last one redid (a rectangle, or undefined: all of it) */
 let compGen = 0;
 let compPart: Rect | undefined;
+/**
+ * The stage's picture is composed on the graphics card and kept there (`comp` is then only brought up to date when
+ * something reads its pixels); `compBehind` is what of `comp` is behind it (null: none, undefined: all of it).
+ */
+let compOnCard = false;
+let compBehind: Rect | null | undefined = null;
 /** `comp` is made again in full next time */
 function dropComp() {
   compRev = -1;
@@ -426,38 +432,118 @@ function checkerPattern() {
   return checker!;
 }
 
+/**
+ * Brings the stage's picture up to date: on the graphics card where it takes the picture (nothing is read back),
+ * else in `comp`. During a stroke only the part that changed is done again.
+ */
+function picture(d: PaintDoc) {
+  if (compRev === d.rev && compDoc === d && !preview) return;
+  const pv = preview;
+  // the same preview as last time on the same document: only the part of it that changed since
+  let r = pv && !pv.many && compDoc === d && compPv === pv.canvas && compPvRev === d.rev ? pv.dirty : undefined;
+  if (r) r = cutRect(r, d.w, d.h);
+  if (r === null) {
+    // nothing new to show
+  } else {
+    const wasOnCard = compOnCard;
+    let done = false;
+    if (gpuUsable(d.w, d.h)) {
+      const part = r && wasOnCard && gpuViewReady(d.w, d.h) ? r : undefined;
+      done = d.composeView(pv ?? undefined, part);
+      if (done) {
+        compOnCard = true;
+        compBehind = part ? joinRect(wasOnCard ? compBehind : null, part) : undefined;
+        compPart = part;
+        compGen++;
+      }
+    }
+    if (!done) {
+      // the 2D path: the screen's copy stays 8-bit (the GPU dithers into it), whatever the document's depth
+      const fresh = !comp || comp.width !== d.w || comp.height !== d.h;
+      if (fresh) comp = memCanvas(d.w, d.h);
+      const x = ctx2d(comp!);
+      const part = r && !fresh && !wasOnCard ? r : undefined;
+      if (part) {
+        x.clearRect(...part);
+        d.compose(x, pv!, part);
+      } else {
+        x.clearRect(0, 0, d.w, d.h);
+        d.compose(x, pv ?? undefined);
+      }
+      compOnCard = false;
+      compBehind = null;
+      compPart = part;
+      compGen++;
+    }
+  }
+  if (pv) pv.dirty = null;
+  compRev = pv ? -1 : d.rev;
+  compDoc = d;
+  compPv = pv?.canvas ?? null;
+  compPvRev = d.rev;
+}
+/** The picture in a canvas kept in memory, for what reads its pixels (brought up from the card where it is behind). */
 function composite(d: PaintDoc): HTMLCanvasElement {
-  // the screen's copy stays 8-bit (the GPU dithers into it), whatever the document's depth
+  picture(d);
+  if (!compOnCard) return comp!;
   if (!comp || comp.width !== d.w || comp.height !== d.h) {
     comp = memCanvas(d.w, d.h);
-    dropComp();
+    compBehind = undefined;
   }
-  if (compRev !== d.rev || compDoc !== d || preview) {
+  if (compBehind !== null) {
+    const r: Rect = compBehind ?? [0, 0, d.w, d.h];
+    const img = gpuReadView(r);
     const x = ctx2d(comp);
-    const pv = preview;
-    // the same preview as last time on the same document: only the part of it that changed since
-    let r = pv && !pv.many && compDoc === d && compPv === pv.canvas && compPvRev === d.rev ? pv.dirty : undefined;
-    if (r) r = cutRect(r, d.w, d.h);
-    if (r === null) {
-      // nothing new to show
-    } else if (r) {
-      x.clearRect(...r);
-      d.compose(x, pv!, r);
-      compGen++;
-      compPart = r;
-    } else {
+    if (img) x.putImageData(img, r[0], r[1]);
+    else {
+      // the card lost its copy
       x.clearRect(0, 0, d.w, d.h);
-      d.compose(x, pv ?? undefined);
-      compGen++;
-      compPart = undefined;
+      d.compose(x, preview ?? undefined);
     }
-    if (pv) pv.dirty = null;
-    compRev = pv ? -1 : d.rev;
-    compDoc = d;
-    compPv = pv?.canvas ?? null;
-    compPvRev = d.rev;
+    compBehind = null;
   }
   return comp;
+}
+/** The picture at a small size (thumbnails), from the card's copy where the stage uses one. */
+function smallPicture(d: PaintDoc, w: number, h: number): HTMLCanvasElement {
+  const out = canvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
+  const x = ctx2d(out);
+  picture(d);
+  const gc = compOnCard ? gpuStage(out.width, out.height, 0, 0, out.width / d.w, 0, false) : null;
+  if (gc) x.drawImage(gc, 0, 0);
+  else {
+    x.imageSmoothingQuality = "high";
+    x.drawImage(composite(d), 0, 0, out.width, out.height);
+  }
+  return out;
+}
+/** What the stage shows is the picture itself (not a mask, some channels or a colour proof). */
+function plainView(d: PaintDoc): boolean {
+  if (maskView && d.layer()?.mask) return false;
+  if (d.mode === "rgb" && !chanShow.every(Boolean)) return false;
+  return !needsColorView(d, proofOpts(d));
+}
+/** The card's picture drawn at screen size on the card, kept in a screen-sized canvas until the picture or the view changes. */
+let stageCard: { c: HTMLCanvasElement; key: string } | null = null;
+function cardStage(v: { x: number; y: number; zoom: number; rot?: number }, dpr: number): HTMLCanvasElement | null {
+  const w = cv.width,
+    h = cv.height;
+  const key = `${w}x${h}|${dpr}|${v.x}|${v.y}|${v.zoom}|${v.rot}|${compGen}`;
+  if (stageCard?.key === key) return stageCard.c;
+  const gc = gpuStage(w, h, v.x * dpr, v.y * dpr, v.zoom * dpr, v.rot ?? 0, v.zoom >= 2);
+  if (!gc) return null;
+  let c = stageCard?.c;
+  if (!c || c.width !== w || c.height !== h) {
+    c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+  }
+  const x = ctx2d(c);
+  x.globalCompositeOperation = "copy";
+  x.drawImage(gc, 0, 0);
+  x.globalCompositeOperation = "source-over";
+  stageCard = { c, key };
+  return c;
 }
 /**
  * An 8-bit canvas kept in memory, not on the graphics card. The browser moves big canvases off the card anyway once
@@ -525,7 +611,7 @@ function render() {
   if (!doc) return;
   const d = doc;
   const v = view();
-  const c = composite(d);
+  picture(d);
   g.save();
   g.translate(v.x, v.y);
   if (v.rot) g.rotate(v.rot);
@@ -535,8 +621,16 @@ function render() {
   pat.setTransform(new DOMMatrix().scale(1 / v.zoom));
   g.fillStyle = pat;
   g.fillRect(0, 0, d.w, d.h);
-  const img = smPreview ?? viewImage(d, c);
-  if (img === c || img === viewCache?.c) {
+  // the picture straight from the graphics card, or (a mask, channels, a proof, the CPU path) from memory
+  const onCard = !smPreview && compOnCard && plainView(d) ? cardStage(v, dpr) : null;
+  const c = onCard ? null : composite(d);
+  const img = onCard ?? smPreview ?? viewImage(d, c!);
+  if (onCard) {
+    g.save();
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.drawImage(onCard, 0, 0);
+    g.restore();
+  } else if (img === c || img === viewCache?.c) {
     // the picture (kept in memory) goes through a screen-sized copy: drawing it whole would send all of it every frame
     g.save();
     g.setTransform(1, 0, 0, 1, 0, 0);
@@ -3590,14 +3684,18 @@ function pick(p: [number, number], secondary: boolean) {
   const x = Math.floor(p[0]),
     y = Math.floor(p[1]);
   if (x < 0 || y < 0 || x >= d.w || y >= d.h) return;
-  const src = O.sampleAll ? composite(d) : (d.layer()?.canvas ?? composite(d));
+  const layerSrc = O.sampleAll ? undefined : d.layer()?.canvas;
+  if (!layerSrc) picture(d);
   // average of a square around the point (Sample size in the options bar)
   const n = Math.max(1, O.sampleSize);
   const x0 = Math.max(0, x - (n >> 1)),
     y0 = Math.max(0, y - (n >> 1));
   const w = Math.min(d.w, x0 + n) - x0,
     hh = Math.min(d.h, y0 + n) - y0;
-  const px = src.getContext("2d", { willReadFrequently: true })!.getImageData(x0, y0, w, hh).data;
+  // the whole picture: read from the card's copy where the stage uses one (only the few pixels wanted)
+  const px = layerSrc
+    ? layerSrc.getContext("2d", { willReadFrequently: true })!.getImageData(x0, y0, w, hh).data
+    : ((compOnCard && gpuReadView([x0, y0, w, hh])?.data) || composite(d).getContext("2d", { willReadFrequently: true })!.getImageData(x0, y0, w, hh).data);
   let r = 0,
     gg = 0,
     b = 0,
@@ -5412,10 +5510,7 @@ function drawNavigator() {
   const ox = (W - d.w * k) / 2,
     oy = (H - d.h * k) / 2;
   if (navThumb.rev !== d.rev || navThumb.doc !== d || !navThumb.c) {
-    const th = canvas(Math.max(1, d.w * k * dpr), Math.max(1, d.h * k * dpr));
-    const tx = ctx2d(th);
-    tx.imageSmoothingQuality = "high";
-    tx.drawImage(composite(d), 0, 0, th.width, th.height);
+    const th = smallPicture(d, Math.max(1, d.w * k * dpr), Math.max(1, d.h * k * dpr));
     navThumb = { rev: d.rev, doc: d, c: th, k, ox, oy };
   }
   navThumb.k = k;
@@ -5443,11 +5538,12 @@ function drawNavigator() {
 function channelsPanel(): HTMLElement[] {
   const d = doc;
   if (!d) return [h("div", { class: "pt-hint pt-pad" }, t("pt.noDoc"))];
-  const flat = composite(d);
+  const fk = Math.min(40 / d.w, 30 / d.h);
+  const flat = smallPicture(d, d.w * fk, d.h * fk);
   const chThumb = (ch: number) => {
     const th = canvas(40, 30);
     const tx = ctx2d(th);
-    const k = Math.min(40 / d.w, 30 / d.h);
+    const k = fk;
     tx.drawImage(flat, (40 - d.w * k) / 2, (30 - d.h * k) / 2, d.w * k, d.h * k);
     if (ch >= 0) {
       const img = tx.getImageData(0, 0, 40, 30);
@@ -8450,6 +8546,7 @@ export function buildPaint(): HTMLElement {
       newAdjustLayer,
       toggleClip,
       composite: () => doc && composite(doc),
+      picture: () => doc && picture(doc),
       gest: () => gest,
       B: () => B(),
       filter: filterDialog,

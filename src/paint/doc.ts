@@ -10,7 +10,7 @@ import { drawLayer, type LayerFx } from "./layerfx";
 import type { TextData } from "./text";
 import { applyAdj, type Adj } from "./adjust";
 import { subsPath, type PathData, type SubPath, type VecShape } from "./paths";
-import { cssBlend, gpuAlphaTiles, gpuCompose, gpuReadPart, type ExtraBlend } from "./gpu";
+import { cssBlend, gpuAlphaTiles, gpuCompose, gpuComposeView, gpuReadPart, type ExtraBlend } from "./gpu";
 import { fxPatterns } from "./layerfx";
 import { addStops, type Grad } from "./gradient";
 
@@ -1227,6 +1227,14 @@ export class PaintDoc {
     g.clip();
     this.composeIn(g, undefined, override, 0);
     g.restore();
+  }
+
+  /**
+   * Composites the picture for the stage into the copy kept on the graphics card (with `region`, only that
+   * rectangle). False when the card cannot take it: then `compose` into a canvas instead.
+   */
+  composeView(override?: Override, region?: Rect): boolean {
+    return gpuComposeView(this, this.kids(undefined), override, region);
   }
 
   // the CPU path (no WebGL2, or a picture too large for the card); blend modes the canvas lacks come out near

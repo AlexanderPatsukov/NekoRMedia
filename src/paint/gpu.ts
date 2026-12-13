@@ -230,6 +230,7 @@ let frame = 0;
 const TEX_BUDGET = 1.2e9;
 
 function resetCaches() {
+  viewT = null;
   texCache.clear();
   lutCache.clear();
   pool.length = 0;
@@ -832,15 +833,18 @@ export function gpuCompose(doc: PaintDoc, items: Layer[], ov?: Override, deep = 
  * Reading only the part is far quicker than drawing the GL canvas into a canvas kept in memory, which reads it all.
  */
 export function gpuReadPart(r: Rect): ImageData | null {
-  const g = gl,
-    c = glc;
-  if (!g || !c || lost) return null;
+  if (!gl || !glc || lost) return null;
+  return readRect(null, glc.height, r);
+}
+/** A rectangle of an upright buffer (`fb`, null: the GL canvas, `H` rows high), unpremultiplied, rows top first. */
+function readRect(fb: WebGLFramebuffer | null, H: number, r: Rect): ImageData | null {
+  const g = gl!;
   const [x, y, w, h] = r;
   if (w <= 0 || h <= 0) return null;
   const raw = new Uint8Array(w * h * 4);
-  // the GL canvas is upright, its rows counted from the bottom
-  g.bindFramebuffer(g.FRAMEBUFFER, null);
-  g.readPixels(x, c.height - y - h, w, h, g.RGBA, g.UNSIGNED_BYTE, raw);
+  // the buffer is upright, its rows counted from the bottom
+  g.bindFramebuffer(g.FRAMEBUFFER, fb);
+  g.readPixels(x, H - y - h, w, h, g.RGBA, g.UNSIGNED_BYTE, raw);
   const out = new ImageData(w, h);
   const o = out.data,
     row = w * 4;
@@ -859,6 +863,120 @@ export function gpuReadPart(r: Rect): ImageData | null {
   }
   return out;
 }
+// ------------------------------------------------------------ the screen's picture
+
+/**
+ * The picture as the stage shows it (8-bit, dithered, premultiplied, rows upright like the GL canvas), kept on the
+ * card between frames: a stroke redoes only its rectangle, and the stage is drawn from it without reading it back.
+ */
+let viewT: Tgt | null = null;
+function dropView() {
+  if (viewT && gl) {
+    gl.deleteTexture(viewT.tex);
+    gl.deleteFramebuffer(viewT.fb);
+  }
+  viewT = null;
+}
+/** Whether the card holds a picture of this size for the stage (false: compose it in full first). */
+export const gpuViewReady = (w: number, h: number) => !!viewT && !lost && viewT.w === w && viewT.h === h;
+/**
+ * Composites the document for the stage into the picture kept on the card (with `region` only that rectangle;
+ * the rest stays as it was). False when the GPU cannot: the caller composes on the CPU.
+ */
+export function gpuComposeView(doc: PaintDoc, items: Layer[], ov?: Override, region?: Rect): boolean {
+  const w = doc.w,
+    h = doc.h;
+  if (!gpuUsable(w, h)) return false;
+  const g = gl!;
+  if (!gpuViewReady(w, h)) {
+    dropView();
+    viewT = target(w, h, false);
+    region = undefined;
+  }
+  // layer styles are made on the CPU from whole buffers, so with any of them everything is redone
+  const r = region && !doc.layers.some((l) => l.visible && l.fx && hasFx(l.fx)) ? clampRect(region, w, h) : null;
+  if (region && r && (r[2] <= 0 || r[3] <= 0)) return true;
+  try {
+    frame++;
+    const f16 = gpuState.float && w * h * 8 * 6 < 2.5e9;
+    const ctx: Ctx = { doc, ov, w, h, f16 };
+    if (r) {
+      g.enable(g.SCISSOR_TEST);
+      g.scissor(r[0], r[1], r[2], r[3]);
+    }
+    const acc: Acc = { t: target(w, h, f16) };
+    composeItems(ctx, acc, items);
+    if (r) g.scissor(r[0], h - r[1] - r[3], r[2], r[3]);
+    run(prog("present", PRESENT_FS), viewT!.fb, w, h, [["uSrc", acc.t.tex]], { uH: h, uDither: f16 ? 1 : 0 }, ["uH", "uDither"]);
+    release(acc.t);
+    trimTextures();
+    return true;
+  } catch (e) {
+    console.warn("GPU compositing failed, using the CPU", e);
+    gpuState.error = String(e);
+    gpuState.enabled = false;
+    dropView();
+    return false;
+  } finally {
+    if (r) g.disable(g.SCISSOR_TEST);
+  }
+}
+
+const STAGE_FS = `
+uniform sampler2D uSrc;
+uniform vec2 uDoc, uOrg;
+uniform float uK, uRot, uOutH;
+uniform int uNearest;
+vec2 toDoc(vec2 s) {
+  vec2 d = s - uOrg;
+  float c = cos(uRot), n = sin(uRot);
+  return vec2(c * d.x + n * d.y, -n * d.x + c * d.y) / uK;
+}
+vec4 at(vec2 d) {
+  if (d.x < 0.0 || d.y < 0.0 || d.x >= uDoc.x || d.y >= uDoc.y) return vec4(0.0);
+  return texture(uSrc, vec2(d.x / uDoc.x, 1.0 - d.y / uDoc.y));
+}
+void main() {
+  // device pixels, counted from the top left
+  vec2 s = vec2(gl_FragCoord.x, uOutH - gl_FragCoord.y);
+  if (uNearest == 1) {
+    vec2 d = floor(toDoc(s));
+    o = d.x < 0.0 || d.y < 0.0 || d.x >= uDoc.x || d.y >= uDoc.y ? vec4(0.0) : texelFetch(uSrc, ivec2(d.x, uDoc.y - 1.0 - d.y), 0);
+    return;
+  }
+  // zoomed out: several filtered taps over the screen pixel, so detail does not shimmer
+  int n = int(clamp(ceil(0.5 / uK), 1.0, 8.0));
+  vec4 sum = vec4(0.0);
+  for (int j = 0; j < n; j++)
+    for (int i = 0; i < n; i++) sum += at(toDoc(s + (vec2(i, j) + 0.5) / float(n) - 0.5));
+  o = sum / float(n * n);
+}`;
+/**
+ * Draws the picture kept on the card onto the GL canvas at screen size: `ox`, `oy` where the picture's corner lands
+ * and `k` screen pixels a picture pixel, all in device pixels, turned by `rot`. Returns the GL canvas (a drawImage
+ * source until the next GPU call), or null when there is no picture on the card.
+ */
+export function gpuStage(cw: number, ch: number, ox: number, oy: number, k: number, rot: number, nearest: boolean): HTMLCanvasElement | null {
+  if (!viewT || lost || !gl || cw <= 0 || ch <= 0) return null;
+  try {
+    const c = glc!;
+    if (c.width !== cw || c.height !== ch) {
+      c.width = cw;
+      c.height = ch;
+    }
+    run(prog("stage", STAGE_FS), null, cw, ch, [["uSrc", viewT.tex]], { uDoc: [viewT.w, viewT.h], uOrg: [ox, oy], uK: k, uRot: rot, uOutH: ch, uNearest: nearest ? 1 : 0 }, ["uNearest"]);
+    return c;
+  } catch (e) {
+    console.warn("GPU stage failed", e);
+    return null;
+  }
+}
+/** One rectangle of the picture kept on the card, as ImageData (`r` within the picture, whole pixels). */
+export function gpuReadView(r: Rect): ImageData | null {
+  if (!viewT || lost || !gl) return null;
+  return readRect(viewT.fb, viewT.h, r);
+}
+
 /** A rectangle cut to the picture, on whole pixels. */
 function clampRect(r: Rect, w: number, h: number): Rect {
   const x = Math.max(0, Math.floor(r[0])),
