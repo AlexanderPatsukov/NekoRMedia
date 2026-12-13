@@ -288,7 +288,8 @@ fn body(req: &tauri::ipc::Request) -> Result<Vec<u8>, String> {
 /// x-ml-prefer: "gpu" or "cpu".
 #[tauri::command]
 pub async fn ml_open(request: tauri::ipc::Request<'_>) -> Result<Opened, String> {
-    let gpu = header(&request, "x-ml-prefer") != Some("cpu");
+    // NV_ML_CPU=1 keeps every model on the CPU (to time the fallback on a machine with a graphics card)
+    let gpu = header(&request, "x-ml-prefer") != Some("cpu") && std::env::var_os("NV_ML_CPU").is_none();
     let by_path = header(&request, "x-ml-source") == Some("path");
     let b = body(&request)?;
     tauri::async_runtime::spawn_blocking(move || {
