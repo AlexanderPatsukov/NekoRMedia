@@ -10,7 +10,7 @@ import { drawLayer, type LayerFx } from "./layerfx";
 import type { TextData } from "./text";
 import { applyAdj, type Adj } from "./adjust";
 import { subsPath, type PathData, type SubPath, type VecShape } from "./paths";
-import { cssBlend, gpuAlphaTiles, gpuCompose, gpuReadPart, type ExtraBlend } from "./gpu";
+import { cssBlend, gpuCompose, gpuComposeView, gpuMaskBounds, gpuMaskOf, gpuNear, gpuReadPart, type ExtraBlend } from "./gpu";
 import { fxPatterns } from "./layerfx";
 import { addStops, type Grad } from "./gradient";
 
@@ -1229,6 +1229,14 @@ export class PaintDoc {
     g.restore();
   }
 
+  /**
+   * Composites the picture for the stage into the copy kept on the graphics card (with `region`, only that
+   * rectangle). False when the card cannot take it: then `compose` into a canvas instead.
+   */
+  composeView(override?: Override, region?: Rect): boolean {
+    return gpuComposeView(this, this.kids(undefined), override, region);
+  }
+
   // the CPU path (no WebGL2, or a picture too large for the card); blend modes the canvas lacks come out near
 
   private composeIn(g: CanvasRenderingContext2D, parent: string | undefined, ov: Override | undefined, depth: number) {
@@ -1491,10 +1499,11 @@ export function clipToSelection(doc: PaintDoc, c: HTMLCanvasElement) {
 /** Bounding box of the non-transparent pixels, or null. */
 export function maskBounds(m: HTMLCanvasElement): [number, number, number, number] | null {
   const { width: w, height: h } = m;
-  // a big canvas: the graphics card finds the 16×16 tiles in use, and only strips along their edge are read
-  if (w * h > 4e6) {
-    const tiles = gpuAlphaTiles(m);
-    if (tiles) return tileBounds(m, tiles.tw, tiles.th, tiles.on, 16);
+  // a big canvas, or any 16-bit one (reading its pixels back is slow): the graphics card scans it and sends back one
+  // byte a column and a row
+  if (w * h > (deepSet.has(m) ? 65536 : 4e6)) {
+    const b = gpuMaskBounds(m);
+    if (b !== undefined) return b;
   }
   const d = m.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data;
   let x0 = w,
@@ -1513,56 +1522,6 @@ export function maskBounds(m: HTMLCanvasElement): [number, number, number, numbe
     }
   }
   return x1 < 0 ? null : [x0, y0, x1 - x0 + 1, y1 - y0 + 1];
-}
-
-/** Exact bounds from the tiles in use: rows and columns are read in tile-wide strips from each side inward. */
-function tileBounds(m: HTMLCanvasElement, tw: number, th: number, on: Uint8Array, T: number): [number, number, number, number] | null {
-  const { width: w, height: h } = m;
-  let tx0 = tw,
-    ty0 = th,
-    tx1 = -1,
-    ty1 = -1;
-  for (let j = 0; j < th; j++)
-    for (let i = 0; i < tw; i++)
-      if (on[j * tw + i]) {
-        if (i < tx0) tx0 = i;
-        if (i > tx1) tx1 = i;
-        if (j < ty0) ty0 = j;
-        ty1 = j;
-      }
-  if (tx1 < 0) return null;
-  const g = m.getContext("2d", { willReadFrequently: true })!;
-  const X0 = tx0 * T,
-    X1 = Math.min(w, (tx1 + 1) * T);
-  // a strip's pixels: is any of them not transparent, in which row / column
-  const firstRow = (y0: number, n: number, down: boolean): number => {
-    const d = g.getImageData(X0, y0, X1 - X0, n).data;
-    const W = X1 - X0;
-    for (let k = 0; k < n; k++) {
-      const y = down ? k : n - 1 - k;
-      for (let x = 0; x < W; x++) if (d[(y * W + x) * 4 + 3] > 0) return y0 + y;
-    }
-    return -1;
-  };
-  let top = -1;
-  for (let j = ty0; j <= ty1 && top < 0; j++) top = firstRow(j * T, Math.min(T, h - j * T), true);
-  if (top < 0) return null;
-  let bottom = -1;
-  for (let j = ty1; j >= ty0 && bottom < 0; j--) bottom = firstRow(j * T, Math.min(T, h - j * T), false);
-  const H = bottom - top + 1;
-  const firstCol = (x0: number, n: number, right: boolean): number => {
-    const d = g.getImageData(x0, top, n, H).data;
-    for (let k = 0; k < n; k++) {
-      const x = right ? n - 1 - k : k;
-      for (let y = 0; y < H; y++) if (d[(y * n + x) * 4 + 3] > 0) return x0 + x;
-    }
-    return -1;
-  };
-  let left = -1;
-  for (let i = tx0; i <= tx1 && left < 0; i++) left = firstCol(i * T, Math.min(T, w - i * T), false);
-  let right = -1;
-  for (let i = tx1; i >= tx0 && right < 0; i--) right = firstCol(i * T, Math.min(T, w - i * T), true);
-  return [left, top, right - left + 1, H];
 }
 
 /** One-pixel outline of a mask (the editor draws it, in screen pixels, for selections that are not a simple shape). */
@@ -1593,10 +1552,15 @@ export function maskEdge(m: HTMLCanvasElement): HTMLCanvasElement {
  */
 export function floodMask(src: HTMLCanvasElement, x: number, y: number, tol: number, contiguous: boolean): HTMLCanvasElement {
   const { width: w, height: h } = src;
-  const out = canvas(w, h);
   x = Math.floor(x);
   y = Math.floor(y);
-  if (x < 0 || y < 0 || x >= w || y >= h) return out;
+  if (x < 0 || y < 0 || x >= w || y >= h) return canvas(w, h);
+  // a big or 16-bit picture: the graphics card compares the colours (and makes the mask), so no pixels are read back
+  if (w * h > 1e6 || deepSet.has(src)) {
+    const g = contiguous ? gpuFlood(src, x, y, tol) : gpuNear(src, x, y, tol, false);
+    if (g) return g;
+  }
+  const out = canvas(w, h);
   const d = new Uint32Array(src.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data.buffer);
   const seed = d[y * w + x];
   const sr = seed & 255,
@@ -1652,4 +1616,59 @@ export function floodMask(src: HTMLCanvasElement, x: number, y: number, tol: num
   }
   g.putImageData(img, 0, 0);
   return out;
+}
+
+/** Contiguous magic wand with the colour test on the graphics card: one bit a pixel comes back, the fill runs here. */
+function gpuFlood(src: HTMLCanvasElement, x: number, y: number, tol: number): HTMLCanvasElement | null {
+  const { width: w, height: h } = src;
+  const nb = gpuNear(src, x, y, tol, true);
+  if (!nb) return null;
+  const { bits, rowBytes } = nb;
+  const near = (px: number, py: number) => (bits[py * rowBytes + (px >> 3)] >> (px & 7)) & 1;
+  const m = new Uint8Array(w * h);
+  // scanlines, as floodMask
+  const stack = [x, y];
+  while (stack.length) {
+    const py = stack.pop()!;
+    let px = stack.pop()!;
+    let i = py * w + px;
+    while (px >= 0 && !m[i] && near(px, py)) {
+      px--;
+      i--;
+    }
+    px++;
+    i++;
+    let up = false,
+      down = false;
+    while (px < w && !m[i] && near(px, py)) {
+      m[i] = 1;
+      if (py > 0) {
+        if (!m[i - w] && near(px, py - 1)) {
+          if (!up) {
+            stack.push(px, py - 1);
+            up = true;
+          }
+        } else up = false;
+      }
+      if (py < h - 1) {
+        if (!m[i + w] && near(px, py + 1)) {
+          if (!down) {
+            stack.push(px, py + 1);
+            down = true;
+          }
+        } else down = false;
+      }
+      px++;
+      i++;
+    }
+  }
+  const out = gpuMaskOf(m, w, h);
+  if (out) return out;
+  const c = canvas(w, h);
+  const g = ctx2d(c);
+  const img = g.createImageData(w, h);
+  const o = new Uint32Array(img.data.buffer);
+  for (let k = 0; k < m.length; k++) if (m[k]) o[k] = 0xff000000;
+  g.putImageData(img, 0, 0);
+  return c;
 }
