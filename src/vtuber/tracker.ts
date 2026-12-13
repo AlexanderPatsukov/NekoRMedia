@@ -4,9 +4,10 @@
 import type { FaceLandmarker, HandLandmarker, PoseLandmarker } from "@mediapipe/tasks-vision";
 import wasmLoaderPath from "@mediapipe/tasks-vision/vision_wasm_internal.js?url";
 import wasmBinaryPath from "@mediapipe/tasks-vision/vision_wasm_internal.wasm?url";
-// the hands worker is a module worker: it takes the ES-module build of the same WebAssembly
+// the hands worker is a module worker: it takes the ES-module loader, with the same WebAssembly. MediaPipe ships a
+// second copy of it for that loader (14 MB), the same code with only two build paths in its data different, so the
+// app carries one
 import wasmModuleLoader from "@mediapipe/tasks-vision/vision_wasm_module_internal.js?url";
-import wasmModuleBinary from "@mediapipe/tasks-vision/vision_wasm_module_internal.wasm?url";
 import { api, fileUrl, isTauri, onEvent } from "../backend";
 import { status } from "../dialogs";
 import { t } from "../i18n";
@@ -17,7 +18,7 @@ import { handsOf, lms, poseOf, type FromWorker, type ToWorker } from "./mpres";
 import type { FaceRaw, HandRaw, Lm, PoseRaw, TrackFrame } from "./solve";
 import { handBox } from "./solve";
 import { bodyFromFace, fromCut, nextCut, wholeModel, wholeToPose, type Cut, type WholeModel } from "./wholebody";
-import type { FromBody, ToBody } from "./bodyworker";
+import { BodyNet, type FromBody, type ToBody } from "./bodyworker";
 
 const BASE = "https://storage.googleapis.com/mediapipe-models/";
 export interface ModelFile {
@@ -205,7 +206,7 @@ export class Tracker {
   /** the body's model in use ("lite", "full" or a whole-body model's key), once loaded */
   poseModel = "";
   /** the whole-body model's worker (null: MediaPipe's body, in the hands worker) */
-  private body: Worker | null = null;
+  private body: BodyNet | null = null;
   private bodyBusy = false;
   private bodyAt = 0;
   private bodyModelOn: WholeModel | null = null;
@@ -254,8 +255,9 @@ export class Tracker {
       // a whole-body model in its own worker; MediaPipe's body stays loaded, for when that fails
       if (whole) {
         try {
-          const wasm = (await import("onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url")).default;
-          await this.startBody(whole, await modelBytes(whole), wasm);
+          // natively, in the app (the browser build has no app to run it in: MediaPipe's body then)
+          if (!isTauri()) throw new Error(`${whole.key}: needs the app`);
+          await this.startBody(whole, modelPath(whole.file)!);
           this.poseModel = whole.key;
         } catch (e) {
           this.onError(e);
@@ -427,15 +429,15 @@ export class Tracker {
       const abs = (u: string) => new URL(u, location.href).href;
       const hand = this.bytes!.hand.slice().buffer,
         pose = this.bytes!.pose.slice().buffer;
-      const msg: ToWorker = { type: "init", hand, pose, loader: abs(wasmModuleLoader), binary: abs(wasmModuleBinary) };
+      const msg: ToWorker = { type: "init", hand, pose, loader: abs(wasmModuleLoader), binary: abs(wasmBinaryPath) };
       w.postMessage(msg, [hand, pose]);
     });
   }
 
   /** Starts the whole-body model's worker; throws if it cannot (then MediaPipe's body is used). */
-  private startBody(m: WholeModel, bytes: Uint8Array, wasm: string): Promise<void> {
+  private startBody(m: WholeModel, path: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const w = new Worker(new URL("./bodyworker.ts", import.meta.url), { type: "module" });
+      const w = new BodyNet();
       let settled = false;
       const fail = (why: string) => {
         if (!settled) {
@@ -450,7 +452,7 @@ export class Tracker {
         clearTimeout(timer);
         fail(e.message || "worker error");
       };
-      w.onmessage = (ev: MessageEvent<FromBody>) => {
+      w.onmessage = (ev: { data: FromBody }) => {
         const r = ev.data;
         if (r.type === "ready") {
           clearTimeout(timer);
@@ -474,9 +476,7 @@ export class Tracker {
           this.lastPose = wholeToPose(this.bodyPts, vw / vh);
         }
       };
-      const model = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-      const msg: ToBody = { type: "init", model, kind: m.kind, w: m.w, h: m.h, wasm: new URL(wasm, location.href).href };
-      w.postMessage(msg, [model]);
+      w.postMessage({ type: "init", path, kind: m.kind, w: m.w, h: m.h } satisfies ToBody);
     });
   }
 
@@ -525,8 +525,7 @@ export class Tracker {
           return;
         }
         this.sentCut = cut;
-        const msg: ToBody = { type: "frame", bitmap, ts };
-        w.postMessage(msg, [bitmap]);
+        w.postMessage({ type: "frame", bitmap, ts } satisfies ToBody);
       },
       () => (this.bodyBusy = false),
     );

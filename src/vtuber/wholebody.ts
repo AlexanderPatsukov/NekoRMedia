@@ -1,4 +1,4 @@
-// The body from a whole-body keypoint model (RTMW, ViTPose: COCO-WholeBody's 133 points, run with onnxruntime-web)
+// The body from a whole-body keypoint model (RTMW, ViTPose: COCO-WholeBody's 133 points, run natively by the app)
 // as MediaPipe's 33-point body, so the solver takes it as it is. These models see the picture only (2D): the depth
 // MediaPipe guesses is made here from each bone's length (a bone that looks short points at the camera). No DOM:
 // the body worker and the tests use it.
