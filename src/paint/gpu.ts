@@ -730,49 +730,177 @@ function readBack(t: Tgt): HTMLCanvasElement {
   return out;
 }
 
-/** Max alpha over T×T tiles (T ≤ 16), as 0 / 255 for each tile. */
-const TILES_FS = `
+/** For each column (`uAxis` 0) or row (1): whether any pixel in it is not transparent, as an 8-bit read would see it. */
+const EDGES_FS = `
 uniform sampler2D uSrc;
 uniform ivec2 uSize;
-uniform int uT;
+uniform int uAxis;
 void main() {
-  ivec2 b = ivec2(gl_FragCoord.xy) * uT;
+  int i = int(gl_FragCoord.x);
   float m = 0.0;
-  for (int y = 0; y < 16; y++) {
-    int yy = b.y + y;
-    if (y >= uT || yy >= uSize.y) break;
-    for (int x = 0; x < 16; x++) {
-      int xx = b.x + x;
-      if (x >= uT || xx >= uSize.x) break;
-      m = max(m, texelFetch(uSrc, ivec2(xx, yy), 0).a);
-    }
-  }
-  o = vec4(m > 0.0 ? 1.0 : 0.0);
+  if (uAxis == 0)
+    for (int y = 0; y < uSize.y; y++) m = max(m, texelFetch(uSrc, ivec2(i, y), 0).a);
+  else
+    for (int x = 0; x < uSize.x; x++) m = max(m, texelFetch(uSrc, ivec2(x, i), 0).a);
+  o = vec4(m * 255.0 >= 0.5 ? 1.0 : 0.0);
 }`;
 /**
- * Which `T`×`T` tiles of a canvas hold any pixel that is not fully transparent (1 byte a tile, rows top first), worked
- * out on the graphics card; null without one. Finding a big layer's bounds this way reads a tiny picture back
- * instead of all its pixels.
+ * The box around a canvas's pixels that are not fully transparent, worked out on the graphics card: only one byte a
+ * column and a row comes back, never the pixels (reading a part of a 16-bit canvas back is slow). null: nothing
+ * there; undefined: no graphics card.
  */
-export function gpuAlphaTiles(c: HTMLCanvasElement, T = 16): { tw: number; th: number; on: Uint8Array } | null {
+export function gpuMaskBounds(c: HTMLCanvasElement): Rect | null | undefined {
   const { width: w, height: h } = c;
+  if (!gpuUsable(w, h)) return undefined;
+  try {
+    const g = gl!;
+    const had = texCache.has(c);
+    const tex = texOf(c).tex;
+    const line = (axis: number, n: number) => {
+      const t = target(n, 1, false, false);
+      run(prog("edges", EDGES_FS), t.fb, n, 1, [["uSrc", tex]], { uSize: [w, h], uAxis: axis }, ["uSize", "uAxis"]);
+      const px = new Uint8Array(n * 4);
+      g.readPixels(0, 0, n, 1, g.RGBA, g.UNSIGNED_BYTE, px);
+      release(t);
+      return px;
+    };
+    const cols = line(0, w),
+      rows = line(1, h);
+    if (!had) dropTex(c);
+    const first = (px: Uint8Array, n: number) => {
+      for (let i = 0; i < n; i++) if (px[i * 4 + 3] > 127) return i;
+      return -1;
+    };
+    const last = (px: Uint8Array, n: number) => {
+      for (let i = n - 1; i >= 0; i--) if (px[i * 4 + 3] > 127) return i;
+      return -1;
+    };
+    const x0 = first(cols, w),
+      y0 = first(rows, h);
+    if (x0 < 0 || y0 < 0) return null;
+    return [x0, y0, last(cols, w) - x0 + 1, last(rows, h) - y0 + 1];
+  } catch (e) {
+    console.warn("GPU bounds failed", e);
+    return undefined;
+  }
+}
+/** Forgets a one-off canvas's texture. */
+function dropTex(c: HTMLCanvasElement) {
+  const e = texCache.get(c);
+  if (!e) return;
+  gl!.deleteTexture(e.tex);
+  texCache.delete(c);
+}
+
+/**
+ * Magic wand / fill: which pixels are within `uTol` (each channel, 0..255, as getImageData reads it) of the seed
+ * pixel. `uBits` 1: 32 pixels a texel, one bit each (the CPU then follows the connected ones); 0: a mask (black, opaque
+ * where near).
+ */
+const NEAR_FS = `
+uniform sampler2D uSrc;
+uniform ivec2 uSize, uSeed;
+uniform float uTol;
+uniform int uBits;
+vec4 eight(vec4 c) {
+  vec3 s = c.a > 0.0 ? clamp(c.rgb / c.a, 0.0, 1.0) : vec3(0.0);
+  return floor(vec4(s, c.a) * 255.0 + 0.5);
+}
+bool near(vec4 a, vec4 b) { return all(lessThanEqual(abs(a - b), vec4(uTol))); }
+void main() {
+  vec4 seed = eight(texelFetch(uSrc, uSeed, 0));
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  if (uBits == 0) {
+    o = near(eight(texelFetch(uSrc, p, 0)), seed) ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0);
+    return;
+  }
+  vec4 v = vec4(0.0);
+  for (int c = 0; c < 4; c++) {
+    int b = 0;
+    for (int k = 0; k < 8; k++) {
+      int x = p.x * 32 + c * 8 + k;
+      if (x < uSize.x && near(eight(texelFetch(uSrc, ivec2(x, p.y), 0)), seed)) b |= 1 << k;
+    }
+    v[c] = float(b) / 255.0;
+  }
+  o = v;
+}`;
+/** A target drawn onto a new canvas (the document's depth), through the GL canvas. */
+function toCanvas(t: Tgt): HTMLCanvasElement {
+  present(t, false);
+  const out = canvas(t.w, t.h);
+  const x = ctx2d(out);
+  x.globalCompositeOperation = "copy";
+  x.drawImage(glc!, 0, 0);
+  x.globalCompositeOperation = "source-over";
+  return out;
+}
+/**
+ * The pixels of `src` near the colour at (x, y). With `bits` the answer is one bit a pixel (row `y` starts at byte
+ * `y * rowBytes`, pixel `x` is bit `x & 7` of byte `x >> 3`), for the CPU to follow the connected ones; without, the
+ * finished mask canvas. null without a graphics card.
+ */
+export function gpuNear(src: HTMLCanvasElement, x: number, y: number, tol: number, bits: true): { bits: Uint8Array; rowBytes: number } | null;
+export function gpuNear(src: HTMLCanvasElement, x: number, y: number, tol: number, bits: false): HTMLCanvasElement | null;
+export function gpuNear(src: HTMLCanvasElement, x: number, y: number, tol: number, bits: boolean): { bits: Uint8Array; rowBytes: number } | HTMLCanvasElement | null {
+  const { width: w, height: h } = src;
   if (!gpuUsable(w, h)) return null;
   try {
     const g = gl!;
-    const tw = Math.ceil(w / T),
-      th = Math.ceil(h / T);
-    const t = target(tw, th, false);
-    run(prog("tiles", TILES_FS), t.fb, tw, th, [["uSrc", texOf(c).tex]], { uSize: [w, h], uT: T }, ["uSize", "uT"]);
-    const px = new Uint8Array(tw * th * 4);
-    g.bindFramebuffer(g.FRAMEBUFFER, t.fb);
-    g.readPixels(0, 0, tw, th, g.RGBA, g.UNSIGNED_BYTE, px);
-    release(t);
-    const on = new Uint8Array(tw * th);
-    for (let i = 0; i < on.length; i++) on[i] = px[i * 4 + 3] > 127 ? 1 : 0;
-    return { tw, th, on };
+    const had = texCache.has(src);
+    const tex = texOf(src).tex;
+    const tw = bits ? Math.ceil(w / 32) : w;
+    const t = target(tw, h, false, false);
+    let out: { bits: Uint8Array; rowBytes: number } | HTMLCanvasElement;
+    try {
+      run(prog("near", NEAR_FS), t.fb, tw, h, [["uSrc", tex]], { uSize: [w, h], uSeed: [x, y], uTol: tol, uBits: bits ? 1 : 0 }, ["uSize", "uSeed", "uBits"]);
+      if (bits) {
+        const px = new Uint8Array(tw * h * 4);
+        g.readPixels(0, 0, tw, h, g.RGBA, g.UNSIGNED_BYTE, px);
+        out = { bits: px, rowBytes: tw * 4 };
+      } else out = toCanvas(t);
+    } finally {
+      release(t);
+    }
+    if (!had) dropTex(src);
+    return out;
   } catch (e) {
-    console.warn("GPU tiles failed", e);
+    console.warn("GPU magic wand failed", e);
     return null;
+  }
+}
+
+const MASK_FS = `
+uniform sampler2D uM;
+void main() { o = texelFetch(uM, ivec2(gl_FragCoord.xy), 0).r > 0.0 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0); }`;
+/** A mask canvas (black, opaque where `m` is not 0; one byte a pixel, rows top first) made on the graphics card; null without one. */
+export function gpuMaskOf(m: Uint8Array, w: number, h: number): HTMLCanvasElement | null {
+  if (!gpuUsable(w, h)) return null;
+  const g = gl!;
+  let tex: WebGLTexture | null = null;
+  try {
+    tex = g.createTexture()!;
+    g.bindTexture(g.TEXTURE_2D, tex);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.NEAREST);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.NEAREST);
+    g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+    g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    g.pixelStorei(g.UNPACK_ALIGNMENT, 1);
+    g.texImage2D(g.TEXTURE_2D, 0, g.R8, w, h, 0, g.RED, g.UNSIGNED_BYTE, m);
+    g.pixelStorei(g.UNPACK_ALIGNMENT, 4);
+    const t = target(w, h, false, false);
+    try {
+      run(prog("maskOf", MASK_FS), t.fb, w, h, [["uM", tex]], {});
+      return toCanvas(t);
+    } finally {
+      release(t);
+    }
+  } catch (e) {
+    console.warn("GPU mask failed", e);
+    g.pixelStorei(g.UNPACK_ALIGNMENT, 4);
+    return null;
+  } finally {
+    if (tex) g.deleteTexture(tex);
   }
 }
 

@@ -2,7 +2,7 @@
 // precision through filters and corrections, and a few pixel routines checked against plain versions. They run in a
 // browser (canvases, WebGL): `npm run test:paint` opens this page in headless Chrome; in a dev server it is
 // /tests/paint/index.html.
-import { PaintDoc, canvas, cloneCanvas, ctx2d, historyLimits, isDeep, maskBounds, readPx, scratch, setDeep, writePx, type Px, type Override, type Rect } from "../../src/paint/doc";
+import { PaintDoc, canvas, cloneCanvas, ctx2d, floodMask, historyLimits, isDeep, maskBounds, readPx, scratch, setDeep, writePx, type Px, type Override, type Rect } from "../../src/paint/doc";
 import { decodePng16, encodePng16 } from "../../src/paint/png16";
 import { readTiff, writeTiff } from "../../src/paint/tiff";
 import { readPsd, writePsd } from "../../src/paint/psd";
@@ -530,10 +530,77 @@ test("layer bounds (graphics card) match a full scan", () => {
     ["shapes", (g) => ((g.fillStyle = "#f00"), g.fillRect(13, 2201, 40, 40), g.fillRect(2333, 17, 5, 9))],
     ["edge to edge", (g) => ((g.fillStyle = "#0f0"), g.fillRect(0, 0, 2500, 2100))],
   ];
-  for (const [name, draw] of cases) {
-    const c = canvas(2500, 2100, false);
-    draw(ctx2d(c));
-    ok(JSON.stringify(maskBounds(c)) === JSON.stringify(exact(c)), `${name}: ${JSON.stringify(maskBounds(c))} vs ${JSON.stringify(exact(c))}`);
+  // 16-bit canvases too: their bounds are always found on the graphics card
+  for (const deep of [false, true])
+    for (const [name, draw] of cases) {
+      const c = canvas(2500, 2100, deep);
+      draw(ctx2d(c));
+      ok(JSON.stringify(maskBounds(c)) === JSON.stringify(exact(c)), `${name}${deep ? " (16-bit)" : ""}: ${JSON.stringify(maskBounds(c))} vs ${JSON.stringify(exact(c))}`);
+    }
+});
+
+test("magic wand (graphics card) matches a plain flood fill, 8-bit and 16-bit", () => {
+  setDeep(false);
+  const w = 1100,
+    h = 1000;
+  const c = canvas(w, h, false);
+  const g = ctx2d(c);
+  g.fillStyle = "#3a6ea5";
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = "rgba(200,40,40,0.5)";
+  g.fillRect(100, 100, 600, 400);
+  // close to the background colour, cut off from it by a dark line
+  g.fillStyle = "#000";
+  g.fillRect(0, 550, w, 3);
+  g.fillStyle = "#3d72a8";
+  g.fillRect(300, 600, 500, 300);
+  g.clearRect(900, 50, 150, 150);
+  // a noisy band, where the tolerance decides
+  const band = readPx(c, 0, 800, 200, 200);
+  let seed = 9;
+  for (let i = 0; i < band.length; i++) band[i] = (i & 3) === 3 ? 255 : 100 + ((seed = (seed * 1103515245 + 12345) >>> 0) >>> 26);
+  writePx(c, band, 200, 200, 0, 800);
+  const px = readPx(c);
+  const plain = (x: number, y: number, tol: number, contiguous: boolean) => {
+    const s = (y * w + x) * 4;
+    const near = (i: number) => Math.abs(px[i * 4] - px[s]) <= tol && Math.abs(px[i * 4 + 1] - px[s + 1]) <= tol && Math.abs(px[i * 4 + 2] - px[s + 2]) <= tol && Math.abs(px[i * 4 + 3] - px[s + 3]) <= tol;
+    const m = new Uint8Array(w * h);
+    if (!contiguous) {
+      for (let i = 0; i < m.length; i++) m[i] = near(i) ? 1 : 0;
+      return m;
+    }
+    const stack = [y * w + x];
+    m[y * w + x] = 1;
+    while (stack.length) {
+      const i = stack.pop()!;
+      const ix = i % w;
+      for (const j of [ix > 0 ? i - 1 : -1, ix < w - 1 ? i + 1 : -1, i - w, i + w])
+        if (j >= 0 && j < m.length && !m[j] && near(j)) {
+          m[j] = 1;
+          stack.push(j);
+        }
+    }
+    return m;
+  };
+  const cases: [number, number, number, boolean][] = [
+    [50, 50, 2, true],
+    [50, 50, 4, true],
+    [50, 50, 4, false],
+    [400, 300, 0, true],
+    [950, 100, 0, true],
+    [100, 900, 20, true],
+    [100, 900, 20, false],
+  ];
+  for (const deep of [false, true]) {
+    const src = deep ? canvas(w, h, true) : c;
+    if (deep) ctx2d(src).drawImage(c, 0, 0);
+    for (const [x, y, tol, contiguous] of cases) {
+      const got = readPx(floodMask(src, x, y, tol, contiguous));
+      const want = plain(x, y, tol, contiguous);
+      let bad = 0;
+      for (let i = 0; i < want.length; i++) if ((got[i * 4 + 3] > 127 ? 1 : 0) !== want[i]) bad++;
+      ok(bad === 0, `${deep ? "16-bit" : "8-bit"} wand at ${x}, ${y}, tolerance ${tol}${contiguous ? "" : ", not contiguous"}: ${bad} pixels differ`);
+    }
   }
 });
 
