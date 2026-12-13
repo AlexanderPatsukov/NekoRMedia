@@ -7,7 +7,11 @@
     ],
     "resources": {
       "binaries/ffmpeg-LICENSE.txt": "ffmpeg-LICENSE.txt",
-      "binaries/nv_micfx.dll": "nv_micfx.dll"
+      "binaries/nv_micfx.dll": "nv_micfx.dll",
+      "binaries/onnxruntime.dll": "onnxruntime.dll",
+      "binaries/DirectML.dll": "DirectML.dll",
+      "binaries/onnxruntime-LICENSE.txt": "onnxruntime-LICENSE.txt",
+      "binaries/DirectML-LICENSE.txt": "DirectML-LICENSE.txt"
     }
   }
 }
