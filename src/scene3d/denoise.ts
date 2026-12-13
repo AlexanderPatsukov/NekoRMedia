@@ -1,11 +1,10 @@
 // The path tracer's AI denoiser: Intel Open Image Denoise's network (the "rt" U-Net for HDR colour with albedo and
-// normal, Apache-2.0) run in the WebView with onnxruntime-web: WebGPU when there is one, WebAssembly otherwise. The
+// normal, Apache-2.0) run natively (ml.ts: DirectML on the graphics card, else all CPU cores). The
 // weights come as OIDN ships them (a .tza tensor archive, downloaded once); the network is put together here as an
 // ONNX graph over them. The picture goes through in tiles that overlap by the network's reach, prepared as OIDN
 // prepares it: the colour scaled by an automatic exposure and put through its perceptual curve, the albedo as it
 // is, the normals from -1…1 to 0…1.
-type Ort = typeof import("onnxruntime-web");
-type Session = import("onnxruntime-web").InferenceSession;
+import { NativeModel } from "../ml";
 
 // ------------------------------------------------------------ the weights
 
@@ -239,44 +238,37 @@ export interface DenoiseInput {
 const TILE_MAX = 576;
 const REACH = 96;
 
-let ortP: Promise<Ort> | null = null;
-async function loadOrt(): Promise<Ort> {
-  ortP ??= (async () => {
-    const [ort, wasm] = await Promise.all([import("onnxruntime-web"), import("onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url")]);
-    ort.env.wasm.numThreads = 1;
-    ort.env.wasm.wasmPaths = { wasm: wasm.default };
-    ort.env.logLevel = "error";
-    return ort;
-  })();
-  return ortP;
+/** What runs the network: the app (NativeModel), or the tests' own U-Net worked out by hand. */
+export interface NetRunner {
+  /** "DirectML", "CoreML", "CPU", or the tests' name */
+  readonly backend: string;
+  /** the network's one output for an input of `dims` ([1, 9, H, W]) */
+  run(input: Float32Array, dims: number[]): Promise<Float32Array>;
+  release(): void;
 }
 
 export class Denoiser {
-  private constructor(
-    private ort: Ort,
-    private session: Session,
-    /** "webgpu" or "wasm" */
-    readonly backend: string,
-  ) {}
+  constructor(private net: NetRunner) {}
+
+  /** "DirectML", "CoreML" or "CPU" (a graphics driver error moves it to the CPU) */
+  get backend(): string {
+    return this.net.backend;
+  }
 
   /** The network from OIDN's weights (bytes of a .tza); on the graphics card when it can be. */
-  static async create(tza: Uint8Array, prefer: "webgpu" | "wasm" = "webgpu"): Promise<Denoiser> {
-    const ort = await loadOrt();
-    const model = unetOnnx(parseTza(tza));
-    const eps = prefer === "webgpu" && typeof navigator !== "undefined" && "gpu" in navigator ? ["webgpu", "wasm"] : ["wasm"];
-    let err: unknown;
-    for (const ep of eps)
-      try {
-        const s = await ort.InferenceSession.create(model, { executionProviders: [ep], graphOptimizationLevel: "all" });
-        return new Denoiser(ort, s, ep);
-      } catch (e) {
-        err = e;
-      }
-    throw err instanceof Error ? err : new Error(String(err));
+  static async create(tza: Uint8Array, prefer: "gpu" | "cpu" = "gpu"): Promise<Denoiser> {
+    const m = await NativeModel.open({ bytes: unetOnnx(parseTza(tza)) }, prefer);
+    return new Denoiser({
+      get backend() {
+        return m.backend;
+      },
+      run: async (input, dims) => (await m.run(input, dims))[0].data,
+      release: () => m.close(),
+    });
   }
 
   release() {
-    void this.session.release().catch(() => {});
+    this.net.release();
   }
 
   /**
@@ -324,8 +316,7 @@ export class Denoiser {
             }
           }
         }
-        const res = await this.session.run({ input: new this.ort.Tensor("float32", buf, [1, IN_CH, TH, TW]) });
-        const r = res.output.data as Float32Array;
+        const r = await this.net.run(buf, [1, IN_CH, TH, TW]);
         for (let y = ty.a; y < ty.b; y++)
           for (let x = tx.a; x < tx.b; x++) {
             const q = (y - ty.s) * TW + (x - tx.s),
@@ -335,7 +326,6 @@ export class Denoiser {
               out[k + c] = v > 0 ? Math.max(0, puI(v / PU_NORM)) / exposure : 0;
             }
           }
-        res.output.dispose?.();
         o.step?.(++done / total);
       }
     return out;
@@ -361,11 +351,14 @@ export async function sha256(b: Uint8Array): Promise<string> {
 // ------------------------------------------------------------ one for the renders
 
 let source: () => Promise<Uint8Array | null> = async () => null;
+let make: (tza: Uint8Array) => Promise<Denoiser> = (tza) => Denoiser.create(tza);
 let shared: Promise<Denoiser | null> | null = null;
 
-/** Where the renders get the weights from (the app: the models folder; tests: their own copy). */
-export function setWeightsSource(f: () => Promise<Uint8Array | null>) {
+/** Where the renders get the weights from (the app: the models folder; tests: their own copy), and, for the tests
+ * (no app to run the network), what makes the denoiser from them. */
+export function setWeightsSource(f: () => Promise<Uint8Array | null>, maker?: (tza: Uint8Array) => Promise<Denoiser>) {
   source = f;
+  if (maker) make = maker;
   shared?.then((d) => d?.release());
   shared = null;
 }
@@ -375,7 +368,7 @@ export function sharedDenoiser(): Promise<Denoiser | null> {
   shared ??= (async () => {
     const b = await source();
     if (!b || (await sha256(b)) !== OIDN_WEIGHTS.sha256) return null;
-    return Denoiser.create(b);
+    return make(b);
   })()
     .catch(() => null)
     .then((d) => {

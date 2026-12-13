@@ -17,6 +17,7 @@ mod files;
 mod fonts;
 mod media;
 mod micfx;
+mod ml;
 mod model;
 mod raw;
 mod vdec;
@@ -898,6 +899,9 @@ pub fn run() {
             clipboard_seq,
             clipboard_write_image,
             clipboard_write_files,
+            ml::ml_open,
+            ml::ml_run,
+            ml::ml_close,
             write_text_file,
             read_text_file,
             list_files,

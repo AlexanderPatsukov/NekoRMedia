@@ -1,5 +1,5 @@
 // Background removal for thumbnail layers ("cut out the subject"). Runs the IS-Net general-use segmentation model
-// (DIS, Apache-2.0) locally with onnxruntime-web: WebGPU when the WebView has it, WebAssembly otherwise. The model
+// (DIS, Apache-2.0) locally and natively (ml.ts: DirectML on the graphics card, else all CPU cores). The model
 // (~170 MB) is downloaded once on first use into the app's data folder; nothing leaves the PC.
 // The result is a PNG with alpha (optionally with a sticker-style outline) that replaces the layer's media, so the
 // layer keeps its position, scale and effects.
@@ -7,6 +7,7 @@ import { api, fileUrl, onEvent } from "./backend";
 import { status } from "./dialogs";
 import { t } from "./i18n";
 import { importPaths, rt } from "./media";
+import { NativeModel } from "./ml";
 import type { Clip } from "./model";
 import { sourceTime } from "./player";
 import { S, edit, emit, selectClip } from "./store";
@@ -18,9 +19,6 @@ export const MODEL = {
   size: 178648008,
   input: 1024,
 };
-
-type Ort = typeof import("onnxruntime-web");
-type Session = import("onnxruntime-web").InferenceSession;
 
 function modelsDir(): string | null {
   return status?.dataDir ? `${status.dataDir}\\models` : null;
@@ -93,42 +91,20 @@ function downloadDialog(): Promise<boolean> {
 
 // ------------------------------------------------------------ inference
 
-let ortP: Promise<Ort> | null = null;
-let session: Session | null = null;
-let sessionEp = "";
+let model: Promise<NativeModel> | null = null;
 
-async function loadOrt(): Promise<Ort> {
-  ortP ??= (async () => {
-    const [ort, wasm] = await Promise.all([import("onnxruntime-web"), import("onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url")]);
-    // the WebView is not cross-origin isolated, so WebAssembly runs single-threaded; WebGPU does the heavy lifting
-    ort.env.wasm.numThreads = 1;
-    ort.env.wasm.wasmPaths = { wasm: wasm.default };
-    ort.env.logLevel = "error";
-    return ort;
-  })();
-  return ortP;
+/** The network, opened once (the app reads the 170 MB file itself; nothing crosses into the WebView). */
+function getModel(): Promise<NativeModel> {
+  model ??= NativeModel.open({ path: modelPath()! }).catch((e) => {
+    model = null;
+    throw e;
+  });
+  return model;
 }
 
-async function getSession(forceWasm = false): Promise<Session> {
-  if (session && (!forceWasm || sessionEp === "wasm")) return session;
-  const ort = await loadOrt();
-  const bytes = new Uint8Array(await (await fetch(fileUrl(modelPath()!))).arrayBuffer());
-  const eps = !forceWasm && "gpu" in navigator ? ["webgpu", "wasm"] : ["wasm"];
-  session?.release().catch(() => {});
-  session = null;
-  for (const ep of eps) {
-    try {
-      session = await ort.InferenceSession.create(bytes, { executionProviders: [ep], graphOptimizationLevel: "all" });
-      sessionEp = ep;
-      break;
-    } catch (e) {
-      if (ep === eps[eps.length - 1]) throw e;
-    }
-  }
-  return session!;
-}
-
-export const backendName = () => sessionEp;
+/** "DirectML", "CoreML" or "CPU", once the model is open */
+let backend = "";
+export const backendName = () => backend;
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((res, rej) => {
@@ -154,18 +130,11 @@ async function predict(img: CanvasImageSource): Promise<Float32Array> {
     input[plane + i] = px[i * 4 + 1] / 255 - 0.5;
     input[2 * plane + i] = px[i * 4 + 2] / 255 - 0.5;
   }
-  const ort = await loadOrt();
-  const run = async (s: Session) => {
-    const out = await s.run({ [s.inputNames[0]]: new ort.Tensor("float32", input, [1, 3, N, N]) });
-    return out[s.outputNames[0]].getData() as Promise<Float32Array>;
-  };
-  let pred: Float32Array;
-  try {
-    pred = await run(await getSession());
-  } catch (e) {
-    if (sessionEp !== "webgpu") throw e;
-    pred = await run(await getSession(true)); // a GPU driver hiccup: retry on the CPU
-  }
+  const net = await getModel();
+  // a graphics driver error moves the model to the CPU in the app; the run is retried there
+  const [out] = await net.run(input, [1, 3, N, N]);
+  backend = net.backend;
+  const pred = out.data;
   let lo = Infinity,
     hi = -Infinity;
   for (let i = 0; i < plane; i++) {
@@ -286,7 +255,7 @@ export async function cutOutDialog(c: Clip | undefined = S.project.clips.find((x
     img = await layerImage(c);
     const t0 = performance.now();
     mask = await predict(img);
-    info.textContent = t("cut.done", { s: ((performance.now() - t0) / 1000).toFixed(1), ep: sessionEp === "webgpu" ? "GPU" : "CPU" });
+    info.textContent = t("cut.done", { s: ((performance.now() - t0) / 1000).toFixed(1), ep: backend === "CPU" ? "CPU" : "GPU" });
     redraw();
     apply.disabled = false;
   } catch (e) {
