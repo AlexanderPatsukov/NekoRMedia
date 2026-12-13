@@ -6,6 +6,10 @@
 //! A run starts a moment before the wanted time (ffmpeg's exact seek then decodes up to it) and keeps a few frames
 //! ahead of the playhead; showinfo reports every frame's timestamp on stderr, in the order the pictures arrive on
 //! stdout. A request for a time outside what the run holds (a jump, a step back past the kept frames) starts a new run.
+//!
+//! Frames leave as NV12 (a plane of luma, then one of interleaved Cb Cr at half size, limited range): 3 MB a 1080p
+//! frame against 8 MB of RGBA, and no YUV-to-RGB pass on the processor. The monitor's shader turns them into RGB with
+//! the matrix the answer names. With RGBA, three 1080p60 layers came late on 29% of screen frames.
 
 use crate::ffmpeg;
 use std::collections::{HashMap, VecDeque};
@@ -99,7 +103,8 @@ struct Session {
     origin: f64,
     /// the stream's length (0: unknown): a time past the end shows the last frame
     duration: f64,
-    matrix: &'static str,
+    /// the YUV matrix the monitor reads the frames with: see `matrix_code`
+    matrix: u32,
     /// the ffmpeg here takes -fps_mode (5.1 and later); older ones take -vsync
     fps_mode: bool,
     /// decode on the graphics card: only pictures over 1080p, where the processor would fall behind; for the rest,
@@ -124,6 +129,22 @@ fn timing(path: &str) -> (f64, f64) {
             .unwrap_or(0.0)
     };
     (get("start_time="), get("duration="))
+}
+
+/// The YUV matrix of a stream's `color_space` tag, as the monitor's shader takes it: 0 BT.601, 1 BT.709, 2 BT.2020.
+/// An untagged stream is read as players and the export read it (`ffmpeg::matrix_for`): BT.709 from 720 lines up.
+pub fn matrix_code(tag: &str, height: u32) -> u32 {
+    match tag.split(',').next().unwrap_or("").trim() {
+        "smpte170m" | "bt470bg" | "fcc" => 0,
+        "bt2020nc" | "bt2020c" => 2,
+        "" | "unknown" | "reserved" if height < 720 => 0,
+        _ => 1,
+    }
+}
+
+/// Bytes of an NV12 frame of `w`×`h` (both even).
+pub fn nv12_len(w: u32, h: u32) -> usize {
+    w as usize * h as usize * 3 / 2
 }
 
 /// The word after `key` in `line`.
@@ -163,7 +184,7 @@ impl Session {
             h,
             origin,
             duration,
-            matrix: ffmpeg::source_matrix(path, height),
+            matrix: matrix_code(&ffmpeg::color_space(path), height),
             fps_mode: true,
             hw: height > 1100,
             run: None,
@@ -191,12 +212,12 @@ impl Session {
         }
         cmd.args(["-ss", &format!("{seek:.6}"), "-copyts"]).arg("-i").arg(&self.path);
         cmd.args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
+        // YUV stays YUV (the matrix is the shader's), only brought to limited range, 8 bits and 4:2:0
         let vf = format!(
-            "{}scale={}:{}:flags=bicubic:in_color_matrix={},format=rgba,showinfo=checksum=0",
+            "{}scale={}:{}:flags=bicubic:out_range=tv,format=nv12,showinfo=checksum=0",
             if on_card { "hwdownload,format=nv12|p010le," } else { "" },
             self.w,
             self.h,
-            self.matrix
         );
         cmd.args(["-vf", &vf]);
         // every decoded frame once, as it is: frames are matched to showinfo's lines one for one
@@ -205,7 +226,7 @@ impl Session {
         } else {
             cmd.args(["-vsync", "0"]);
         }
-        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let mut out = child.stdout.take().ok_or("no stdout")?;
@@ -242,7 +263,7 @@ impl Session {
             cv.notify_all();
         });
 
-        let size = self.w as usize * self.h as usize * 4;
+        let size = nv12_len(self.w, self.h);
         let sh = shared.clone();
         std::thread::spawn(move || {
             let (m, cv) = &*sh;
@@ -372,27 +393,32 @@ fn sessions() -> &'static Mutex<HashMap<String, Arc<Mutex<Session>>>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Header of every answer: f64 time (seconds from the stream's start), u32 width, u32 height (0: no new picture).
-pub const HEADER: usize = 16;
+/// Header of every answer: f64 time (seconds from the stream's start), u32 width, u32 height (0: no new picture),
+/// u32 YUV matrix (`matrix_code`), u32 ring and u32 slot of the shared memory holding the pixels (ring 0: the pixels
+/// follow the header), u32 unused.
+pub const HEADER: usize = 32;
 
 /// A frame for the monitor: its time (seconds from the stream's start; -1: not decoded yet) and, when it is a new
-/// picture, its size and RGBA pixels.
+/// picture, its size and NV12 pixels.
 pub struct Reply {
     pub t: f64,
     pub w: u32,
     pub h: u32,
+    pub matrix: u32,
     pub pixels: Option<Arc<Vec<u8>>>,
 }
 
 impl Reply {
-    /// The answer as bytes: the header, then the pixels when `with_pixels` (without them and with a size, the
-    /// pixels went another way: a buffer shared with the webview, see vshare.rs).
-    pub fn bytes(&self, with_pixels: bool) -> Vec<u8> {
-        let pixels = self.pixels.as_deref().filter(|_| with_pixels);
+    /// The answer as bytes: the header, then the pixels when `place` is None; with Some((ring, slot)) they went to
+    /// memory shared with the webview (see vshare.rs).
+    pub fn bytes(&self, place: Option<(u32, u32)>) -> Vec<u8> {
+        let pixels = self.pixels.as_deref().filter(|_| place.is_none());
+        let (ring, slot) = place.unwrap_or((0, 0));
         let mut v = Vec::with_capacity(HEADER + pixels.map_or(0, |p| p.len()));
         v.extend_from_slice(&self.t.to_le_bytes());
-        v.extend_from_slice(&self.w.to_le_bytes());
-        v.extend_from_slice(&self.h.to_le_bytes());
+        for x in [self.w, self.h, self.matrix, ring, slot, 0] {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
         if let Some(p) = pixels {
             v.extend_from_slice(p);
         }
@@ -423,12 +449,12 @@ pub fn frame(key: &str, path: &str, w: u32, h: u32, height: u32, t: f64, have: O
         Some((ft, data)) => {
             let rel = ft - s.origin;
             if have.is_some_and(|h| (h - rel).abs() < EPS) {
-                Reply { t: rel, w: 0, h: 0, pixels: None }
+                Reply { t: rel, w: 0, h: 0, matrix: s.matrix, pixels: None }
             } else {
-                Reply { t: rel, w: s.w, h: s.h, pixels: Some(data) }
+                Reply { t: rel, w: s.w, h: s.h, matrix: s.matrix, pixels: Some(data) }
             }
         }
-        None => Reply { t: -1.0, w: 0, h: 0, pixels: None },
+        None => Reply { t: -1.0, w: 0, h: 0, matrix: s.matrix, pixels: None },
     })
 }
 
@@ -467,13 +493,13 @@ mod tests {
         c.status().is_ok_and(|s| s.success())
     }
 
-    /// Frame n's grey after the limited-range conversion.
+    /// Frame n's luma (limited range, as the clip was made).
     fn grey(n: i32) -> i32 {
-        (((n * 37) % 200) as f64 * 255.0 / 219.0).round() as i32
+        16 + (n * 37) % 200
     }
 
     fn got(key: &str, path: &str, t: f64, have: Option<f64>) -> Vec<u8> {
-        frame(key, path, 64, 64, 64, t, have, 3000).unwrap().bytes(true)
+        frame(key, path, 64, 64, 64, t, have, 3000).unwrap().bytes(None)
     }
 
     fn check(name: &str, ext: &str, enc: &[&str], tol: i32) {
@@ -523,6 +549,15 @@ mod tests {
         }
         close(&key);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matrices() {
+        assert_eq!(matrix_code("bt709", 480), 1);
+        assert_eq!(matrix_code("smpte170m", 1080), 0);
+        assert_eq!(matrix_code("bt2020nc", 2160), 2);
+        assert_eq!(matrix_code("", 1080), 1);
+        assert_eq!(matrix_code("unknown", 576), 0);
     }
 
     #[test]

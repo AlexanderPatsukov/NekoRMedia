@@ -5,7 +5,7 @@ import { api } from "../src/backend";
 import { gpuState } from "../src/paint/gpu";
 import { config, errText, frames, hookReads, log, post, refreshInterval, sleep } from "./lib";
 import { benchPaint } from "./paint";
-import { benchVideo, realApi } from "./video";
+import { benchLayers, benchVideo, realApi } from "./video";
 
 void realApi;
 for (const k of ["writeText", "writeBinary", "removeFile", "replaceFile"] as const) (api as any)[k] = async () => {};
@@ -67,6 +67,15 @@ async function main() {
   if (cfg.parts.includes("video")) {
     try {
       const r = await benchVideo(cfg, refresh);
+      md.push(r.md, "");
+      json.video = r.json;
+    } catch (e) {
+      md.push("## Монтаж", "", `Замер прервался: ${errText(e)}`, "");
+    }
+  }
+  if (cfg.parts.includes("layers")) {
+    try {
+      const r = await benchLayers(cfg, refresh);
       md.push(r.md, "");
       json.video = r.json;
     } catch (e) {

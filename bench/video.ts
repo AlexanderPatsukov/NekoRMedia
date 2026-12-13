@@ -4,7 +4,7 @@
 import { api, fileUrl } from "../src/backend";
 import { exportProject, rasterize, status } from "../src/dialogs";
 import { FX, newEffect } from "../src/fx";
-import { BLEND_MODES } from "../src/gl";
+import { BLEND_MODES, type YuvFrame } from "../src/gl";
 import { RT, importPaths, placeMedia, rt } from "../src/media";
 import { newProject, type Clip as PClip } from "../src/model";
 import { monitorFrame, step } from "../src/monitor";
@@ -32,14 +32,14 @@ const probe = (() => {
   c.height = 16;
   return { c, g: c.getContext("2d", { willReadFrequently: true })! };
 })();
-function frameNo(el: TexImageSource): number | null {
+function frameNo(el: TexImageSource | YuvFrame): number | null {
   const level = (v: number) => Math.max(0, Math.min(15, Math.round((v - 8) / 16)));
-  // the own decoder's frame: read the blocks' middles straight from its pixels
-  if (el instanceof ImageData) {
-    const B = el.height / 8;
+  // the own decoder's frame: read the blocks' middles straight from its luma (limited range)
+  if ("yuv" in el) {
+    const B = el.h / 8;
     if (!B) return null;
     let n = 0;
-    for (let i = 0; i < 3; i++) n += level(el.data[(Math.floor(B / 2) * el.width + Math.floor((i + 0.5) * B)) * 4]) * 16 ** i;
+    for (let i = 0; i < 3; i++) n += level(((el.y[Math.floor(B / 2) * el.w + Math.floor((i + 0.5) * B)] - 16) * 255) / 219) * 16 ** i;
     return n;
   }
   if (!(el instanceof HTMLVideoElement)) return null;
@@ -335,6 +335,69 @@ async function layers3(clip: Clip, refresh: number): Promise<Play | string> {
   } catch (e) {
     return errText(e);
   }
+}
+
+/**
+ * The quick run (npm run bench -- layers, a few minutes): three layers with both decoders, 1080p60 and 4K60 on the own
+ * decoder (playing and seeking), and the monitor against the export on the plain case.
+ */
+export async function benchLayers(cfg: BenchConfig, refresh: number): Promise<{ md: string; json: unknown }> {
+  (window as any).__nv.setWorkspace("edit");
+  await frames(5);
+  const c60 = cfg.clips.find((c) => c.codec === "h264" && c.width === 1920 && c.fps === 60 && c.bits === 8);
+  const picks = [c60, cfg.clips.find((c) => c.codec === "h264" && c.width === 3840), cfg.clips.find((c) => c.codec === "hevc" && c.width === 3840)];
+  const rows: FormatRow[] = [];
+  const three: [Decoder, Play | string][] = [];
+  for (const d of ["native", "webview"] as const) {
+    useDecoder(d);
+    three.push([d, c60 ? await layers3(c60, refresh) : "нет клипа 1080p60"]);
+  }
+  useDecoder("native");
+  for (const c of picks) if (c) rows.push(await oneFormat(c, refresh));
+  const c30 = cfg.clips.find((c) => c.codec === "h264" && c.width === 1920 && c.fps === 30);
+  const par = c30 ? await parity(c30, 1) : [];
+  fresh(1920, 1080, 30);
+  const md: string[] = ["## Монтаж, быстрый прогон", ""];
+  md.push(`Кадры своего декодера идут в окно: ${nativeVia() === "shared" ? "через общую память" : "в ответе команды (общей памяти нет)"}.`, "");
+  md.push("### Три слоя 1080p60 с эффектами", "");
+  md.push(
+    table(
+      ["Декодер", "Выпало кадров декодера", "Показано кадров", "Поздние кадры экрана", "Промежуток p95 / max, мс", "Работа кадра p50 / p95, мс"],
+      three.map(([d, t]) =>
+        typeof t === "string"
+          ? [decoderName(d), t, "", "", "", ""]
+          : [decoderName(d), `${t.dropped} из ${t.decoded}`, pct(t.shown), pct(t.late), `${ms(t.gaps.p95)} / ${ms(t.gaps.max)}`, `${ms(t.work.p50)} / ${ms(t.work.p95)}`],
+      ),
+    ),
+    "",
+  );
+  md.push("### Один слой, свой декодер", "");
+  md.push(
+    table(
+      ["Клип", "Показано кадров", "Поздние кадры экрана", "Работа кадра p95, мс", "Прыжок p50 / p95, мс", "Точно", "Шаг p50 / p95, мс", "Точно", "Ошибка"],
+      rows.map((r) => [
+        r.clip.name,
+        r.play ? pct(r.play.shown) : "–",
+        r.play ? pct(r.play.late) : "–",
+        r.play ? ms(r.play.work.p95) : "–",
+        r.seek ? `${ms(r.seek.latency.p50)} / ${ms(r.seek.latency.p95)}` : "–",
+        r.seek ? pct(r.seek.exact) : "–",
+        r.seek ? `${ms(r.seek.stepLatency.p50)} / ${ms(r.seek.stepLatency.p95)}` : "–",
+        r.seek ? pct(r.seek.stepExact) : "–",
+        r.error ?? "",
+      ]),
+    ),
+    "",
+  );
+  md.push("### Монитор против экспорта (свой декодер)", "");
+  md.push(
+    table(
+      ["Что", "Средняя разница", "Пикселей с разницей > 24", "Макс", "Замечание"],
+      par.map((p) => [p.name, Number.isFinite(p.mean) ? p.mean.toFixed(2) : "–", pct(p.off), Number.isFinite(p.max) ? p.max : "–", p.error ?? p.frame]),
+    ),
+    "",
+  );
+  return { md: md.join("\n"), json: { rows, three, parity: par } };
 }
 
 /** A value away from the neutral default, so the effect does something. */

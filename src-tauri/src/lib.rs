@@ -231,9 +231,9 @@ async fn media_waveform(app: AppHandle, path: String) -> Result<tauri::ipc::Resp
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-/// A frame of a video file for the monitor, from its own decoder (see vdec.rs): a 16-byte header (f64 time, u32
-/// width, u32 height; width 0 when there is no new picture) and RGBA pixels. With `shared` (a request id, Windows):
-/// the pixels go to the page through shared memory tagged with it (vshare.rs), and the answer is the header alone.
+/// A frame of a video file for the monitor, from its own decoder (see vdec.rs): a header (`vdec::HEADER`: time,
+/// size, YUV matrix, where the pixels lie) and NV12 pixels. With `ring` (Windows; the clip's ring the page holds, 0:
+/// none yet) the pixels go to the page through memory shared with it (vshare.rs) and the answer is the header alone.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn vdec_frame(
@@ -246,19 +246,19 @@ async fn vdec_frame(
     t: f64,
     have: Option<f64>,
     wait_ms: u64,
-    shared: Option<u32>,
+    ring: Option<u32>,
 ) -> Result<tauri::ipc::Response, String> {
     let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let r = vdec::frame(&key, &path, w, h, height, t, have, wait_ms)?;
         #[cfg(windows)]
-        if let (Some(id), Some(px)) = (shared, &r.pixels) {
-            if vshare::post(&webview, px.clone(), id).is_ok() {
-                return Ok(r.bytes(false));
+        if let (Some(page_ring), Some(px)) = (ring, &r.pixels) {
+            if let Ok(place) = vshare::put(&webview, &key, page_ring, px) {
+                return Ok(r.bytes(Some(place)));
             }
         }
         #[cfg(not(windows))]
-        let _ = (&webview, shared);
-        Ok(r.bytes(true))
+        let _ = (&webview, ring);
+        Ok(r.bytes(None))
     })
     .await
     .map_err(err)??;
@@ -266,8 +266,15 @@ async fn vdec_frame(
 }
 
 #[tauri::command]
-async fn vdec_close(key: String) {
-    let _ = tauri::async_runtime::spawn_blocking(move || vdec::close(&key)).await;
+async fn vdec_close(webview: tauri::Webview, key: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        vdec::close(&key);
+        #[cfg(windows)]
+        vshare::close(&webview, &key);
+        #[cfg(not(windows))]
+        let _ = webview;
+    })
+    .await;
 }
 
 /// A picture file the webview cannot read (HEIC, AVIF, JPEG XL, EXR, HDR, TGA, ...), as PNG or float pixels.

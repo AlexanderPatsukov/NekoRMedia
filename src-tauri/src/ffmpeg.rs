@@ -139,7 +139,12 @@ pub fn working_encoders() -> Vec<String> {
 /// every untagged video as BT.601, so an untagged HD clip came out of the export (and its preview proxy) in other
 /// colours than the preview showed.
 pub fn source_matrix(path: &str, height: u32) -> &'static str {
-    let tag = ffprobe()
+    matrix_for(&color_space(path), height)
+}
+
+/// The video stream's `color_space` tag as ffprobe prints it ("bt709", "smpte170m", ...; empty when unknown).
+pub fn color_space(path: &str) -> String {
+    ffprobe()
         .ok()
         .and_then(|mut c| {
             c.args(["-select_streams", "v:0", "-show_entries", "stream=color_space", "-of", "csv=p=0"])
@@ -149,8 +154,7 @@ pub fn source_matrix(path: &str, height: u32) -> &'static str {
                 .ok()
         })
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    matrix_for(&tag, height)
+        .unwrap_or_default()
 }
 
 /// `source_matrix` for a stream's `color_space` tag as ffprobe prints it.
