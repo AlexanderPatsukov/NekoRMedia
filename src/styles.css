@@ -2676,3 +2676,26 @@ button.gb-check { padding: 0; cursor: default; }
 .mo-render { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
 .mo-rprev { width: 320px; background: repeating-conic-gradient(#2a2a2a 0 25%, #333 0 50%) 0 0 / 16px 16px; }
 .mo-prog { width: 100%; }
+
+/* ---------------------------------------------------------- home screen: the programs */
+.home:not([hidden]) { display: block; min-height: 0; overflow: auto; background: var(--app); }
+.home-in { max-width: 980px; margin: 0 auto; padding: 48px 32px; }
+.home-title { margin: 0 0 6px; font-size: 22px; font-weight: 600; color: var(--text); }
+.home-hint { margin: 0 0 28px; color: var(--text-2); font-size: 13px; }
+.home-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 900px) { .home-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.home-app { position: relative; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 22px 10px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; color: var(--text); text-align: center; cursor: default; transition: background 0.12s, border-color 0.12s, transform 0.12s; }
+.home-app:hover { background: var(--panel-2); border-color: var(--line-2); transform: translateY(-1px); }
+.home-app:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.home-ic { display: grid; place-items: center; width: 64px; height: 64px; margin-bottom: 4px; border-radius: 16px; color: var(--tint); background: color-mix(in srgb, var(--tint) 16%, transparent); }
+.home-ic .ic { color: inherit; }
+.home-name { font-size: 14px; font-weight: 600; }
+.home-desc { font-size: 12px; color: var(--text-2); line-height: 1.35; }
+.home-on { position: absolute; top: 8px; right: 8px; font-size: 10px; padding: 1px 6px; border-radius: 8px; color: var(--tint); background: color-mix(in srgb, var(--tint) 18%, transparent); }
+.ws-tab.ws-home { padding: 0 9px; }
+.ws-tab.ws-home .ic { margin-right: 0; color: var(--text-2); }
+.ws-tab.ws-home.on .ic, .ws-tab.ws-home:hover .ic { color: var(--text); }
+.ws-x { display: inline-grid; place-items: center; width: 16px; height: 16px; margin-left: 5px; margin-right: -4px; border-radius: 3px; opacity: 0; color: var(--text-2); }
+.ws-tab:hover .ws-x, .ws-tab.on .ws-x { opacity: 1; }
+.ws-x:hover { background: var(--hover); color: var(--text); }
+.ws-tab .ws-x .ic { margin-right: 0; color: inherit; vertical-align: 0; }

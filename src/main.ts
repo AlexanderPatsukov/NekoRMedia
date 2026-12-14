@@ -6,7 +6,7 @@ import { buildMotion, keyMotion, motionActive, showMotion } from "./motion/shell
 import { buildVtuber, showVtuber, vtuberActive, vtuberDrop, vtuberKey } from "./vtuber/panel";
 import { buildMusic, musicActive, musicDrop, musicKey, showMusic } from "./music/panel";
 import { buildGrab, grabActive, grabDrop, showGrab } from "./grab/panel";
-import { buildCapture, captureActive, captureCanRedo, captureCanUndo, captureKey, captureTopBadge, captureUndo, showCapture } from "./capture";
+import { buildCapture, captureActive, captureHasHotkeys, captureCanRedo, captureCanUndo, captureKey, captureTopBadge, captureUndo, showCapture } from "./capture";
 import { newTimeline } from "./timelines";
 import "@fontsource-variable/inter";
 import "./styles.css";
@@ -40,7 +40,7 @@ import { parityCheck } from "./parity";
 import { S, canRedo, canUndo, commit, edit, emit, exitThumb, on, redo, selectedClips, setTime, snapshot, trackById, undo, type Tool } from "./store";
 import { buildTimeline, externalDrop, externalLeave, timelineRect, zoomBy, zoomToFit } from "./timeline";
 import { nestSelection } from "./nest";
-import { closeMenu, h, icon, isTyping, showMenu, toast, type MenuItem } from "./ui";
+import { closeMenu, h, icon, isTyping, showMenu, toast, type IconName, type MenuItem } from "./ui";
 import { installColorInputs } from "./colorpicker";
 
 // ------------------------------------------------------------ layout
@@ -121,14 +121,8 @@ const splitH = h("div", { class: "split split-h", "data-k": "row" });
 const top = h("div", { class: "row-top" }, pBin.el, splitV1, pMon.el, splitV2, pFx.el);
 const ws = h("main", { class: "workspace" }, top, splitH, pTl.el, pThumb.el);
 const dropOverlay = h("div", { class: "drop-overlay", hidden: true });
-const paintEl = buildPaint();
-const el3d = build3D();
-const moEl = buildMotion();
-const capEl = buildCapture();
-const vtEl = buildVtuber();
-const musicEl = buildMusic();
-const grabEl = buildGrab();
-app.append(topbar, ws, paintEl, el3d, moEl, capEl, vtEl, musicEl, grabEl, dropOverlay);
+const homeEl = h("main", { class: "home", hidden: true });
+app.append(topbar, ws, homeEl, dropOverlay);
 
 // splitters with remembered sizes
 const sizes = (() => {
@@ -139,10 +133,12 @@ const sizes = (() => {
   }
 })();
 // workspaces: panel-size presets, like Premiere's Editing / Effects / Audio
-type WsId = "edit" | "effects" | "audio" | "thumb" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab";
+type WsId = "home" | "edit" | "effects" | "audio" | "thumb" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab";
 /** tabs that take the whole window in place of the editing panels */
-const fullTab = (id: WsId) => id === "paint" || id === "model3d" || id === "motion" || id === "capture" || id === "vtuber" || id === "music" || id === "grab";
+const fullTab = (id: WsId) => id === "home" || id === "paint" || id === "model3d" || id === "motion" || id === "capture" || id === "vtuber" || id === "music" || id === "grab";
 const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: number }> = {
+  // the programs, opened from here (each gets its tabs at the top)
+  home: { key: "ws.home", bin: 290, fx: 460, row: 0.56 },
   edit: { key: "ws.edit", bin: 290, fx: 460, row: 0.56 },
   effects: { key: "ws.effects", bin: 270, fx: 540, row: 0.66 },
   audio: { key: "ws.audio", bin: 260, fx: 400, row: 0.42 },
@@ -163,28 +159,114 @@ const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: num
   // a download manager with search: YouTube, GIFs, boorus, files by type (grab/)
   grab: { key: "ws.grab", bin: 290, fx: 460, row: 0.56 },
 };
+// ------------------------------------------------------------ programs
+// The home screen lists the programs; an opened one gets its tabs at the top and is remembered. A program is built
+// the first time it is shown (or another one needs it), so the ones not used never load.
+type AppId = "video" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab";
+const APPS: { id: AppId; key: I18nKey; desc: I18nKey; icon: IconName; tint: string; ws: WsId[] }[] = [
+  { id: "video", key: "ws.edit", desc: "app.video.d", icon: "clapper", tint: "#4d8df7", ws: ["edit", "effects", "audio", "thumb"] },
+  { id: "paint", key: "ws.paint", desc: "app.paint.d", icon: "paint", tint: "#e5534b", ws: ["paint"] },
+  { id: "model3d", key: "ws.3d", desc: "app.3d.d", icon: "box", tint: "#f0883e", ws: ["model3d"] },
+  { id: "motion", key: "ws.motion", desc: "app.motion.d", icon: "layers", tint: "#a371f7", ws: ["motion"] },
+  { id: "capture", key: "ws.capture", desc: "app.capture.d", icon: "circle", tint: "#f85149", ws: ["capture"] },
+  { id: "vtuber", key: "ws.vtuber", desc: "app.vtuber.d", icon: "subject", tint: "#db61a2", ws: ["vtuber"] },
+  { id: "music", key: "ws.music", desc: "app.music.d", icon: "headphones", tint: "#3fb950", ws: ["music"] },
+  { id: "grab", key: "ws.grab", desc: "app.grab.d", icon: "cloudDown", tint: "#39c5cf", ws: ["grab"] },
+];
+const appOf = (id: WsId): AppId | null => (id === "home" ? null : fullTab(id) ? (id as AppId) : "video");
+const BUILD: Partial<Record<AppId, () => HTMLElement>> = { paint: buildPaint, model3d: build3D, motion: buildMotion, capture: buildCapture, vtuber: buildVtuber, music: buildMusic, grab: buildGrab };
+const SHOW: Partial<Record<AppId, (v: boolean) => void>> = { paint: showPaint, model3d: show3D, motion: showMotion, capture: showCapture, vtuber: showVtuber, music: showMusic, grab: showGrab };
+/** the video editor's panels are the app's core (the project, its autosave): always made */
+const built = new Set<AppId>(["video"]);
+/** set once the launch has restored the project: Paint's unsaved pictures are reopened when Paint is made */
+let booted = false;
+function ensureBuilt(a: AppId) {
+  if (built.has(a)) return;
+  built.add(a);
+  app.insertBefore(BUILD[a]!(), dropOverlay);
+  if (a === "paint" && booted) void restorePaint();
+}
+const APPS_KEY = "nv.apps";
+let openApps: AppId[] = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(APPS_KEY) ?? "[]");
+    if (Array.isArray(v)) return APPS.map((x) => x.id).filter((id) => v.includes(id));
+  } catch {}
+  return [];
+})();
+function saveApps() {
+  try {
+    localStorage.setItem(APPS_KEY, JSON.stringify(openApps));
+  } catch {}
+}
+function openApp(a: AppId) {
+  if (openApps.includes(a)) return;
+  openApps = APPS.map((x) => x.id).filter((id) => id === a || openApps.includes(id));
+  saveApps();
+}
+/** The program's tabs go; what it holds stays in memory until the app closes, so opening it again loses nothing. */
+function closeApp(a: AppId) {
+  openApps = openApps.filter((x) => x !== a);
+  saveApps();
+  if (appOf(activeWs) === a) {
+    if (a === "video" && S.mode === "thumb") exitThumb();
+    const next = APPS.find((x) => openApps.includes(x.id));
+    setWorkspace(next ? (next.id === "video" ? editWs : next.ws[0]) : "home");
+  } else buildWsTabs();
+}
+
+const LAST_KEY = "nv.ws";
 let activeWs: WsId = (() => {
   try {
-    const v = localStorage.getItem("nv.ws");
-    if (v === "edit" || v === "effects" || v === "audio") return v as WsId;
+    const v = localStorage.getItem(LAST_KEY) as WsId | null;
+    // the thumbnail tab needs a thumbnail opened: the editing tab instead
+    const id = v === "thumb" ? "edit" : v;
+    if (id && id in WORKSPACES && id !== "home" && openApps.includes(appOf(id)!)) return id;
   } catch {}
-  return "edit";
+  return "home";
 })();
+function wsTab(id: WsId, closable: AppId | null) {
+  const b = h(
+    "button",
+    {
+      class: `ws-tab${id === activeWs ? " on" : ""}${id === "home" ? " ws-home" : ""}`,
+      role: "tab",
+      "aria-selected": id === activeWs,
+      title: id === "home" ? t("ws.home") : undefined,
+      onclick: () => setWorkspace(id),
+      onauxclick: (e: MouseEvent) => {
+        if (e.button === 1 && closable) closeApp(closable);
+      },
+    },
+    id === "home" ? icon("layoutGrid", 14) : id === "thumb" ? icon("youtube", 13) : id === "paint" ? icon("paint", 13) : id === "model3d" ? icon("box", 13) : id === "motion" ? icon("layers", 13) : id === "capture" ? icon("circle", 13) : id === "vtuber" ? icon("subject", 13) : id === "music" ? icon("headphones", 13) : id === "grab" ? icon("cloudDown", 13) : null,
+    id === "home" ? null : t(WORKSPACES[id].key),
+  );
+  if (closable) {
+    const name = t(APPS.find((x) => x.id === closable)!.key);
+    b.append(
+      h(
+        "span",
+        {
+          class: "ws-x",
+          role: "button",
+          title: t("home.close", { name }),
+          "aria-label": t("home.close", { name }),
+          onclick: (e: MouseEvent) => {
+            e.stopPropagation();
+            closeApp(closable);
+          },
+        },
+        icon("x", 11),
+      ),
+    );
+  }
+  return b;
+}
 function buildWsTabs() {
   wsTabs.replaceChildren(
-    ...(Object.keys(WORKSPACES) as WsId[]).map((id) =>
-      h(
-        "button",
-        {
-          class: `ws-tab${id === activeWs ? " on" : ""}`,
-          role: "tab",
-          "aria-selected": id === activeWs,
-          onclick: () => setWorkspace(id),
-        },
-        id === "thumb" ? icon("youtube", 13) : id === "paint" ? icon("paint", 13) : id === "model3d" ? icon("box", 13) : id === "motion" ? icon("layers", 13) : id === "capture" ? icon("circle", 13) : id === "vtuber" ? icon("subject", 13) : id === "music" ? icon("headphones", 13) : id === "grab" ? icon("cloudDown", 13) : null,
-        t(WORKSPACES[id].key),
-      ),
-    ),
+    wsTab("home", null),
+    // a program's tabs; the cross on its first (the video editor's four layouts close together)
+    ...APPS.filter((a) => openApps.includes(a.id)).flatMap((a) => a.ws.map((id, i) => wsTab(id, i === 0 ? a.id : null))),
   );
   // ten tabs can be wider than the bar: keep the open one in sight
   const on = wsTabs.querySelector<HTMLElement>(".ws-tab.on");
@@ -194,7 +276,35 @@ function buildWsTabs() {
     else if (r > wsTabs.scrollLeft + wsTabs.clientWidth) wsTabs.scrollLeft = r - wsTabs.clientWidth;
   }
 }
-let editWs: WsId = activeWs;
+function buildHome() {
+  homeEl.replaceChildren(
+    h(
+      "div",
+      { class: "home-in" },
+      h("h1", { class: "home-title" }, t("home.title")),
+      h("p", { class: "home-hint" }, t("home.hint")),
+      h(
+        "div",
+        { class: "home-grid" },
+        ...APPS.map((a) =>
+          h(
+            "button",
+            {
+              class: `home-app${openApps.includes(a.id) ? " open" : ""}`,
+              style: `--tint:${a.tint}`,
+              onclick: () => setWorkspace(a.id === "video" ? editWs : a.ws[0]),
+            },
+            h("span", { class: "home-ic" }, icon(a.icon, 34)),
+            h("span", { class: "home-name" }, t(a.key)),
+            h("span", { class: "home-desc" }, t(a.desc)),
+            openApps.includes(a.id) ? h("span", { class: "home-on" }, t("home.open")) : null,
+          ),
+        ),
+      ),
+    ),
+  );
+}
+let editWs: WsId = activeWs === "effects" || activeWs === "audio" ? activeWs : "edit";
 function setWorkspace(id: WsId) {
   if (fullTab(id)) {
     applyWorkspace(id);
@@ -207,22 +317,27 @@ function setWorkspace(id: WsId) {
   editWs = id;
   if (S.mode === "thumb") exitThumb();
   applyWorkspace(id);
-  try {
-    localStorage.setItem("nv.ws", id);
-  } catch {}
 }
 function applyWorkspace(id: WsId) {
+  const a = appOf(id);
+  if (a) {
+    openApp(a);
+    ensureBuilt(a);
+  }
   activeWs = id;
   ws.hidden = fullTab(id);
+  homeEl.hidden = id !== "home";
+  // the home screen: the video stops, as it does under another program's tab
+  if (id === "home") {
+    if (S.playing) pause();
+    buildHome();
+  }
   // a whole-window tab is a program of its own: the video project's name, settings and Export are not its business
   topbar.classList.toggle("solo", fullTab(id));
-  showPaint(id === "paint");
-  show3D(id === "model3d");
-  showMotion(id === "motion");
-  showCapture(id === "capture");
-  showVtuber(id === "vtuber");
-  showMusic(id === "music");
-  showGrab(id === "grab");
+  for (const [k, show] of Object.entries(SHOW) as [AppId, (v: boolean) => void][]) if (built.has(k)) show(k === a);
+  try {
+    localStorage.setItem(LAST_KEY, id);
+  } catch {}
   if (fullTab(id)) return buildWsTabs();
   const w = WORKSPACES[id];
   Object.assign(sizes, { bin: w.bin, fx: w.fx, row: w.row });
@@ -239,15 +354,30 @@ on("mode", () => {
   document.body.classList.toggle("thumb-mode", thumb);
   exportBtn.lastElementChild!.textContent = thumb ? t("thumb.export") : t("export");
   if (thumb && activeWs !== "thumb") applyWorkspace("thumb");
-  if (!thumb && activeWs === "thumb") applyWorkspace(editWs);
+  // leaving thumbnails as the video editor closes: home, not the editor again
+  if (!thumb && activeWs === "thumb") applyWorkspace(openApps.includes("video") ? editWs : "home");
 });
-buildWsTabs();
+// another program needs this one made, without showing it (the Record tab's avatar, its hotkeys)
+document.addEventListener("nv:needApp", (e) => {
+  const a = (e as CustomEvent<string>).detail as AppId;
+  if (a in BUILD) ensureBuilt(a);
+});
+// the timeline's record button, before the Record tab was ever made: made now, and the press passed on
+document.addEventListener("nv:recToggle", () => {
+  if (built.has("capture")) return;
+  ensureBuilt("capture");
+  document.dispatchEvent(new CustomEvent("nv:recToggle"));
+});
+applyWorkspace(activeWs);
 // the Player and Downloader open the Editing tab after placing files on the timeline
 window.addEventListener("nv-workspace", (e) => {
   const id = (e as CustomEvent<string>).detail as WsId;
   if (id in WORKSPACES) setWorkspace(id);
 });
-on("lang", buildWsTabs);
+on("lang", () => {
+  buildWsTabs();
+  if (activeWs === "home") buildHome();
+});
 
 function applySizes() {
   top.style.gridTemplateColumns = `${sizes.bin}px 4px minmax(320px,1fr) 4px ${sizes.fx}px`;
@@ -655,7 +785,7 @@ document.addEventListener("keydown", (e) => {
   }
   // the Player and Downloader tabs: their own keys (the timeline's would edit the hidden video project); of the Ctrl
   // shortcuts only the file ones work there, and Ctrl+V in the Downloader takes the copied addresses
-  if (musicActive() || grabActive()) {
+  if (musicActive() || grabActive() || activeWs === "home") {
     if (document.querySelector("dialog[open]") || isTyping(e)) return;
     if (musicActive() && (!(e.ctrlKey || e.metaKey) || e.key === "ArrowLeft" || e.key === "ArrowRight")) return void musicKey(e);
     if (grabActive() && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
@@ -763,9 +893,11 @@ async function setupDragDrop() {
     const x = p.position.x / dpr,
       y = p.position.y / dpr;
     if (p.type === "enter" || p.type === "over") {
-      if (!paintActive() && !active3D() && !motionActive() && !captureActive() && !vtuberActive() && !musicActive() && !grabActive()) showDropZone(zoneAt(x, y));
+      if (activeWs !== "home" && !paintActive() && !active3D() && !motionActive() && !captureActive() && !vtuberActive() && !musicActive() && !grabActive()) showDropZone(zoneAt(x, y));
       return;
     }
+    // the home screen takes no files
+    if (activeWs === "home") return showDropZone(null);
     if (p.type === "drop" && paintActive()) return void paintDrop(p.paths);
     if (p.type === "drop" && active3D()) return void drop3D(p.paths);
     if (p.type === "drop" && vtuberActive()) return void vtuberDrop(p.paths);
@@ -816,10 +948,14 @@ emit("project", "selection", "time", "status", "media", "tool");
   await restoreSession();
   await refreshProjectFiles();
   startAutosave();
-  await restorePaint();
-  // pictures follow the project's autosave rhythm
+  // Paint made already (it was the tab in front): its unsaved pictures now; otherwise when it is first opened
+  booted = true;
+  if (built.has("paint")) await restorePaint();
+  // hotkeys of the Record tab are heard while another program is in front: it is made for them
+  if (captureHasHotkeys()) ensureBuilt("capture");
+  // pictures follow the project's autosave rhythm (a Paint never made has none, and must not clear the saved ones)
   setInterval(() => {
-    if (autosaveOpts().every > 0) void paintAutosave();
+    if (autosaveOpts().every > 0 && built.has("paint")) void paintAutosave();
     void autosave3D();
   }, 60000);
   // closing the window saves first (at most a few seconds), so the last minute of work is never lost
@@ -828,7 +964,7 @@ emit("project", "selection", "time", "status", "media", "tool");
     if (closing) return;
     closing = true;
     e.preventDefault();
-    const work = Promise.all([S.dirty ? autosaveNow() : true, paintAutosave(), autosave3D()]);
+    const work = Promise.all([S.dirty ? autosaveNow() : true, built.has("paint") ? paintAutosave() : true, autosave3D()]);
     await Promise.race([work, new Promise((r) => setTimeout(r, 4000))]).catch(() => {});
     await getCurrentWindow().destroy();
   });
