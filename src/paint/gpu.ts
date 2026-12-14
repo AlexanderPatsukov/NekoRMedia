@@ -664,7 +664,10 @@ function drawItem(ctx: Ctx, acc: Acc, l: Layer) {
 function drawStyled(ctx: Ctx, acc: Acc, l: Layer, c: HTMLCanvasElement, bif: number[] | null = null) {
   const parts = partsOf(c, l.fx!);
   if (!parts) return;
-  const put = (pc: HTMLCanvasElement, alpha: number, blend: string, b: number[] | null = null) => blendOnto(acc, srcOfCanvas(pc, parts.x, parts.y), l.opacity * alpha, blend, null, null, null, b);
+  // the parts are worked out again in place around a stroke: only what changed goes to the card again
+  const changed = parts.changed;
+  parts.changed = null;
+  const put = (pc: HTMLCanvasElement, alpha: number, blend: string, b: number[] | null = null) => blendOnto(acc, srcOfCanvas(pc, parts.x, parts.y, true, changed), l.opacity * alpha, blend, null, null, null, b);
   for (const p of parts.under) put(p.c, p.alpha, p.blend);
   // Blend If works on the layer and its inner effects; shadows and outer glows are left as they are
   put(parts.body, 1, l.blend, bif);
