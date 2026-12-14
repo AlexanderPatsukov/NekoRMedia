@@ -4494,6 +4494,11 @@ test("adaptive sampling: an empty sky stops early, the lit object takes more; th
   for (let y = 0; y < 160; y++) for (let x = 200; x < 320; x++) b[(y * 320 + x) * 4] += ((x * 7 + y * 13) % 5) * 0.02;
   const nz = tileNoise(a, b, 320, 160, [8, 8], [16, 16], g);
   ok(nz[0] === 0 && nz[1] > 0.005, `a still tile has no noise, a changing one has (${nz.map((x) => x.toFixed(4))})`);
+  // a small grainy spot (12 px) in a calm tile: not averaged away over the tile
+  const c2 = a.slice();
+  for (let y = 64; y < 76; y++) for (let x = 48; x < 60; x++) c2[(y * 320 + x) * 4] += ((x * 7 + y * 13) % 5) * 0.02;
+  const spot = tileNoise(a, c2, 320, 160, [8, 8], [16, 16], g);
+  ok(spot[0] > 0.005 && spot[1] === 0, `a small spot counts (${spot.map((x) => x.toFixed(4))})`);
   const s = newScene("Adaptive", { cube: "Box", light: "L", camera: "K" });
   s.render.w = 480;
   s.render.h = 320;
@@ -4517,7 +4522,7 @@ test("adaptive sampling: an empty sky stops early, the lit object takes more; th
   const boxTile = 1 * 3 + 2;
   const sky = sp.counts.filter((_, t) => t !== boxTile);
   ok(Math.max(...sky) <= 16, `the sky tiles stopped early (${sp.counts})`);
-  ok(sp.counts[boxTile] > 2 * Math.max(...sky), `the tile with the lit box took more (${sp.counts[boxTile]})`);
+  ok(sp.counts[boxTile] > 2 * Math.max(...sky), `the tile with the lit box took more (${sp.counts[boxTile]} of ${sp.counts})`);
   // the same picture as the full render (the box's tile a little noisier at most)
   const da = (x0: number, y0: number, x1: number, y1: number) => {
     const p = full.image.getContext("2d")!.getImageData(x0, y0, x1 - x0, y1 - y0).data,
@@ -5890,7 +5895,7 @@ test("3D AI denoiser in the path traced view: after the first samples, again onc
     ok(raw.length === dn.length && tv(dn) < tv(raw) * 0.8, `the noise taken out (${(tv(dn) / tv(raw)).toFixed(2)} of the samples' pixel-to-pixel change)`);
     // the view moves: the samples start over, the denoised picture goes until the next
     v.orbitBy(0.3, 0);
-    ok(await until(() => v.denoisedAt === 0, 5000), "the view moved: the old denoised picture dropped");
+    ok(v.denoisedAt === 0 && !v.denoised, "the view moved: the old denoised picture dropped at once (not after the next sample)");
     ok(await until(() => v.denoisedAt > 0), `denoised again (${v.denoisedAt})`);
     // off: the samples' own picture
     s.render.viewDenoise = false;
@@ -6056,6 +6061,11 @@ test("recording: the preview's sharpness", () => {
   const s = capNormalize({ preview: 4 });
   const c = capBuildConfig(s, { screens: [{ index: 0, width: 2560, height: 1440, thumb: "" }], cameras: [], mics: [], speakers: [] }, { record: null, streams: [] }, []);
   ok(c.previewWidth === 1280 && c.previewQuality === 3, `into the run (${c.previewWidth}, q ${c.previewQuality})`);
+  // only previewing, the canvas is built at the preview's size, the layers in the same places; recording, at full size
+  ok(c.width === 1280 && c.height === 720, `the preview's canvas (${c.width}×${c.height})`);
+  const r = capBuildConfig(s, { screens: [{ index: 0, width: 2560, height: 1440, thumb: "" }], cameras: [], mics: [], speakers: [] }, { record: "x.mkv", streams: [] }, []);
+  ok(r.width === 2560 && r.height === 1440 && r.previewWidth === 1280, `the recording's canvas (${r.width}×${r.height})`);
+  ok(JSON.stringify(c.place.slots[0].rect) === JSON.stringify(r.place.slots[0].rect.map((v) => v / 2)), `the screen in the same place (${c.place.slots[0].rect}, ${r.place.slots[0].rect})`);
 });
 
 test("recording: older settings become sources and a scene", () => {
@@ -6186,11 +6196,11 @@ test("recording: settings become the backend's run", () => {
   ok(capBuildConfig(f, dev, { record: "x.mkv", streams: [] }, []).hud, "otherwise pictures for new layers");
   // a part of the screen, at its own size; a display that went away falls back to the first
   f.sources[0].region = [100, 50, 800, 600];
-  c = capBuildConfig(f, dev, { record: null, streams: [] }, []);
+  c = capBuildConfig(f, dev, { record: "x.mkv", streams: [] }, []);
   ok(f.canvas === "source" && c.width === 800 && c.height === 600 && JSON.stringify((c.sources[0] as { region: number[] }).region) === "[100,50,800,600]", `a region (${c.width}x${c.height})`);
   f.sources[0].region = null;
   f.sources[0].index = 7;
-  c = capBuildConfig(f, dev, { record: null, streams: [] }, []);
+  c = capBuildConfig(f, dev, { record: "x.mkv", streams: [] }, []);
   ok(c.sources[0].kind === "screen" && c.sources[0].index === 0 && c.width === 2560, "a missing display falls back to the first");
   // no display at all: 1080p for the camera
   const k = capNormalize({ sources: [{ id: "C", kind: "camera", device: "Cam" }], scenes: [{ id: "a", layers: [{ kind: "camera", id: "c", src: "C" }] }] });
@@ -6224,11 +6234,11 @@ test("recording: a window as a source", () => {
   ok(capUsable(w, dev) && capUsable(w, null) && !capUsable({ ...w, title: "" }, dev), "usable with a title");
   // into the run: by its title and program, laid out like a display (never round or mirrored), in both scenes
   const c = capBuildConfig(s, dev, { record: "D:/a.mkv", streams: [] }, []);
-  eq(c.sources[1], { kind: "window", title: "Notes — draft", exe: "notes.exe", cursor: false, game: false }, "the backend's window");
+  eq(c.sources[1], { kind: "window", title: "Notes — draft", exe: "notes.exe", cursor: false, game: false, gdi: false }, "the backend's window");
   // a game: kept as one, and the backend told so (it grabs the game's part of its display, nothing goes into the game)
   const g = capNormalize({ sources: [{ id: "G", kind: "window", title: "Delta Force", exe: "game.exe", game: true }, { id: "S", kind: "screen", game: true }], scenes: [{ id: "a", layers: [{ kind: "window", id: "g", src: "G" }] }], scene: "a" });
   ok(g.sources[0].game && !g.sources[1].game, "only a window is a game");
-  eq(capBuildConfig(g, dev, { record: "D:/a.mkv", streams: [] }, []).sources[0], { kind: "window", title: "Delta Force", exe: "game.exe", cursor: true, game: true }, "the backend's game");
+  eq(capBuildConfig(g, dev, { record: "D:/a.mkv", streams: [] }, []).sources[0], { kind: "window", title: "Delta Force", exe: "game.exe", cursor: true, game: true, gdi: false }, "the backend's game");
   eq(c.slots, [0, 1], "a slot each");
   const p = c.place.slots[1];
   ok(p.visible && !p.circle && !p.mirror && JSON.stringify(p.rect) === "[960,540,960,540]", `placed (${JSON.stringify(p)})`);
@@ -6778,8 +6788,13 @@ test("VTuber: away from the camera the avatar calms down or falls asleep, and wa
     const mid = st;
     for (let i = 31; i <= 30 * 10; i++) st = s.tick(1 / 30, i / 30);
     const early = s.awayW;
-    for (let i = 30 * 10 + 1; i <= 30 * 25; i++) st = s.tick(1 / 30, i / 30);
-    return { s, st, mid, early };
+    // (the eyes as open as they were in the last half second: while the face is away it blinks on a random timer)
+    let open = 1;
+    for (let i = 30 * 10 + 1; i <= 30 * 25; i++) {
+      st = s.tick(1 / 30, i / 30);
+      if (i > 30 * 25 - 15) open = Math.min(open, st.blinkL);
+    }
+    return { s, st, mid, early, open };
   };
   const off = run("off");
   ok(off.s.awayW === 0, "off: nothing");
@@ -6787,7 +6802,7 @@ test("VTuber: away from the camera the avatar calms down or falls asleep, and wa
   ok(calm.early === 0, "not before 15 s");
   above(calm.s.awayW, 0.9, "calm after a while");
   above(calm.st.emo.relaxed, 0.6, `a calm face (${calm.st.emo.relaxed.toFixed(2)})`);
-  below(calm.st.blinkL, 0.3, "eyes open");
+  below(calm.open, 0.3, "eyes open");
   const sleep = run("sleep");
   above(sleep.st.blinkL, 0.8, `asleep: eyes shut (${sleep.st.blinkL.toFixed(2)})`);
   below(sleep.st.pitch, -0.15, `the head down (${sleep.st.pitch.toFixed(2)})`);

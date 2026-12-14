@@ -65,27 +65,45 @@ export function tileGrid(w: number, h: number): { cols: number; rows: number; tw
 export function tileNoise(a: Float32Array, b: Float32Array, w: number, h: number, n1: number[], n2: number[], grid = tileGrid(w, h)): number[] {
   const { cols, rows, tw, th } = grid;
   const out: number[] = [];
+  // a tile's noise is that of its noisiest block: over the whole tile a small lit object among calm sky was averaged
+  // away, and the tile stopped while the object was still grainy
+  const B = 16;
   for (let ty = 0; ty < rows; ty++)
     for (let tx = 0; tx < cols; tx++) {
       const t = ty * cols + tx;
-      let d = 0,
-        lum = 0,
-        n = 0;
-      // (rows of the picture from the top: the target's rows run from the bottom)
-      for (let y = ty * th; y < Math.min(h, (ty + 1) * th); y++)
-        for (let x = tx * tw; x < Math.min(w, (tx + 1) * tw); x++) {
-          const i = ((h - 1 - y) * w + x) * 4;
-          const la = Math.min(4, 0.2126 * a[i] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2]) * a[i + 3];
-          const lb = Math.min(4, 0.2126 * b[i] + 0.7152 * b[i + 1] + 0.0722 * b[i + 2]) * b[i + 3];
-          d += Math.abs(lb - la);
-          lum += lb;
-          n++;
-        }
+      if (n1[t] >= n2[t]) {
+        out.push(Infinity);
+        continue;
+      }
       const k = Math.sqrt(Math.max(1e-9, 1 / Math.max(1, n1[t]) - 1 / Math.max(1, n2[t])));
-      // the mean |difference| of two normals' means is σ·k·√(2/π)
-      const sigma = ((d / Math.max(1, n)) * Math.sqrt(Math.PI / 2)) / k;
-      const err = sigma / Math.sqrt(Math.max(1, n2[t]));
-      out.push(n1[t] >= n2[t] ? Infinity : err / Math.sqrt(lum / Math.max(1, n) + 0.002));
+      const x0 = tx * tw,
+        x1 = Math.min(w, (tx + 1) * tw),
+        y0 = ty * th,
+        y1 = Math.min(h, (ty + 1) * th);
+      let worst = 0;
+      for (let by = y0; by < y1; by += B)
+        for (let bx = x0; bx < x1; bx += B) {
+          let d = 0,
+            lum = 0,
+            n = 0;
+          // (rows of the picture from the top: the target's rows run from the bottom)
+          for (let y = by; y < Math.min(y1, by + B); y++)
+            for (let x = bx; x < Math.min(x1, bx + B); x++) {
+              const i = ((h - 1 - y) * w + x) * 4;
+              const la = Math.min(4, 0.2126 * a[i] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2]) * a[i + 3];
+              const lb = Math.min(4, 0.2126 * b[i] + 0.7152 * b[i + 1] + 0.0722 * b[i + 2]) * b[i + 3];
+              d += Math.abs(lb - la);
+              lum += lb;
+              n++;
+            }
+          // a sliver at the picture's edge is too few pixels to tell noise by
+          if (n < (B * B) / 4 && (bx > x0 || by > y0)) continue;
+          // the mean |difference| of two normals' means is σ·k·√(2/π)
+          const sigma = ((d / n) * Math.sqrt(Math.PI / 2)) / k;
+          const err = sigma / Math.sqrt(Math.max(1, n2[t]));
+          worst = Math.max(worst, err / Math.sqrt(lum / n + 0.002));
+        }
+      out.push(worst);
     }
   return out;
 }

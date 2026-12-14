@@ -775,6 +775,11 @@ export class Viewport {
     clearTimeout(this.ptTimer);
     this.pt.setCamera(this.camera);
     this.pt.updateCamera();
+    // the samples start over: the old view's denoised picture goes now (it was dropped only after the next sample, so
+    // the first frame after a move still showed it, from the old angle)
+    this.dnRun++;
+    this.dnLast = 0;
+    this.dnDrop();
   }
 
   get samples() {
