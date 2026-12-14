@@ -6,6 +6,7 @@ import { Book, key, keyC, keyR, newSheet, type Border, type BorderStyle, type Ce
 import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, savePdf, type Opened } from "./files";
 import { cellName, colName, E, FErr, formulaRefs, localFormula, normalizeFormula, parseCell, shiftFormula, toNumber, FUNCTION_NAMES, type Val } from "./formula";
 import { tt } from "./l10n";
+import { big, bigMenu, ribbon, rows } from "./ribbon";
 import { formatValue, isDateFormat, LOC_EN, LOC_RU, fromSerial, toSerial } from "./numfmt";
 import { SHEET_TEMPLATES } from "./templates";
 import { readCsv, readXlsx, writeCsv, writeXlsx } from "./xlsx";
@@ -196,7 +197,7 @@ function drawCells(r0: number, r1: number, c0: number, c1: number) {
   const si = book.active;
   const s = sheet();
   // grid lines
-  g.strokeStyle = "#e1e3e6";
+  g.strokeStyle = gridOn ? "#e1e3e6" : "transparent";
   g.lineWidth = 1;
   g.beginPath();
   for (let c = c0; c <= c1 + 1; c++) {
@@ -1037,6 +1038,8 @@ function onKey(e: KeyboardEvent) {
       KeyO: () => void openDialog(),
       KeyN: () => void newBook(),
       KeyP: () => print(),
+      KeyF: () => openFind(false),
+      KeyH: () => openFind(true),
       KeyA: () => {
         const ext = book.extent(book.active);
         sel.ar = 0;
@@ -1637,10 +1640,11 @@ function refreshBars() {
   const st = book.style(sheet().cells.get(key(sel.ar, sel.ac))?.st);
   for (const k of ["b", "i", "u", "s"] as const) toolBtns.get(k)?.classList.toggle("on", !!st[k]);
   for (const a of ["left", "center", "right"] as const) toolBtns.get("h" + a)?.classList.toggle("on", st.h === a);
+  for (const a of ["top", "middle", "bottom"] as const) toolBtns.get("v" + a)?.classList.toggle("on", st.v === a);
   toolBtns.get("wrap")?.classList.toggle("on", !!st.wrap);
   toolBtns.get("merge")?.classList.toggle("on", !!book.mergeAt(book.active, sel.ar, sel.ac));
-  toolBtns.get("undo")!.disabled = !book.canUndo;
-  toolBtns.get("redo")!.disabled = !book.canRedo;
+  for (const k of ["undo", "undo2"]) toolBtns.get(k) && (toolBtns.get(k)!.disabled = !book.canUndo);
+  for (const k of ["redo", "redo2"]) toolBtns.get(k) && (toolBtns.get(k)!.disabled = !book.canRedo);
   fontSel.value = st.font ?? book.defaultFont;
   if (!fontSel.value) {
     fontSel.append(h("option", { value: st.font ?? book.defaultFont }, st.font ?? book.defaultFont));
@@ -1726,6 +1730,111 @@ const rgbHex = (c: string) => {
   const m = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(c);
   return m ? "#" + [m[1], m[2], m[3]].map((x) => (+x).toString(16).padStart(2, "0")).join("") : c;
 };
+
+// ------------------------------------------------------------------ find and replace
+let findBar: HTMLElement, findIn: HTMLInputElement, replIn: HTMLInputElement, findCase: HTMLInputElement, findInfo: HTMLElement;
+let gridOn = true;
+function findCells(): { r: number; c: number }[] {
+  const q = findIn.value;
+  if (!q) return [];
+  const cs = findCase.checked;
+  const nq = cs ? q : q.toLocaleLowerCase();
+  const out: { r: number; c: number }[] = [];
+  for (const [k, cell] of sheet().cells) {
+    if (!cell) continue;
+    const r = keyR(k), c = keyC(k);
+    const t = display(book.active, r, c).text;
+    if ((cs ? t : t.toLocaleLowerCase()).includes(nq)) out.push({ r, c });
+  }
+  return out.sort((a, b) => a.r - b.r || a.c - b.c);
+}
+function findGo(dir: 1 | -1) {
+  const ms = findCells();
+  if (!ms.length) {
+    findInfo.textContent = findIn.value ? tt("of.notFound") : "";
+    return;
+  }
+  const after = (m: { r: number; c: number }) => m.r > sel.ar || (m.r === sel.ar && m.c > sel.ac);
+  let i = dir > 0 ? ms.findIndex(after) : ms.length - 1 - [...ms].reverse().findIndex((m) => m.r < sel.ar || (m.r === sel.ar && m.c < sel.ac));
+  if (i < 0 || i >= ms.length) i = dir > 0 ? 0 : ms.length - 1;
+  select(ms[i].r, ms[i].c);
+  findInfo.textContent = tt("of.findCount", { i: i + 1, n: ms.length });
+}
+/** the replaced text of a cell that holds no formula, or null when nothing in it matches */
+function replacedText(r: number, c: number): string | null {
+  const cell = sheet().cells.get(key(r, c));
+  if (!cell || cell.f !== undefined || cell.v === null) return null;
+  const q = findIn.value;
+  if (!q) return null;
+  const t = editText(r, c);
+  const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), findCase.checked ? "g" : "gi");
+  if (!re.test(t)) return null;
+  return t.replace(re, () => replIn.value);
+}
+function replaceOne() {
+  const t = replacedText(sel.ar, sel.ac);
+  if (t !== null) {
+    const r = sel.ar, c = sel.ac;
+    apply(() => book.setCell(book.active, r, c, parseInput(t, sheet().cells.get(key(r, c)))));
+  }
+  findGo(1);
+}
+function replaceAll() {
+  const todo = findCells().map(({ r, c }) => ({ r, c, t: replacedText(r, c) })).filter((x) => x.t !== null);
+  if (!todo.length) {
+    findInfo.textContent = tt("of.notFound");
+    return;
+  }
+  apply(() => todo.forEach(({ r, c, t }) => book.setCell(book.active, r, c, parseInput(t!, sheet().cells.get(key(r, c))))));
+  findInfo.textContent = tt("of.replaced", { n: todo.length });
+  toast(tt("of.replaced", { n: todo.length }));
+}
+function openFind(replace: boolean) {
+  if (editing) commitEdit(null);
+  findBar.hidden = false;
+  findBar.classList.toggle("dx-repl", replace);
+  findIn.focus();
+  findIn.select();
+}
+function closeFind() {
+  findBar.hidden = true;
+  kb.focus();
+}
+function buildFind(): HTMLElement {
+  findIn = h("input", { class: "inp dx-fin", placeholder: tt("of.findPh"), spellcheck: false }) as HTMLInputElement;
+  replIn = h("input", { class: "inp dx-fin", placeholder: tt("of.replacePh"), spellcheck: false }) as HTMLInputElement;
+  findCase = h("input", { type: "checkbox", onchange: () => findGo(1) }) as HTMLInputElement;
+  findInfo = h("span", { class: "dx-finfo" });
+  findIn.addEventListener("input", () => {
+    const n = findCells().length;
+    findInfo.textContent = findIn.value ? (n ? tt("of.findCount", { i: "–", n }) : tt("of.notFound")) : "";
+  });
+  const keys = (e: KeyboardEvent) => {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (e.target === replIn) replaceOne();
+      else findGo(e.shiftKey ? -1 : 1);
+    } else if (e.key === "Escape") closeFind();
+  };
+  findIn.addEventListener("keydown", keys);
+  replIn.addEventListener("keydown", keys);
+  const fb = (ic: IconName, title: string, run: () => void) => h("button", { class: "of-btn", title, "aria-label": title, onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: run }, icon(ic, 15));
+  const tbx = (label: string, run: () => void) => h("button", { class: "of-btn of-wide dx-rbtn", onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: run }, label);
+  return h(
+    "div",
+    { class: "dx-find", hidden: true },
+    icon("search", 15),
+    findIn,
+    fb("arrowUp", tt("of.prev") + " (Shift+Enter)", () => findGo(-1)),
+    fb("arrowDown", tt("of.next") + " (Enter)", () => findGo(1)),
+    findInfo,
+    h("label", { class: "dx-check" }, findCase, tt("of.matchCase")),
+    h("span", { class: "dx-rpart" }, h("span", { class: "dx-rsep" }), replIn, tbx(tt("of.replace"), replaceOne), tbx(tt("of.replaceAll"), replaceAll)),
+    h("span", { class: "of-sp" }),
+    fb("x", tt("of.close") + " (Esc)", closeFind),
+  );
+}
 
 // ------------------------------------------------------------------ files
 async function confirmClose(): Promise<boolean> {
@@ -1961,57 +2070,150 @@ export function buildSheets(): HTMLElement {
       { label: tt("sh.bDouble"), run: () => setBorders("double") },
       { label: tt("sh.bNone"), run: () => setBorders("none") },
     ]);
-  const tplMenu = (e: MouseEvent) =>
-    showMenu(e.clientX, e.clientY, [
-      { label: tt("sh.newBlank"), run: () => void newBook() },
-      { sep: true },
-      ...SHEET_TEMPLATES.map((t) => ({ label: tt(t.key), run: () => void newBook(t.make) })),
-    ]);
-  const freezeMenu = (e: MouseEvent) =>
-    showMenu(e.clientX, e.clientY, [
-      { label: tt("sh.freezeHere"), run: () => apply(() => (sheet().freeze = { r: sel.ar, c: sel.ac })) },
-      { label: tt("sh.freezeRow"), run: () => apply(() => (sheet().freeze = { r: 1, c: 0 })) },
-      { label: tt("sh.freezeCol"), run: () => apply(() => (sheet().freeze = { r: 0, c: 1 })) },
-      { label: tt("sh.unfreeze"), run: () => apply(() => (sheet().freeze = { r: 0, c: 0 })) },
-    ]);
-  const bar = h(
-    "div",
-    { class: "of-bar" },
-    h("div", { class: "of-grp" },
-      h("button", { class: "of-btn of-wide", title: tt("of.new"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: tplMenu }, icon("plus", 15), tt("of.newShort"), icon("chevronDown", 11)),
-      tb("open", "open", tt("of.open") + " (Ctrl+O)", () => void openDialog()),
-      tb("save", "save", tt("of.save") + " (Ctrl+S)", () => void saveFile()),
-      tb("saveAs", "download", tt("of.saveAs") + " (Ctrl+Shift+S)", () => void saveAs()),
-      tb("print", "printer", tt("of.print") + " (Ctrl+P)", print),
-      tb("pdf", "fileDown", tt("of.pdf"), pdf),
-    ),
-    h("div", { class: "of-grp" }, tb("undo", "undo", tt("of.undo") + " (Ctrl+Z)", undo), tb("redo", "redo", tt("of.redo") + " (Ctrl+Y)", redo)),
-    h("div", { class: "of-grp" }, fontSel, sizeSel, tb("b", "bold", tt("of.bold") + " (Ctrl+B)", () => toggle("b")), tb("i", "italic", tt("of.italic") + " (Ctrl+I)", () => toggle("i")), tb("u", "underline", tt("of.underline") + " (Ctrl+U)", () => toggle("u")), tb("s", "strike", tt("of.strike"), () => toggle("s")),
-      colorBtn("baseline", tt("of.textColor"), () => book.style(sheet().cells.get(key(sel.ar, sel.ac))?.st).color, (c) => setStyle((s) => ({ ...s, color: c })), "#c00000"),
-      colorBtn("bucket", tt("sh.fill"), () => book.style(sheet().cells.get(key(sel.ar, sel.ac))?.st).fill, (c) => setStyle((s) => ({ ...s, fill: c })), "#ffff00"),
-      h("button", { class: "of-btn", title: tt("sh.borders"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: borderMenu }, icon("grid", 15), icon("chevronDown", 11)),
-    ),
-    h("div", { class: "of-grp" },
-      tb("hleft", "alignLeft", tt("of.alignLeft"), () => setStyle((s) => ({ ...s, h: s.h === "left" ? undefined : "left" }))),
-      tb("hcenter", "alignCenter", tt("of.alignCenter"), () => setStyle((s) => ({ ...s, h: s.h === "center" ? undefined : "center" }))),
-      tb("hright", "alignRight", tt("of.alignRight"), () => setStyle((s) => ({ ...s, h: s.h === "right" ? undefined : "right" }))),
-      tb("wrap", "wrap", tt("sh.wrap"), () => setStyle((s) => ({ ...s, wrap: !s.wrap || undefined, v: !s.wrap ? s.v ?? "top" : s.v }))),
-      tb("merge", "merge", tt("sh.merge"), mergeToggle),
-    ),
-    h("div", { class: "of-grp" }, fmtSel,
-      h("button", { class: "of-btn of-txt", title: tt("sh.decMore"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: () => decimals(1) }, ",00+"),
-      h("button", { class: "of-btn of-txt", title: tt("sh.decLess"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: () => decimals(-1) }, ",0−"),
-    ),
-    h("div", { class: "of-grp" },
-      h("button", { class: "of-btn of-txt of-sum", title: tt("sh.autosum"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: autoSum }, "Σ"),
-      h("button", { class: "of-btn of-wide", title: tt("sh.wordsHint"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: amountInWords }, tt("sh.wordsShort")),
-      h("button", { class: "of-btn", title: tt("sh.insRowAbove"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: () => insertRows(true) }, icon("listPlus", 15)),
-      h("button", { class: "of-btn", title: tt("sh.freeze"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: freezeMenu }, icon("pin", 15), icon("chevronDown", 11)),
-      h("button", { class: "of-btn", title: tt("sh.orient"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: () => { apply(() => (sheet().landscape = !sheet().landscape)); toast(sheet().landscape ? tt("sh.landscape") : tt("sh.portrait")); } }, icon("rectH", 15)),
-    ),
-    h("div", { class: "of-sp" }),
-    titleEl,
+  const nb = (cls: string, title: string, run: () => void, ...kids: (Node | string)[]) => h("button", { class: `of-btn ${cls}`, title, onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: run }, ...kids);
+  const menuAt = (items: () => MenuItem[]) => (e: MouseEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    showMenu(r.left, r.bottom + 2, items());
+  };
+  const hAlign = (a: "left" | "center" | "right") => setStyle((s) => ({ ...s, h: s.h === a ? undefined : a }));
+  const vAlign = (a: "top" | "middle" | "bottom") => setStyle((s) => ({ ...s, v: s.v === a ? undefined : a }));
+  const fileItems = (): MenuItem[] => [
+    { label: tt("of.new"), sub: () => [{ label: tt("sh.newBlank"), run: () => void newBook() }, { sep: true }, ...SHEET_TEMPLATES.map((t) => ({ label: tt(t.key), run: () => void newBook(t.make) }))] },
+    { label: tt("of.open"), shortcut: "Ctrl+O", run: () => void openDialog() },
+    { sep: true },
+    { label: tt("of.save"), shortcut: "Ctrl+S", run: () => void saveFile() },
+    { label: tt("of.saveAs"), shortcut: "Ctrl+Shift+S", run: () => void saveAs() },
+    { label: tt("of.pdf"), run: () => void pdf() },
+    { sep: true },
+    { label: tt("of.print"), shortcut: "Ctrl+P", run: print },
+  ];
+  const freezeItems = (): MenuItem[] => [
+    { label: tt("sh.freezeHere"), run: () => apply(() => (sheet().freeze = { r: sel.ar, c: sel.ac })) },
+    { label: tt("sh.freezeRow"), run: () => apply(() => (sheet().freeze = { r: 1, c: 0 })) },
+    { label: tt("sh.freezeCol"), run: () => apply(() => (sheet().freeze = { r: 0, c: 1 })) },
+    { label: tt("sh.unfreeze"), run: () => apply(() => (sheet().freeze = { r: 0, c: 0 })) },
+  ];
+  const clearItems = (): MenuItem[] => [
+    { label: tt("sh.clearValues"), shortcut: "Del", run: () => clearRange("values") },
+    { label: tt("sh.clearFormats"), run: () => clearRange("formats") },
+    { label: tt("sh.clearAll"), run: () => clearRange("all") },
+  ];
+  const orient = () => {
+    apply(() => (sheet().landscape = !sheet().landscape));
+    toast(sheet().landscape ? tt("sh.landscape") : tt("sh.portrait"));
+  };
+  const quick = h("div", { class: "rb-quick" },
+    tb("qsave", "save", tt("of.save") + " (Ctrl+S)", () => void saveFile()),
+    tb("undo", "undo", tt("of.undo") + " (Ctrl+Z)", undo),
+    tb("redo", "redo", tt("of.redo") + " (Ctrl+Y)", redo),
   );
+  const bar = ribbon({
+    fileLabel: tt("rb.file"),
+    file: fileItems,
+    right: [titleEl, quick],
+    tabs: [
+      {
+        id: "home",
+        label: tt("rb.home"),
+        groups: [
+          { label: tt("rb.gClip"), items: [rows(
+            [tb("cut", "razor", tt("of.cut") + " (Ctrl+X)", () => (kb.focus(), document.execCommand("cut"))), tb("copy", "copy", tt("of.copy") + " (Ctrl+C)", () => (kb.focus(), document.execCommand("copy")))],
+            [tb("undo2", "undo", tt("of.undo") + " (Ctrl+Z)", undo), tb("redo2", "redo", tt("of.redo") + " (Ctrl+Y)", redo)],
+          )] },
+          { label: tt("rb.gFont"), items: [rows(
+            [fontSel, sizeSel],
+            [
+              tb("b", "bold", tt("of.bold") + " (Ctrl+B)", () => toggle("b")),
+              tb("i", "italic", tt("of.italic") + " (Ctrl+I)", () => toggle("i")),
+              tb("u", "underline", tt("of.underline") + " (Ctrl+U)", () => toggle("u")),
+              tb("s", "strike", tt("of.strike"), () => toggle("s")),
+              h("button", { class: "of-btn", title: tt("sh.borders"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: borderMenu }, icon("grid", 15), icon("chevronDown", 11)),
+              colorBtn("bucket", tt("sh.fill"), () => book.style(sheet().cells.get(key(sel.ar, sel.ac))?.st).fill, (c) => setStyle((s) => ({ ...s, fill: c })), "#ffff00"),
+              colorBtn("baseline", tt("of.textColor"), () => book.style(sheet().cells.get(key(sel.ar, sel.ac))?.st).color, (c) => setStyle((s) => ({ ...s, color: c })), "#c00000"),
+            ],
+          )] },
+          { label: tt("rb.gAlign"), items: [rows(
+            [tb("vtop", "vTop", tt("of.top"), () => vAlign("top")), tb("vmiddle", "vMid", tt("of.middle"), () => vAlign("middle")), tb("vbottom", "vBot", tt("of.bottom"), () => vAlign("bottom")), tb("wrap", "wrap", tt("sh.wrap"), () => setStyle((s) => ({ ...s, wrap: !s.wrap || undefined, v: !s.wrap ? s.v ?? "top" : s.v })))],
+            [tb("hleft", "alignLeft", tt("of.alignLeft"), () => hAlign("left")), tb("hcenter", "alignCenter", tt("of.alignCenter"), () => hAlign("center")), tb("hright", "alignRight", tt("of.alignRight"), () => hAlign("right")), tb("merge", "cellMerge", tt("sh.merge"), mergeToggle)],
+          )] },
+          { label: tt("rb.gNumber"), items: [rows(
+            [fmtSel],
+            [
+              nb("of-txt", tt("sh.currency"), () => setStyle((s) => ({ ...s, fmt: '#,##0.00\\ "грн."' })), "₴"),
+              tb("pct", "percent", tt("sh.percent"), () => setStyle((s) => ({ ...s, fmt: "0%" }))),
+              nb("of-txt", tt("sh.decMore"), () => decimals(1), ",00+"),
+              nb("of-txt", tt("sh.decLess"), () => decimals(-1), ",0−"),
+            ],
+          )] },
+          { label: tt("rb.gCells"), items: [
+            big("insRow", tt("sh.insRow"), tt("sh.insRowAbove"), () => insertRows(true)),
+            big("insCol", tt("sh.insCol"), tt("sh.insColLeft"), () => insertCols(true)),
+            rows([nb("of-wide", tt("sh.delRows"), deleteRows, icon("trash", 15), tt("sh.delRows"))], [nb("of-wide", tt("sh.delCols"), deleteCols, icon("trash", 15), tt("sh.delCols"))]),
+          ] },
+          { label: tt("rb.gEdit"), items: [
+            big("sigma", tt("sh.sum"), tt("sh.autosum"), autoSum),
+            rows(
+              [nb("of-wide", tt("sh.sortAsc"), () => sortRange(1), icon("sortAz", 15), "А→Я"), nb("of-wide", tt("of.find") + " (Ctrl+F)", () => openFind(false), icon("search", 15), tt("of.find"))],
+              [nb("of-wide", tt("sh.sortDesc"), () => sortRange(-1), icon("sortZa", 15), "Я→А"), h("button", { class: "of-btn of-wide", title: tt("sh.clearAll"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: menuAt(clearItems) }, icon("eraser", 15), tt("sh.clearAll"), icon("chevronDown", 11))],
+            ),
+          ] },
+        ],
+      },
+      {
+        id: "insert",
+        label: tt("rb.insert"),
+        groups: [
+          { label: tt("rb.gCells"), items: [
+            big("insRow", tt("sh.insRow"), tt("sh.insRowAbove"), () => insertRows(true)),
+            big("insCol", tt("sh.insCol"), tt("sh.insColLeft"), () => insertCols(true)),
+          ] },
+          { label: tt("rb.gFunc"), items: [
+            big("fn", tt("sh.function"), tt("sh.fnHelp"), () => fnHelp()),
+            big("sigma", tt("sh.sum"), tt("sh.autosum"), autoSum),
+            big("caseSm", tt("sh.wordsShort"), tt("sh.wordsHint"), amountInWords),
+          ] },
+        ],
+      },
+      {
+        id: "layout",
+        label: tt("rb.layout"),
+        groups: [
+          { label: tt("rb.gPage"), items: [big("rectH", tt("dx.orient"), tt("sh.orient"), orient)] },
+          { label: tt("rb.gPrint"), items: [big("printer", tt("of.print"), tt("of.print") + " (Ctrl+P)", print), big("fileDown", "PDF", tt("of.pdf"), () => void pdf())] },
+        ],
+      },
+      {
+        id: "data",
+        label: tt("rb.data"),
+        groups: [
+          { label: tt("rb.gSort"), items: [big("sortAz", "А → Я", tt("sh.sortAsc"), () => sortRange(1)), big("sortZa", "Я → А", tt("sh.sortDesc"), () => sortRange(-1))] },
+          { label: tt("rb.gEdit"), items: [big("search", tt("of.find"), tt("of.find") + " (Ctrl+F)", () => openFind(false)), big("patch", tt("of.replace"), tt("of.replace") + " (Ctrl+H)", () => openFind(true))] },
+        ],
+      },
+      {
+        id: "view",
+        label: tt("rb.view"),
+        groups: [
+          { label: tt("rb.gZoom"), items: [
+            big("zoomIn", "100%", "100%", () => zoomBy(1 / z)),
+            rows([tb("zin", "plus", tt("of.zoomIn") + " (Ctrl+wheel)", () => zoomBy(1.1))], [tb("zout", "line", tt("of.zoomOut") + " (Ctrl+wheel)", () => zoomBy(1 / 1.1))]),
+          ] },
+          { label: tt("rb.gShowView"), items: [big("grid", tt("sh.gridlines"), tt("sh.gridlines"), () => {
+            gridOn = !gridOn;
+            toolBtns.get("gridBig")?.classList.toggle("on", gridOn);
+            schedule();
+          })] },
+          { label: tt("rb.gWindow"), items: [bigMenu("freeze", tt("sh.freeze"), tt("sh.freeze"), freezeItems)] },
+        ],
+      },
+    ],
+  }).el;
+  const gridBig = bar.querySelector<HTMLButtonElement>('.rb-big[title="' + tt("sh.gridlines") + '"]');
+  if (gridBig) {
+    gridBig.classList.add("on");
+    toolBtns.set("gridBig", gridBig);
+  }
+  findBar = buildFind();
   nameBox = h("input", { class: "inp sh-name", spellcheck: false, title: tt("sh.nameBox") }) as HTMLInputElement;
   nameBox.addEventListener("keydown", (e) => {
     e.stopPropagation();
@@ -2089,7 +2291,7 @@ export function buildSheets(): HTMLElement {
   }).observe(view);
   tabsEl = h("div", { class: "sh-tabs" });
   statusEl = h("div", { class: "sh-status" });
-  root = h("div", { class: "office sheets", hidden: true }, bar, fbar, view, h("div", { class: "sh-foot" }, tabsEl, statusEl));
+  root = h("div", { class: "office sheets", hidden: true, style: "--tint: #20a565" }, bar, findBar, fbar, view, h("div", { class: "sh-foot" }, tabsEl, statusEl));
   relayout();
   buildTabs();
   refreshBars();

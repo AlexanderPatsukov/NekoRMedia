@@ -2,6 +2,7 @@
 // the mouse, text typed in place, and a full-screen show. Reading and writing the file is pptx.ts; this is the window.
 import { h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { askSave, baseName, extOf, pickFile, readPath, saveBytes, savePdf, printHtml, type Opened } from "./files";
+import { big, bigMenu, ribbon, rows } from "./ribbon";
 import { tt, type I18nOff } from "./l10n";
 import { DESIGNS, copyShape, newPackage, newSlide, parasHtml, presetPath, readPkg, readPptx, solidOf, writePptx, type Deck, type Para, type Run, type Shape, type Slide } from "./pptx";
 import { isCfb } from "./cfb";
@@ -736,6 +737,19 @@ function dupSel() {
   copySel();
   paste();
 }
+/** the selected shape against the slide's edges or middle; a rotated shape goes by its own box */
+function alignToSlide(how: "l" | "c" | "r" | "t" | "m" | "b") {
+  if (!sel) return;
+  push();
+  if (how === "l") sel.x = 0;
+  else if (how === "c") sel.x = (deck.w - sel.w) / 2;
+  else if (how === "r") sel.x = deck.w - sel.w;
+  else if (how === "t") sel.y = 0;
+  else if (how === "m") sel.y = (deck.h - sel.h) / 2;
+  else sel.y = deck.h - sel.h;
+  sel.mod = { ...sel.mod, xfrm: true };
+  changed();
+}
 function nudge(dx: number, dy: number) {
   if (!sel) return;
   push();
@@ -1324,53 +1338,140 @@ export function buildSlides(): HTMLElement {
     { label: tt("sl.fromStart"), shortcut: "F5", run: () => startShow(0) },
     { label: tt("sl.fromHere"), shortcut: "Shift+F5", run: () => startShow(cur) },
   ];
-  const bar = h(
-    "div",
-    { class: "of-bar" },
-    h("div", { class: "of-grp" },
-      menuBtn("new", tt("of.newShort"), "plus", tt("of.new"), newItems),
-      btn("open", "open", tt("of.open") + " (Ctrl+O)", () => void openDialog()),
-      btn("save", "save", tt("of.save") + " (Ctrl+S)", () => void saveFile()),
-      btn("saveAs", "download", tt("of.saveAs") + " (Ctrl+Shift+S)", () => void saveAs()),
-      btn("print", "printer", tt("dx.print") + " (Ctrl+P)", print),
-      btn("pdf", "fileDown", tt("of.pdf"), pdf),
-    ),
-    h("div", { class: "of-grp" }, btn("undo", "undo", tt("of.undo") + " (Ctrl+Z)", undo), btn("redo", "redo", tt("of.redo") + " (Ctrl+Y)", redo)),
-    h("div", { class: "of-grp" },
-      menuBtn("addSlide", tt("sl.slideShort"), "plus", tt("sl.newSlide") + " (Ctrl+M)", () => [{ label: tt("sl.newSlide"), shortcut: "Ctrl+M", run: () => addSlide() }, { sep: true }, ...layoutItems(), { sep: true }, { label: tt("sl.dupSlide"), run: () => dupSlide() }, { label: tt("sl.delSlide"), run: () => delSlide() }]),
-    ),
-    h("div", { class: "of-grp" },
-      btn("text", "type", tt("sl.textBox"), () => addShape("textBox")),
-      menuBtn("shape", null, "shapes", tt("sl.shape"), shapeItems),
-      btn("img", "imagePlus", tt("sl.image"), () => void addImage()),
-    ),
-    h("div", { class: "of-grp" }, fontSel, sizeSel),
-    h("div", { class: "of-grp" },
-      btn("b", "bold", tt("of.bold") + " (Ctrl+B)", () => toggle("b")),
-      btn("i", "italic", tt("of.italic") + " (Ctrl+I)", () => toggle("i")),
-      btn("u", "underline", tt("of.underline") + " (Ctrl+U)", () => toggle("u")),
-      btn("s", "strike", tt("of.strike"), () => toggle("s")),
-      menuBtn("color", null, "baseline", tt("of.textColor"), () => colorItems((c) => c && setColor(c))),
-    ),
-    h("div", { class: "of-grp" },
-      btn("aleft", "alignLeft", tt("of.alignLeft"), () => setAlign("l")),
-      btn("acenter", "alignCenter", tt("of.alignCenter"), () => setAlign("ctr")),
-      btn("aright", "alignRight", tt("of.alignRight"), () => setAlign("r")),
-      btn("ajustify", "alignJustify", tt("dx.justify"), () => setAlign("just")),
-      btn("ul", "list", tt("dx.bullets"), () => setList("bu")),
-      btn("ol", "queue", tt("dx.numbering"), () => setList("num")),
-    ),
-    h("div", { class: "of-grp" },
-      menuBtn("fill", null, "bucket", tt("sl.fill"), () => colorItems(setFill, "sl.noFill")),
-      menuBtn("lineC", null, "pen", tt("sl.line"), lineItems),
-      menuBtn("front", null, "layers", tt("sl.order"), orderItems),
-      btn("del", "trash", tt("sl.delete") + " (Delete)", removeSel),
-      menuBtn("bg", null, "palette", tt("sl.bg"), () => colorItems((c) => c && setBg(c))),
-    ),
-    h("div", { class: "of-grp" }, menuBtn("show", tt("sl.show"), "playAction", tt("sl.show") + " (F5)", showItems)),
-    h("div", { class: "of-sp" }),
-    titleEl,
+  const slideItems = (): MenuItem[] => [{ label: tt("sl.newSlide"), shortcut: "Ctrl+M", run: () => addSlide() }, { sep: true }, ...layoutItems()];
+  const alignItems = (): MenuItem[] => [
+    { label: tt("of.alignLeft"), run: () => alignToSlide("l") },
+    { label: tt("of.alignCenter"), run: () => alignToSlide("c") },
+    { label: tt("of.alignRight"), run: () => alignToSlide("r") },
+    { sep: true },
+    { label: tt("of.top"), run: () => alignToSlide("t") },
+    { label: tt("of.middle"), run: () => alignToSlide("m") },
+    { label: tt("of.bottom"), run: () => alignToSlide("b") },
+  ];
+  const fileItems = (): MenuItem[] => [
+    { label: tt("of.new"), sub: newItems },
+    { label: tt("of.open"), shortcut: "Ctrl+O", run: () => void openDialog() },
+    { sep: true },
+    { label: tt("of.save"), shortcut: "Ctrl+S", run: () => void saveFile() },
+    { label: tt("of.saveAs"), shortcut: "Ctrl+Shift+S", run: () => void saveAs() },
+    { label: tt("of.pdf"), run: () => void pdf() },
+    { sep: true },
+    { label: tt("dx.print"), shortcut: "Ctrl+P", run: print },
+  ];
+  const quick = h("div", { class: "rb-quick" },
+    btn("qsave", "save", tt("of.save") + " (Ctrl+S)", () => void saveFile()),
+    btn("undo", "undo", tt("of.undo") + " (Ctrl+Z)", undo),
+    btn("redo", "redo", tt("of.redo") + " (Ctrl+Y)", redo),
+    btn("qshow", "showSlides", tt("sl.fromStart") + " (F5)", () => startShow(0)),
   );
+  const bar = ribbon({
+    fileLabel: tt("rb.file"),
+    file: fileItems,
+    right: [titleEl, quick],
+    tabs: [
+      {
+        id: "home",
+        label: tt("rb.home"),
+        groups: [
+          { label: tt("rb.gClip"), items: [rows(
+            [btn("cut", "razor", tt("sl.cut") + " (Ctrl+X)", () => copySel(true)), btn("copy", "copy", tt("sl.copy") + " (Ctrl+C)", () => copySel())],
+            [btn("paste", "clipboard", tt("sl.paste") + " (Ctrl+V)", paste), btn("dup", "copy", tt("sl.dupShape") + " (Ctrl+D)", dupSel)],
+          )] },
+          { label: tt("rb.gSlides"), items: [
+            bigMenu("plus", tt("sl.slideShort"), tt("sl.newSlide") + " (Ctrl+M)", slideItems),
+            rows(
+              [menuBtn("layout", tt("sl.layout"), "layout", tt("sl.layout"), layoutItems)],
+              [h("button", { class: "of-btn of-wide", title: tt("sl.dupSlide"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: () => dupSlide() }, icon("copy", 15), tt("sl.dupSlide"))],
+            ),
+          ] },
+          { label: tt("rb.gFont"), items: [rows(
+            [fontSel, sizeSel],
+            [
+              btn("b", "bold", tt("of.bold") + " (Ctrl+B)", () => toggle("b")),
+              btn("i", "italic", tt("of.italic") + " (Ctrl+I)", () => toggle("i")),
+              btn("u", "underline", tt("of.underline") + " (Ctrl+U)", () => toggle("u")),
+              btn("s", "strike", tt("of.strike"), () => toggle("s")),
+              menuBtn("color", null, "baseline", tt("of.textColor"), () => colorItems((c) => c && setColor(c))),
+            ],
+          )] },
+          { label: tt("rb.gPara"), items: [rows(
+            [btn("ul", "list", tt("dx.bullets"), () => setList("bu")), btn("ol", "queue", tt("dx.numbering"), () => setList("num"))],
+            [
+              btn("aleft", "alignLeft", tt("of.alignLeft"), () => setAlign("l")),
+              btn("acenter", "alignCenter", tt("of.alignCenter"), () => setAlign("ctr")),
+              btn("aright", "alignRight", tt("of.alignRight"), () => setAlign("r")),
+              btn("ajustify", "alignJustify", tt("dx.justify"), () => setAlign("just")),
+            ],
+          )] },
+          { label: tt("rb.gDraw"), items: [
+            big("type", tt("sl.textBox"), tt("sl.textBox"), () => addShape("textBox")),
+            bigMenu("shapes", tt("sl.shape"), tt("sl.shape"), shapeItems),
+            rows(
+              [menuBtn("fill", null, "bucket", tt("sl.fill"), () => colorItems(setFill, "sl.noFill")), menuBtn("lineC", null, "pen", tt("sl.line"), lineItems)],
+              [menuBtn("front", null, "layers", tt("sl.order"), orderItems), btn("del", "trash", tt("sl.delete") + " (Delete)", removeSel)],
+            ),
+          ] },
+          { label: tt("rb.gShow"), items: [big("showSlides", tt("sl.show"), tt("sl.fromStart") + " (F5)", () => startShow(0))] },
+        ],
+      },
+      {
+        id: "insert",
+        label: tt("rb.insert"),
+        groups: [
+          { label: tt("rb.gSlides"), items: [bigMenu("plus", tt("sl.slideShort"), tt("sl.newSlide") + " (Ctrl+M)", slideItems)] },
+          { label: tt("rb.gIllus"), items: [big("imagePlus", tt("sl.image"), tt("sl.image"), () => void addImage()), bigMenu("shapes", tt("sl.shape"), tt("sl.shape"), shapeItems)] },
+          { label: tt("rb.gText"), items: [big("type", tt("sl.textBox"), tt("sl.textBox"), () => addShape("textBox"))] },
+        ],
+      },
+      {
+        id: "design",
+        label: tt("rb.gDesigns"),
+        groups: [
+          { label: tt("rb.gDesigns"), items: DESIGNS.map((d, i) => big("palette", tt(d.key as I18nOff).replace(/^[^:]*:\s*/, ""), tt(d.key as I18nOff), () => void newDeck(i))) },
+          { label: tt("sl.bg"), items: [bigMenu("bucket", tt("sl.bg"), tt("sl.bg"), () => colorItems((c) => c && setBg(c)))] },
+        ],
+      },
+      {
+        id: "arrange",
+        label: tt("rb.gArrange"),
+        groups: [
+          { label: tt("sl.order"), items: [
+            big("toFront", tt("sl.front"), tt("sl.front"), () => order("front")),
+            big("toBack", tt("sl.back"), tt("sl.back"), () => order("back")),
+            rows([btn("fwd", "arrowUp", tt("sl.forward"), () => order("up"))], [btn("bwd", "arrowDown", tt("sl.backward"), () => order("down"))]),
+          ] },
+          { label: tt("rb.gAlign"), items: [rows(
+            [btn("al", "alLeft", tt("of.alignLeft"), () => alignToSlide("l")), btn("ac", "alCenterH", tt("of.alignCenter"), () => alignToSlide("c")), btn("ar", "alRight", tt("of.alignRight"), () => alignToSlide("r"))],
+            [btn("at", "alTop", tt("of.top"), () => alignToSlide("t")), btn("am", "alMid", tt("of.middle"), () => alignToSlide("m")), btn("ab", "alBottom", tt("of.bottom"), () => alignToSlide("b"))],
+          ), bigMenu("layout", tt("rb.gAlign"), tt("rb.gAlign"), alignItems)] },
+        ],
+      },
+      {
+        id: "show",
+        label: tt("sl.show"),
+        groups: [
+          { label: tt("rb.gShow"), items: [
+            big("showSlides", tt("sl.fromStart"), tt("sl.fromStart") + " (F5)", () => startShow(0)),
+            big("playAction", tt("sl.fromHere"), tt("sl.fromHere") + " (Shift+F5)", () => startShow(cur)),
+          ] },
+        ],
+      },
+      {
+        id: "view",
+        label: tt("rb.view"),
+        groups: [
+          { label: tt("rb.gZoom"), items: [
+            big("fit", tt("dx.onePage"), tt("dx.onePage"), () => {
+              fit = true;
+              renderStage();
+            }),
+            big("zoomIn", "100%", "100%", () => zoomTo(1)),
+            rows([btn("zin", "plus", tt("of.zoomIn") + " (Ctrl+wheel)", () => zoomTo(zoom * 1.15))], [btn("zout", "line", tt("of.zoomOut") + " (Ctrl+wheel)", () => zoomTo(zoom / 1.15))]),
+          ] },
+        ],
+      },
+    ],
+  }).el;
   panelEl = h("div", { class: "sl-panel", tabindex: "0" });
   slideHost = h("div", { class: "sl-host" });
   stageEl = h("div", { class: "sl-stage", tabindex: "0" }, slideHost);
@@ -1441,7 +1542,7 @@ export function buildSlides(): HTMLElement {
     if (shown && editing) refresh();
   });
   statusEl = h("div", { class: "dx-status" });
-  root = h("div", { class: "office slides", hidden: true }, bar, h("div", { class: "sl-main" }, panelEl, stageEl), statusEl, h("style", {}, SLIDE_CSS));
+  root = h("div", { class: "office slides", hidden: true, style: "--tint: #f08c00" }, bar, h("div", { class: "sl-main" }, panelEl, stageEl), statusEl, h("style", {}, SLIDE_CSS));
   new ResizeObserver(() => {
     if (shown && fit && !editing) renderStage();
   }).observe(stageEl);
