@@ -1,7 +1,7 @@
 // Layer styles, as in Photoshop: drop shadow, outer glow, inner shadow, inner glow, colour and gradient overlays,
 // stroke, bevel and emboss, plus fill opacity. They are drawn live from the layer's pixels (nothing is baked in),
 // computed on the part of the document the layer covers, and cached until the pixels or the settings change.
-import { canvas, ctx2d, maskBounds, type Blend, type Layer } from "./doc";
+import { canvas, cloneCanvas, ctx2d, maskBounds, type Blend, type Layer, type Rect } from "./doc";
 import { addStops, type Grad } from "./gradient";
 import { cssBlend } from "./gpu";
 
@@ -427,6 +427,13 @@ interface Parts {
   under: Part[];
   body: HTMLCanvasElement;
   over: Part[];
+  /** the layer's bounds the gradient overlay was laid over */
+  b: [number, number, number, number];
+  /**
+   * What of the part canvases changed since the graphics card last took them (in their own coordinates): left out,
+   * all of it (new canvases); null, nothing.
+   */
+  changed?: Rect | null;
 }
 
 /** How far outside the layer's pixels the style reaches. */
@@ -442,6 +449,24 @@ function reach(fx: LayerFx): number {
   return Math.ceil(m);
 }
 
+/** How far a change of the layer's pixels can change its style (the effects' blurs, offsets and distances). */
+function influence(fx: LayerFx): number {
+  let m = 1;
+  const at = (on: boolean, v: number) => {
+    if (on) m = Math.max(m, v);
+  };
+  // a blur of radius r (sigma r/2) fades out within 1.5 r; a spread grows the shape by up to its size first
+  at(fx.dropShadow.on, fx.dropShadow.distance + fx.dropShadow.size * 2.5);
+  at(fx.outerGlow.on, fx.outerGlow.size * 2.5);
+  at(fx.innerGlow.on, fx.innerGlow.size * 2.5);
+  at(fx.innerShadow.on, fx.innerShadow.distance + fx.innerShadow.size * 2.5);
+  at(fx.satin.on, fx.satin.distance + fx.satin.size * 2);
+  at(fx.stroke.on, fx.stroke.size);
+  const S = Math.max(1, fx.bevel.size);
+  at(fx.bevel.on, S + Math.round(S * 0.25 + fx.bevel.soften) + 1);
+  return Math.ceil(m) + 4;
+}
+
 function build(src: HTMLCanvasElement, fx: LayerFx): Parts | null {
   const b = maskBounds(src);
   if (!b) return null;
@@ -450,6 +475,11 @@ function build(src: HTMLCanvasElement, fx: LayerFx): Parts | null {
     y = Math.max(0, b[1] - m);
   const w = Math.min(src.width, b[0] + b[2] + m) - x,
     h = Math.min(src.height, b[1] + b[3] + m) - y;
+  return buildIn(src, fx, x, y, w, h, b);
+}
+
+/** The style's parts on one part of the layer (`b`: the layer's bounds, for the gradient overlay). */
+function buildIn(src: HTMLCanvasElement, fx: LayerFx, x: number, y: number, w: number, h: number, b: [number, number, number, number]): Parts {
   const crop = canvas(w, h);
   ctx2d(crop).drawImage(src, -x, -y);
   const c: Crop = { x, y, w, h, src: crop, alpha: ctx2d(crop).getImageData(0, 0, w, h).data };
@@ -578,15 +608,139 @@ function build(src: HTMLCanvasElement, fx: LayerFx): Parts | null {
     });
   }
   if (fx.bevel.on) over.push(...bevelParts(c, fx.bevel));
-  return { x, y, under, body, over };
+  return { x, y, under, body, over, b };
+}
+
+const canvasesOf = (p: Parts) => [...p.under.map((q) => q.c), p.body, ...p.over.map((q) => q.c)];
+
+function cloneParts(p: Parts): Parts {
+  const cp = (q: Part) => ({ ...q, c: cloneCanvas(q.c) });
+  return { x: p.x, y: p.y, under: p.under.map(cp), body: cloneCanvas(p.body), over: p.over.map(cp), b: p.b };
+}
+
+/** Makes the parts cover x0..x1, y0..y1 (pixels painted beyond the layer's old ones), with room to spare. */
+function grow(p: Parts, x0: number, y0: number, x1: number, y1: number, W: number, H: number) {
+  const w = p.body.width,
+    h = p.body.height;
+  if (x0 >= p.x && y0 >= p.y && x1 <= p.x + w && y1 <= p.y + h) return;
+  const pad = 256;
+  const nx = x0 < p.x ? Math.max(0, x0 - pad) : p.x,
+    ny = y0 < p.y ? Math.max(0, y0 - pad) : p.y;
+  const nw = (x1 > p.x + w ? Math.min(W, x1 + pad) : p.x + w) - nx,
+    nh = (y1 > p.y + h ? Math.min(H, y1 + pad) : p.y + h) - ny;
+  const moved = (c: HTMLCanvasElement) => {
+    const o = canvas(nw, nh);
+    ctx2d(o).drawImage(c, p.x - nx, p.y - ny);
+    return o;
+  };
+  for (const q of [...p.under, ...p.over]) q.c = moved(q.c);
+  p.body = moved(p.body);
+  p.x = nx;
+  p.y = ny;
+  p.changed = undefined;
+}
+
+/**
+ * Works the style out again only around `r`, the part of the layer's pixels that changed (a brush stroke): what
+ * changes is within the effects' reach of it, and what that depends on within their reach again. False: not
+ * possible here (the parts then have to be built anew).
+ */
+function patch(p: Parts, src: HTMLCanvasElement, fx: LayerFx, r: Rect): boolean {
+  const W = src.width,
+    H = src.height;
+  const M = influence(fx);
+  const ix0 = Math.max(0, Math.floor(r[0]) - M),
+    iy0 = Math.max(0, Math.floor(r[1]) - M);
+  const ix1 = Math.min(W, Math.ceil(r[0] + r[2]) + M),
+    iy1 = Math.min(H, Math.ceil(r[1] + r[3]) + M);
+  const iw = ix1 - ix0,
+    ih = iy1 - iy0;
+  if (iw <= 0 || ih <= 0) return true;
+  // a gradient overlay is laid over the whole layer: once its bounds change, all of it changes
+  let b = p.b;
+  if (fx.gradientOverlay.on) {
+    const nb = maskBounds(src);
+    if (!nb || nb.some((v, i) => v !== b[i])) return false;
+    b = nb;
+  }
+  const ox0 = Math.max(0, ix0 - M),
+    oy0 = Math.max(0, iy0 - M);
+  const ow = Math.min(W, ix1 + M) - ox0,
+    oh = Math.min(H, iy1 + M) - oy0;
+  const q = buildIn(src, fx, ox0, oy0, ow, oh, b);
+  if (q.under.length !== p.under.length || q.over.length !== p.over.length) return false;
+  grow(p, ix0, iy0, ix1, iy1, W, H);
+  const from = canvasesOf(q),
+    to = canvasesOf(p);
+  for (let i = 0; i < to.length; i++) {
+    const g = ctx2d(to[i]);
+    g.clearRect(ix0 - p.x, iy0 - p.y, iw, ih);
+    g.drawImage(from[i], ix0 - ox0, iy0 - oy0, iw, ih, ix0 - p.x, iy0 - p.y, iw, ih);
+  }
+  const part: Rect = [ix0 - p.x, iy0 - p.y, iw, ih];
+  if (p.changed === null) p.changed = part;
+  else if (p.changed) {
+    const c = p.changed;
+    const x = Math.min(c[0], part[0]),
+      y = Math.min(c[1], part[1]);
+    p.changed = [x, y, Math.max(c[0] + c[2], part[0] + part[2]) - x, Math.max(c[1] + c[3], part[1] + part[3]) - y];
+  }
+  return true;
 }
 
 const cache = new WeakMap<HTMLCanvasElement, { key: string; parts: Parts | null }>();
-/** A styled layer's parts (cached per pixels and settings); the GPU compositor blends them. */
+
+/**
+ * Changes to canvases since their style was worked out: a canvas painted on in place (`fxTouch`), or a new one that is
+ * another with one part changed (`fxDerive`: a stroke's live view of the layer). `r` left out: all of it.
+ */
+const notes = new WeakMap<HTMLCanvasElement, { base?: HTMLCanvasElement; r?: Rect }>();
+
+/** `c` was changed in place within `r` (left out: anywhere). */
+export function fxTouch(c: HTMLCanvasElement, r?: Rect) {
+  const n = notes.get(c);
+  if (!n) {
+    notes.set(c, { r });
+    return;
+  }
+  const a = n.r;
+  if (!a || !r) n.r = undefined;
+  else {
+    const x = Math.min(a[0], r[0]),
+      y = Math.min(a[1], r[1]);
+    n.r = [x, y, Math.max(a[0] + a[2], r[0] + r[2]) - x, Math.max(a[1] + a[3], r[1] + r[3]) - y];
+  }
+}
+
+/** `c` is `base` with only `r` changed. */
+export function fxDerive(c: HTMLCanvasElement, base: HTMLCanvasElement, r: Rect) {
+  if (c !== base && !notes.has(base)) notes.set(c, { base, r });
+}
+
+/** What changed on `c` since the last call (and from what it was made), if anything. */
+export function fxTake(c: HTMLCanvasElement) {
+  const n = notes.get(c);
+  if (n) notes.delete(c);
+  return n;
+}
+
+/**
+ * A styled layer's parts (cached per pixels and settings; a change to a part of the pixels works out only the style
+ * around it); the GPU compositor blends them.
+ */
 export function partsOf(src: HTMLCanvasElement, fx: LayerFx): Parts | null {
   const key = JSON.stringify(fx);
-  const hit = cache.get(src);
-  if (hit && hit.key === key) return hit.parts;
+  const n = fxTake(src);
+  let hit = cache.get(src);
+  if (!hit && n?.base && n.r) {
+    // a stroke's live view: the layer's parts as they were, then the stroke's part again
+    const was = cache.get(n.base);
+    if (was?.parts && was.key === key && !notes.has(n.base)) cache.set(src, (hit = { key, parts: cloneParts(was.parts) }));
+  }
+  if (hit && hit.key === key) {
+    if (!n) return hit.parts;
+    if (n.r && hit.parts && patch(hit.parts, src, fx, n.r)) return hit.parts;
+  }
   const parts = build(src, fx);
   cache.set(src, { key, parts });
   return parts;
