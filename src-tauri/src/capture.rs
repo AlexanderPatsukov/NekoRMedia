@@ -583,14 +583,15 @@ impl CaptureConfig {
         self.fast && !self.own_capture && self.live() && !self.hud && self.slots == [0] && one_screen && p.visible && p.rect == [0, 0, w as i32, h as i32] && p.crop == [0.0; 4] && d3d11_encoder(&self.encoder)
     }
     /// Whether the canvas can be built here (on the graphics card or the processor) rather than by ffmpeg: every slot
-    /// shows a window grabbed by Windows Graphics Capture or the avatar (cameras, displays and GDI grabs are not drawn
-    /// here yet).
+    /// shows a window grabbed by Windows Graphics Capture, the avatar, or (on the graphics card only, which reads it by
+    /// Desktop Duplication itself) a display (cameras and GDI grabs are not drawn here yet).
     fn compose_fits(&self) -> bool {
         self.has_video()
             && !self.fast_path()
             && self.slots.iter().all(|&si| match self.sources.get(si) {
                 Some(Source::Window(w)) => w.wgc() && !w.test,
                 Some(Source::Avatar(_)) => true,
+                Some(Source::Screen(s)) => self.gpu && cfg!(windows) && !s.gdi && !s.test,
                 _ => false,
             })
     }
@@ -2019,10 +2020,13 @@ fn start_canvas(cfg: &mut CaptureConfig, fps: u32, store: &Arc<HudStore>, stop: 
                     Some(gpu::Src::Window { spec: w.clone(), frame: game_size(own, canvas) })
                 }
                 Source::Avatar(av) => Some(gpu::Src::Avatar { frame: av.size() }),
+                Source::Screen(s) => Some(gpu::Src::Screen { index: s.index, region: s.region, cursor: s.cursor, frame: (s.width.max(2) & !1, s.height.max(2) & !1) }),
                 _ => None,
             }
         })
         .collect();
+    // a display is read on the graphics card only: without it ffmpeg builds the canvas
+    let screens = cfg.slots.iter().any(|&si| matches!(cfg.sources.get(si), Some(Source::Screen(_))));
     let ctl = Arc::new(Ctl::default());
     ctl.want.lock().unwrap().place = cfg.place.clone();
     let scene = gpu::Scene { background: cfg.background.clone(), srcs, slots: cfg.slots.clone(), planes: cfg.planes() };
@@ -2039,11 +2043,15 @@ fn start_canvas(cfg: &mut CaptureConfig, fps: u32, store: &Arc<HudStore>, stop: 
                 cfg.canvas_feed = Some((f, true));
                 return Ok((t, ctl));
             }
+            Err(e) if screens => anyhow::bail!("graphics card: {e}"),
             Err(e) => notes.push(format!("graphics card: {e}; the canvas is built on the processor")),
         }
     }
     #[cfg(not(windows))]
     let _ = &notes;
+    if screens {
+        anyhow::bail!("a display is drawn on the graphics card only");
+    }
     let (l, f) = feed()?;
     let t = cpu::start(l, f.clone(), bin.to_path_buf(), scene, store.clone(), ctl.clone(), stop.clone())?;
     cfg.canvas_feed = Some((f, false));
@@ -3517,8 +3525,47 @@ mod tests {
         c.slots.pop();
         c.sources[0] = Source::Window(window("Old", None, true));
         assert!(!c.compose_fits());
+        // a display: on the graphics card (which reads it itself), not the processor; a GDI or test one never
         c.sources[0] = screen(2560, 1440, false);
+        c.gpu = true;
+        assert_eq!(c.compose_fits(), cfg!(windows));
+        c.gpu = false;
         assert!(!c.compose_fits());
+        c.gpu = true;
+        c.sources[0] = screen(2560, 1440, true);
+        assert!(!c.compose_fits());
+        c.sources[0] = Source::Screen(ScreenSrc { gdi: true, ..ScreenSrc { index: 0, width: 2560, height: 1440, region: None, cursor: true, gdi: false, test: false, feed: None } });
+        assert!(!c.compose_fits());
+    }
+
+    /// A run's scene of a real display and the avatar is built on the graphics card (the display read there too). By
+    /// hand: `cargo test display_scene_on_the_card -- --ignored`.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn display_scene_on_the_card() {
+        let mut c = cfg();
+        c.sources.push(avatar(1280, 720));
+        c.slots = vec![0, 1];
+        c.place.slots = vec![at([0, 0, 2560, 1440]), at([1600, 800, 960, 540])];
+        c.hud = true;
+        c.gpu = true;
+        assert!(c.compose_fits());
+        let (store, stop) = (Arc::new(HudStore::default()), Arc::new(AtomicBool::new(false)));
+        let mut notes = Vec::new();
+        let (t, _) = start_canvas(&mut c, 60, &store, &stop, &ffmpeg::ffmpeg_path().unwrap(), &mut notes).unwrap();
+        let (f, card) = c.canvas_feed.clone().unwrap();
+        assert!(card && notes.is_empty(), "{notes:?}");
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", f.port)).unwrap();
+        let mut buf = vec![0u8; (f.width * f.height * 3 / 2) as usize];
+        for _ in 0..30 {
+            s.read_exact(&mut buf).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        drop(s);
+        t.join().unwrap();
+        let y = &buf[..(f.width * f.height) as usize];
+        assert!(y.iter().any(|&v| v > 40), "no picture of the display");
     }
 
     #[test]

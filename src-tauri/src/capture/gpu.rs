@@ -9,8 +9,10 @@
 //! avatar's frames came through in bunches, and the processor was busy even with nothing recorded.
 //!
 //! What goes where (each slot's place, crop and the window or avatar fitted into its frame) is plain arithmetic, the
-//! same as the filter graph's, tested everywhere; the drawing only builds on Windows. Cameras and screens are not drawn
-//! here yet: a scene with one runs the other way (see `CaptureConfig::compose_fits`).
+//! same as the filter graph's, tested everywhere; the drawing only builds on Windows. Displays are read by Desktop
+//! Duplication on the same device, so their pictures never leave the card either (on the processor's way each one was
+//! taken off the card, turned into YUV on all the cores and laid over the canvas by ffmpeg). Cameras are not drawn here
+//! yet: a scene with one runs the other way (see `CaptureConfig::compose_fits`).
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use super::{even, Ctl, Place, SlotPlace, WindowSrc};
@@ -181,6 +183,17 @@ pub(super) enum Src {
     Window { spec: WindowSrc, frame: (u32, u32) },
     /// the VTuber avatar in a frame of `frame`'s size
     Avatar { frame: (u32, u32) },
+    /// display `index` (Desktop Duplication on the card): all of it or the part `region` (x, y, width, height on it),
+    /// filling a frame of `frame`'s size, the pointer drawn over it or not
+    Screen { index: u32, region: Option<[i32; 4]>, cursor: bool, frame: (u32, u32) },
+}
+
+/// The part of a display's picture a slot shows (left, top, right, bottom, 0…1 of the display as the desktop has it,
+/// `display` big): all of it, or the region (x, y, width, height).
+pub(super) fn screen_uv(region: Option<[i32; 4]>, display: (u32, u32)) -> [f32; 4] {
+    let Some([x, y, w, h]) = region else { return [0.0, 0.0, 1.0, 1.0] };
+    let (dw, dh) = (display.0.max(1) as f32, display.1.max(1) as f32);
+    [x as f32 / dw, y as f32 / dh, (x + w) as f32 / dw, (y + h) as f32 / dh].map(|v| v.clamp(0.0, 1.0))
 }
 
 /// What the canvas is made of.
@@ -262,7 +275,9 @@ mod win {
     use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
-    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    use windows::Win32::Graphics::Dxgi::{
+        IDXGIDevice, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    };
     use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
@@ -276,7 +291,12 @@ V vs(uint id : SV_VertexID) {
     float2 t = float2(id & 1, id >> 1);
     V o;
     o.pos = float4(lerp(dst.x, dst.z, t.x), lerp(dst.y, dst.w, t.y), 0, 1);
-    o.uv = float2(lerp(uv.x, uv.z, t.x), lerp(uv.y, uv.w, t.y));
+    float2 d = float2(lerp(uv.x, uv.z, t.x), lerp(uv.y, uv.w, t.y));
+    // a turned display: its picture scans the way the screen itself does (see dda::turned)
+    if (mode.y == 1) d = float2(d.y, 1 - d.x);
+    else if (mode.y == 2) d = float2(1 - d.x, 1 - d.y);
+    else if (mode.y == 3) d = float2(1 - d.y, d.x);
+    o.uv = d;
     return o;
 }
 Texture2D tex : register(t0);
@@ -298,7 +318,8 @@ float4 ps(V i) : SV_Target {
 "#;
 
     /// The constants of one draw: where (left, top, right, bottom in clip space), which part of the texture, a
-    /// colour or a factor, and the kind (0 opaque picture, 1 solid colour, 2 picture with alpha, 3 luma, 4 chroma).
+    /// colour or a factor, and the kind (0 opaque picture, 1 solid colour, 2 picture with alpha, 3 luma, 4 chroma) and
+    /// how the picture is turned (a display's: see `dda::turned`).
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct Consts {
@@ -308,6 +329,7 @@ float4 ps(V i) : SV_Target {
         mode: [f32; 4],
     }
 
+    #[derive(Clone)]
     struct Tex {
         tex: ID3D11Texture2D,
         srv: ID3D11ShaderResourceView,
@@ -498,6 +520,24 @@ float4 ps(V i) : SV_Target {
             Ok(Tex { tex, srv: some(srv)?, w, h })
         }
 
+        /// A texture for a display's pictures (`w`×`h` in `format`), with smaller copies of itself (made after each
+        /// picture: shrunk to a small canvas or the preview, the screen's text stays smooth, not sparkling)
+        /// (`was` again when it already fits).
+        unsafe fn mip_texture(&self, was: Option<Tex>, w: u32, h: u32, format: DXGI_FORMAT) -> R<Tex> {
+            if let Some(t) = was.filter(|t| t.w == w && t.h == h) {
+                return Ok(t);
+            }
+            let mut d = desc(w, h, format, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+            d.MipLevels = 0;
+            d.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
+            let mut t = None;
+            self.device.CreateTexture2D(&d, None, Some(&mut t))?;
+            let tex = some(t)?;
+            let mut srv = None;
+            self.device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+            Ok(Tex { tex, srv: some(srv)?, w, h })
+        }
+
         /// `px` (rows of `w`·4 bytes) into a texture of its size.
         unsafe fn upload(&self, was: Option<Tex>, w: u32, h: u32, format: DXGI_FORMAT, px: &[u8]) -> Option<Tex> {
             if w == 0 || h == 0 || px.len() < (w * h * 4) as usize {
@@ -511,11 +551,17 @@ float4 ps(V i) : SV_Target {
         /// Draws `uv` (left, top, right, bottom, 0…1) of `srv` (or a solid colour) at `dst` (canvas pixels), only
         /// inside `clip` (x, y, width, height).
         unsafe fn quad(&self, target: (u32, u32), clip: [i32; 4], dst: [f64; 4], uv: [f32; 4], srv: Option<&ID3D11ShaderResourceView>, mode: f32, color: [f32; 4], blend: Option<&ID3D11BlendState>) {
+            self.quad_turned(target, clip, dst, uv, srv, mode, color, blend, 0);
+        }
+
+        /// `quad` for a picture turned `turn` quarters (a display's).
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn quad_turned(&self, target: (u32, u32), clip: [i32; 4], dst: [f64; 4], uv: [f32; 4], srv: Option<&ID3D11ShaderResourceView>, mode: f32, color: [f32; 4], blend: Option<&ID3D11BlendState>, turn: u8) {
             let Some([x, y, w, h]) = overlap(clip, [0, 0, target.0 as i32, target.1 as i32]) else { return };
             let (tw, th) = (target.0 as f64, target.1 as f64);
             let nx = |v: f64| (v / tw * 2.0 - 1.0) as f32;
             let ny = |v: f64| (1.0 - v / th * 2.0) as f32;
-            let c = Consts { dst: [nx(dst[0]), ny(dst[1]), nx(dst[2]), ny(dst[3])], uv, color, mode: [mode, 0.0, 0.0, 0.0] };
+            let c = Consts { dst: [nx(dst[0]), ny(dst[1]), nx(dst[2]), ny(dst[3])], uv, color, mode: [mode, turn as f32, 0.0, 0.0] };
             self.ctx.UpdateSubresource(&self.cb, 0, None, (&c as *const Consts).cast(), 0, 0);
             self.ctx.RSSetScissorRects(Some(&[RECT { left: x, top: y, right: x + w, bottom: y + h }]));
             self.ctx.PSSetShaderResources(0, Some(&[srv.cloned()]));
@@ -654,6 +700,76 @@ float4 ps(V i) : SV_Target {
         }
     }
 
+    /// One display's Desktop Duplication, on the canvas's device.
+    struct Dup {
+        dup: IDXGIOutputDuplication,
+        /// whether a picture came since the duplication started
+        fresh: bool,
+    }
+
+    /// Where a display is: its size and top-left corner on the desktop, and how it is turned.
+    #[derive(Clone, Copy)]
+    struct Display {
+        size: (u32, u32),
+        at: (i32, i32),
+        turn: u8,
+    }
+
+    impl Dup {
+        /// Desktop Duplication of display `index` (the outputs of the card the canvas is built on: the first, as the
+        /// processor's way and ddagrab's `output_idx` count them).
+        unsafe fn open(g: &Gpu, index: u32) -> R<(Dup, Display)> {
+            let output = g.device.cast::<IDXGIDevice>()?.GetAdapter()?.EnumOutputs(index)?;
+            // DuplicateOutput1 (Windows 10 1703+) asks for 8-bit BGRA even from an HDR display; else the older one
+            let dup = match output.cast::<IDXGIOutput5>() {
+                Ok(o5) => match o5.DuplicateOutput1(&g.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) {
+                    Ok(d) => d,
+                    Err(_) => output.cast::<IDXGIOutput1>()?.DuplicateOutput(&g.device)?,
+                },
+                Err(_) => output.cast::<IDXGIOutput1>()?.DuplicateOutput(&g.device)?,
+            };
+            let turn = match dup.GetDesc().Rotation {
+                DXGI_MODE_ROTATION_ROTATE90 => 1,
+                DXGI_MODE_ROTATION_ROTATE180 => 2,
+                DXGI_MODE_ROTATION_ROTATE270 => 3,
+                _ => 0,
+            };
+            let r = output.GetDesc()?.DesktopCoordinates;
+            let size = ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32);
+            Ok((Dup { dup, fresh: false }, Display { size, at: (r.left, r.top), turn }))
+        }
+
+        /// The newest picture copied into `into` (true: a new one). An error: the duplication is lost (a fullscreen
+        /// game, the sign-in screen, a new display mode) and has to be made again; the picture is kept meanwhile.
+        unsafe fn take(&mut self, g: &Gpu, into: &mut Option<Tex>) -> R<bool> {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res: Option<IDXGIResource> = None;
+            match self.dup.AcquireNextFrame(0, &mut info, &mut res) {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            let done = (|| -> R<bool> {
+                // only the pointer moved: the picture is as it was
+                if info.LastPresentTime == 0 && self.fresh {
+                    return Ok(false);
+                }
+                let Some(r) = &res else { return Ok(false) };
+                let tex: ID3D11Texture2D = r.cast()?;
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut d);
+                let t = g.mip_texture(into.take(), d.Width, d.Height, d.Format)?;
+                g.ctx.CopySubresourceRegion(&t.tex, 0, 0, 0, 0, &tex, 0, None);
+                g.ctx.GenerateMips(&t.srv);
+                *into = Some(t);
+                self.fresh = true;
+                Ok(true)
+            })();
+            let _ = self.dup.ReleaseFrame();
+            done
+        }
+    }
+
     /// The part of a window's picture (`cw`×`ch`, its visible frame as Windows Graphics Capture gives it) that is its
     /// inside: x, y, width, height (all of it when that cannot be told).
     fn inside(hwnd: isize, cw: u32, ch: u32) -> [u32; 4] {
@@ -700,6 +816,11 @@ float4 ps(V i) : SV_Target {
         hwnd: Option<Arc<AtomicIsize>>,
         cursor: bool,
         frame: (u32, u32),
+        /// a display: its index, its duplication (none: lost, made again at `retry`) and where it is
+        screen: Option<u32>,
+        dup: Option<Dup>,
+        display: Option<Display>,
+        retry: Option<Instant>,
     }
 
     /// Starts the canvas on the graphics card: frames `f.fps` a second, `f`'s size (the canvas's), NV12, to the run
@@ -765,6 +886,11 @@ float4 ps(V i) : SV_Target {
                     x.frame = *frame;
                 }
                 Some(Src::Avatar { frame }) => x.frame = *frame,
+                Some(Src::Screen { index, cursor, frame, .. }) => {
+                    x.screen = Some(*index);
+                    x.cursor = *cursor;
+                    x.frame = *frame;
+                }
                 None => {}
             }
             shown.push(x);
@@ -784,6 +910,35 @@ float4 ps(V i) : SV_Target {
             let Some(fade) = dir.tick(&ctl) else { break };
             let place = &dir.place;
             unsafe {
+                // the displays' newest pictures (copied on the card; a display shown twice is read once)
+                for i in 0..shown.len() {
+                    let Some(index) = shown[i].screen else { continue };
+                    if let Some(j) = (0..i).find(|&j| shown[j].screen == Some(index)) {
+                        (shown[i].pic, shown[i].display) = (shown[j].pic.clone(), shown[j].display);
+                        continue;
+                    }
+                    let x = &mut shown[i];
+                    if x.dup.is_none() && x.retry.is_none_or(|t| Instant::now() >= t) {
+                        match Dup::open(&g, index) {
+                            Ok((d, at)) => (x.dup, x.display, x.retry) = (Some(d), Some(at), None),
+                            Err(e) => {
+                                if debug {
+                                    eprintln!("gpu: display {index}: {e}, trying again");
+                                }
+                                x.retry = Some(Instant::now() + Duration::from_millis(500));
+                            }
+                        }
+                    }
+                    if let Some(d) = &mut x.dup {
+                        if let Err(e) = d.take(&g, &mut x.pic) {
+                            if debug {
+                                eprintln!("gpu: display {index} lost: {e}");
+                            }
+                            x.dup = None;
+                            x.retry = Some(Instant::now() + Duration::from_millis(500));
+                        }
+                    }
+                }
                 // the pictures that changed onto the card
                 for x in shown.iter_mut() {
                     let Some(hw) = &x.hwnd else { continue };
@@ -808,7 +963,7 @@ float4 ps(V i) : SV_Target {
                         x.pic = pic;
                     }
                 }
-                if shown.iter().any(|x| x.hwnd.is_none() && x.frame != (0, 0)) {
+                if scene.srcs.iter().any(|s| matches!(s, Some(Src::Avatar { .. }))) {
                     let a = AVATAR.lock().unwrap();
                     match a.as_ref() {
                         Some(fr) if fr.seq != avatar_seen => {
@@ -866,6 +1021,27 @@ float4 ps(V i) : SV_Target {
                             let si = scene.slots[k];
                             let (Some(x), Some(Some(src))) = (shown.get(si), scene.srcs.get(si)) else { continue };
                             let p = place.slots.get(k).cloned().unwrap_or_default();
+                            if let Src::Screen { region, .. } = src {
+                                // the display's part fills its frame (black until its first picture)
+                                let Some((clip, dst)) = slot_dst(&p, x.frame, x.frame) else { continue };
+                                let (Some(t), Some(d)) = (&x.pic, &x.display) else {
+                                    g.quad((cw, ch), clip, [clip[0] as f64, clip[1] as f64, (clip[0] + clip[2]) as f64, (clip[1] + clip[3]) as f64], [0.0; 4], None, 1.0, [0.0, 0.0, 0.0, 1.0], None);
+                                    continue;
+                                };
+                                g.quad_turned((cw, ch), clip, dst, screen_uv(*region, d.size), Some(&t.srv), 0.0, [0.0; 4], None, d.turn);
+                                // the pointer over the part of the desktop shown
+                                if let (true, Some((pt, _)), Some((_, over, xor))) = (x.cursor, &pointer, &pshape) {
+                                    let [rx, ry, rw, rh] = region.unwrap_or([0, 0, d.size.0 as i32, d.size.1 as i32]);
+                                    let cd = cursor_dst(dst, [d.at.0 + rx, d.at.1 + ry, rw, rh], (pt.x, pt.y), (over.w, over.h));
+                                    if let Some(c) = overlap(clip, covered(dst)) {
+                                        g.quad((cw, ch), c, cd, [0.0, 0.0, 1.0, 1.0], Some(&over.srv), 2.0, [0.0; 4], Some(&g.alpha));
+                                        if let Some(xr) = xor {
+                                            g.quad((cw, ch), c, cd, [0.0, 0.0, 1.0, 1.0], Some(&xr.srv), 2.0, [0.0; 4], Some(&g.invert));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             let window = matches!(src, Src::Window { .. });
                             let content = x.pic.as_ref().map(|t| (t.w, t.h)).unwrap_or(x.frame);
                             let Some((clip, dst)) = slot_dst(&p, x.frame, content) else { continue };
@@ -938,6 +1114,71 @@ mod tests {
         let (r, _) = slot_dst(&place([0, 0, 101, 51], [0.0; 4]), (100, 50), (100, 50)).unwrap();
         assert_eq!(r, [0, 0, 100, 50]);
         assert!(slot_dst(&SlotPlace { visible: false, ..place([0, 0, 10, 10], [0.0; 4]) }, (10, 10), (10, 10)).is_none());
+    }
+
+    /// The canvas of a real display (all of it, NV_REGION=1: its middle quarter) built on the card for NV_SECS (5) at
+    /// NV_FPS (60): frames counted, the process's CPU time, the last frame into NV_OUT (raw NV12). By hand:
+    /// `cargo test real_display_on_the_card -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn real_display_on_the_card() {
+        use super::super::{Feed, HudStore};
+        use std::io::Read;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+        let var = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (secs, w, h, fps) = (var("NV_SECS", 5), var("NV_W", 1920), var("NV_H", 1080), var("NV_FPS", 60));
+        let (dw, dh) = (var("NV_DW", 2560) as i32, var("NV_DH", 1440) as i32);
+        let region = (var("NV_REGION", 0) == 1).then_some([dw / 4, dh / 4, dw / 2, dh / 2]);
+        let frame = region.map(|r| (r[2] as u32, r[3] as u32)).unwrap_or((dw as u32, dh as u32));
+        let scene = Scene { background: "#000000".into(), srcs: vec![Some(Src::Screen { index: 0, region, cursor: true, frame })], slots: vec![0], planes: 0 };
+        let ctl = Arc::new(Ctl::default());
+        ctl.want.lock().unwrap().place = Place { slots: vec![SlotPlace { visible: true, rect: [0, 0, w as i32, h as i32], ..Default::default() }], set: 0 };
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let f = Feed { port: l.local_addr().unwrap().port(), width: w, height: h, fps };
+        let stop = Arc::new(AtomicBool::new(false));
+        let cpu = || {
+            use windows_sys::Win32::Foundation::FILETIME;
+            let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut c0, mut e0, mut k, mut u) = (z, z, z, z);
+            unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut c0, &mut e0, &mut k, &mut u) };
+            let s = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 1e7;
+            s(k) + s(u)
+        };
+        let t = start(l, f.clone(), scene, Arc::new(HudStore::default()), ctl, stop.clone()).unwrap();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", f.port)).unwrap();
+        let size = (w * h * 3 / 2) as usize;
+        let mut buf = vec![0u8; size];
+        s.read_exact(&mut buf).unwrap();
+        let (c0, t0) = (cpu(), Instant::now());
+        let mut n = 0;
+        while t0.elapsed() < Duration::from_secs(secs as u64) {
+            s.read_exact(&mut buf).unwrap();
+            n += 1;
+        }
+        let used = cpu() - c0;
+        let el = t0.elapsed().as_secs_f64();
+        stop.store(true, Ordering::Relaxed);
+        drop(s);
+        let _ = t.join();
+        let y = &buf[..(w * h) as usize];
+        let mean = y.iter().map(|&v| v as f64).sum::<f64>() / y.len() as f64;
+        let spread = (y.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / y.len() as f64).sqrt();
+        eprintln!("{n} frames in {el:.1} s ({:.1} a second); CPU {used:.2} s ({:.0}% of one core); luma mean {mean:.0}, spread {spread:.0}", n as f64 / el, used / el * 100.0);
+        if let Ok(p) = std::env::var("NV_OUT") {
+            std::fs::write(p, &buf).unwrap();
+        }
+        assert!(spread > 3.0, "the frame is flat: no picture of the display");
+    }
+
+    #[test]
+    fn a_display_or_its_part() {
+        assert_eq!(screen_uv(None, (2560, 1440)), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(screen_uv(Some([640, 360, 1280, 720]), (2560, 1440)), [0.25, 0.25, 0.75, 0.75]);
+        // a region reaching past the display is kept on it
+        assert_eq!(screen_uv(Some([1920, 0, 1280, 1440]), (2560, 1440)), [0.75, 0.0, 1.0, 1.0]);
     }
 
     #[test]
