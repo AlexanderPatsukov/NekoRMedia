@@ -9,10 +9,14 @@ import { readDoc } from "./doc";
 import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, savePdf, type Opened } from "./files";
 import { tt } from "./l10n";
 import { DOC_TEMPLATES, DSTU_PAGE, GOST_PAGE } from "./templates";
+import { big, bigMenu, ribbon, rows } from "./ribbon";
 
 let root: HTMLElement | null = null;
 let shown = false;
 let pageEl: HTMLElement, scrollEl: HTMLElement, statusEl: HTMLElement, titleEl: HTMLElement;
+/** docEl holds the white sheets (sheetsEl) under the text (pageEl); pagerCss moves blocks off the gaps between sheets */
+let docEl: HTMLElement, sheetsEl: HTMLElement, pagerCss: HTMLStyleElement;
+let statusInfo: HTMLElement, zoomRange: HTMLInputElement, zoomPct: HTMLElement;
 let fontSel: HTMLSelectElement, sizeSel: HTMLSelectElement, styleSel: HTMLSelectElement;
 const btns = new Map<string, HTMLButtonElement>();
 const doc = {
@@ -44,8 +48,9 @@ function applyPage() {
     padding: `${pt(p.top)} ${pt(p.right)} ${pt(p.bottom)} ${pt(p.left)}`,
     fontFamily: `'${doc.font}', 'Times New Roman', Tinos, serif`,
     fontSize: pt(doc.size),
-    zoom: String(zoom),
   });
+  docEl.style.width = pt(p.w);
+  docEl.style.zoom = String(zoom);
   pageEl.style.setProperty("--dx-page-h", pt(p.h - p.top - p.bottom));
   pageEl.style.setProperty("--dx-top", pt(p.top));
   pageEl.style.setProperty("--dx-tab", pt(35.4));
@@ -102,13 +107,83 @@ function layoutAll() {
   pageEl.querySelectorAll<HTMLElement>("p, li, div, h1, h2, h3, h4, h5, h6").forEach((p) => {
     if (p.querySelector(":scope > span.dx-tab, :scope span.dx-tab")) layoutTabs(p);
   });
-  // the sheet grows a page at a time
-  const contentH = (doc.page.h - doc.page.top - doc.page.bottom) * (4 / 3);
+  paginate();
+}
+
+// ------------------------------------------------------------------ pages
+/** the gap between two sheets, in CSS pixels at 100% */
+const GAP = 20;
+/**
+ * The text is one editable box; the sheets are drawn under it. A paragraph, list item or table that would run past
+ * the bottom margin, or start in it, is moved down to the next sheet's top margin by a rule in pagerCss, so the
+ * document's own markup (and so the saved file) never changes. A block taller than a page stays where it is.
+ */
+function paginate() {
+  const P = doc.page, k = 4 / 3;
+  const H = P.h * k, C = (P.h - P.top - P.bottom) * k, S = H + GAP;
+  // the box keeps its height while it is measured, so the view does not jump
+  docEl.style.minHeight = `${docEl.offsetHeight}px`;
+  pagerCss.textContent = "";
   pageEl.style.minHeight = "";
-  const inner = pageEl.scrollHeight - (doc.page.top + doc.page.bottom) * (4 / 3);
-  const pages = Math.max(1, Math.ceil(inner / contentH - 0.02));
-  pageEl.style.minHeight = `${pages * doc.page.h * (4 / 3)}px`;
+  const pr = pageEl.getBoundingClientRect();
+  if (!pr.width) {
+    docEl.style.minHeight = "";
+    return;
+  }
+  // rectangles are scaled by the zoom; this brings them back to the page's own pixels
+  const f = pr.width / (P.w * k) || 1;
+  const y0 = pr.top + P.top * k * f;
+  type Unit = { sel: string; el: HTMLElement; brk: boolean };
+  const units: Unit[] = [];
+  [...pageEl.children].forEach((c, i) => {
+    const sel = `.dx-page > :nth-child(${i + 1})`;
+    if (c instanceof HTMLElement && (c.tagName === "UL" || c.tagName === "OL")) {
+      [...c.children].forEach((li, j) => li instanceof HTMLElement && units.push({ sel: `${sel} > :nth-child(${j + 1})`, el: li, brk: false }));
+    } else if (c instanceof HTMLElement) units.push({ sel, el: c, brk: c.matches("hr.dx-pb") });
+  });
+  const rules: string[] = [];
+  let shift = 0, forceNext = false, end = 0;
+  for (const u of units) {
+    const r = u.el.getBoundingClientRect();
+    if (u.brk) {
+      forceNext = true;
+      continue;
+    }
+    const top = (r.top - y0) / f + shift, hgt = r.height / f;
+    const page = Math.max(0, Math.floor(top / S));
+    const pageTop = page * S, pageEnd = pageTop + C;
+    let to = -1;
+    if (forceNext && top > pageTop + 0.5) to = (page + 1) * S;
+    else if (top >= pageEnd - 0.5) to = (page + 1) * S;
+    else if (top + hgt > pageEnd + 0.5 && hgt <= C && top > pageTop + 0.5) to = (page + 1) * S;
+    forceNext = false;
+    if (to > top) {
+      const gap = to - top;
+      const m = parseFloat(getComputedStyle(u.el).marginTop) || 0;
+      rules.push(`${u.sel} { margin-top: ${(m + gap).toFixed(2)}px !important; }`);
+      shift += gap;
+      end = to + hgt;
+    } else end = Math.max(end, top + hgt);
+  }
+  pagerCss.textContent = rules.join("\n");
+  const pages = Math.max(1, Math.floor(Math.max(0, end - 1) / S) + 1);
+  pageEl.style.minHeight = `${pages * S - GAP}px`;
+  docEl.style.minHeight = "";
+  if (pages !== pageCount || sheetsEl.childElementCount !== pages || sheetsEl.dataset.key !== sheetKey()) drawSheets(pages);
   pageCount = pages;
+}
+const sheetKey = () => `${doc.page.w}x${doc.page.h}/${doc.page.top}/${doc.pageNumbers}/${doc.font}`;
+function drawSheets(n: number) {
+  const P = doc.page, k = 4 / 3;
+  sheetsEl.dataset.key = sheetKey();
+  sheetsEl.replaceChildren(
+    ...Array.from({ length: n }, (_, i) => {
+      const s = h("div", { class: "dx-sheet", style: `top:${i * (P.h * k + GAP)}px;height:${P.h * k}px` });
+      // ДСТУ 4163 and ГОСТ: the number in the top margin, centred, from the second page on
+      if (doc.pageNumbers && i > 0) s.append(h("div", { class: "dx-pnum", style: `top:${Math.max(6, P.top * k / 2 - 9)}px;font-family:'${doc.font}', 'Times New Roman', serif` }, String(i + 1)));
+      return s;
+    }),
+  );
 }
 let pageCount = 1;
 let layoutTimer = 0;
@@ -480,14 +555,24 @@ function onKey(e: KeyboardEvent) {
       KeyR: () => setAlign("right"),
       KeyJ: () => setAlign("justify"),
       Enter: () => exec("insertHTML", '<hr class="dx-pb" contenteditable="false"><p><br></p>'),
-      Equal: () => zoomTo(zoom + 0.1),
-      Minus: () => zoomTo(zoom - 0.1),
+      Equal: () => exec(e.shiftKey ? "superscript" : "subscript"),
+      Digit0: () => zoomTo(1),
+      KeyF: () => openFind(false),
+      KeyH: () => openFind(true),
+      KeyK: insertLink,
+      BracketRight: () => stepSize(1),
+      BracketLeft: () => stepSize(-1),
+      Space: () => exec("removeFormat"),
     };
     if (map[e.code]) {
       e.preventDefault();
       saveRange();
       map[e.code]();
     }
+    return;
+  }
+  if (e.key === "Escape" && painter) {
+    stopPainter();
     return;
   }
   if (e.key === "Tab") {
@@ -518,7 +603,7 @@ function onKey(e: KeyboardEvent) {
   }
 }
 function zoomTo(z: number) {
-  zoom = Math.max(0.5, Math.min(2.5, Math.round(z * 10) / 10));
+  zoom = Math.max(0.3, Math.min(3, Math.round(z * 10) / 10));
   applyPage();
   refresh();
 }
@@ -548,6 +633,8 @@ function refresh() {
     btns.get("i")?.classList.toggle("on", q("italic"));
     btns.get("u")?.classList.toggle("on", q("underline"));
     btns.get("s")?.classList.toggle("on", q("strikeThrough"));
+    btns.get("sub")?.classList.toggle("on", q("subscript"));
+    btns.get("sup")?.classList.toggle("on", q("superscript"));
     const blk = blockOf(el);
     const al = blk ? getComputedStyle(blk).textAlign : "left";
     for (const a of ["left", "center", "right", "justify"]) btns.get("a" + a)?.classList.toggle("on", al === a || (a === "left" && al === "start"));
@@ -557,11 +644,12 @@ function refresh() {
   }
   const text = pageEl.innerText;
   const words = (text.match(/[\p{L}\p{N}]+/gu) ?? []).length;
-  statusEl.replaceChildren(
+  zoomRange.value = String(Math.round(zoom * 100));
+  zoomPct.textContent = `${Math.round(zoom * 100)}%`;
+  statusInfo.replaceChildren(
     h("span", {}, tt("dx.pages", { n: pageCount })),
     h("span", {}, tt("dx.words", { n: words })),
     h("span", {}, `${Math.round(toMm(doc.page.w))}×${Math.round(toMm(doc.page.h))} ${tt("dx.mm")} · ${tt("dx.margins")} ${[doc.page.left, doc.page.right, doc.page.top, doc.page.bottom].map((v) => Math.round(toMm(v))).join("/")}`),
-    h("span", { class: "dx-zoom" }, `${Math.round(zoom * 100)}%`),
   );
 }
 function refreshTitle() {
@@ -730,6 +818,424 @@ ol.dx-paren > li::marker { content: counter(list-item) ") "; }
 img { max-width: 100%; }
 a { color: #0563c1; }`;
 
+// ------------------------------------------------------------------ more commands
+function anchorEl(): Element | null {
+  const sel = getSelection();
+  if (!sel || !sel.rangeCount || !pageEl.contains(sel.anchorNode)) return null;
+  return sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode!.parentElement;
+}
+function stepSize(d: number) {
+  const cur = +sizeSel.value || doc.size;
+  const next = d > 0 ? SIZES.find((s) => s > cur) ?? cur + 4 : [...SIZES].reverse().find((s) => s < cur) ?? Math.max(1, cur - 1);
+  setFontSize(next);
+  refresh();
+}
+
+/** format painter: the look under the cursor is remembered, the next selection gets it */
+let painter: { font: string; size: number; b: boolean; i: boolean; u: boolean; s: boolean; color: string; bg: string } | null = null;
+function pickFormat() {
+  if (painter) return stopPainter();
+  restoreRange();
+  const el = anchorEl();
+  if (!el) return;
+  const cs = getComputedStyle(el);
+  const q = (c: string) => {
+    try {
+      return document.queryCommandState(c);
+    } catch {
+      return false;
+    }
+  };
+  let bg = "";
+  for (let e: Element | null = el; e && e !== pageEl; e = e.parentElement) {
+    const b = getComputedStyle(e).backgroundColor;
+    if (b && b !== "transparent" && !/rgba\(.*,\s*0\)$/.test(b)) {
+      bg = b;
+      break;
+    }
+    if (blockOf(e) === e) break;
+  }
+  painter = { font: cs.fontFamily.split(",")[0].replace(/['"]/g, "").trim(), size: Math.round(parseFloat(cs.fontSize) * 0.75 * 2) / 2, b: q("bold"), i: q("italic"), u: q("underline"), s: q("strikeThrough"), color: cs.color, bg };
+  btns.get("paint")?.classList.add("on");
+  pageEl.classList.add("dx-painting");
+}
+function stopPainter() {
+  painter = null;
+  btns.get("paint")?.classList.remove("on");
+  pageEl.classList.remove("dx-painting");
+}
+function applyPainter() {
+  const sel = getSelection();
+  if (!painter || !sel || sel.isCollapsed || !inPage()) return;
+  const f = painter;
+  stopPainter();
+  saveRange();
+  exec("removeFormat");
+  exec("fontName", f.font);
+  setFontSize(f.size);
+  for (const [on, cmd] of [[f.b, "bold"], [f.i, "italic"], [f.u, "underline"], [f.s, "strikeThrough"]] as const) {
+    let st = false;
+    try {
+      st = document.queryCommandState(cmd);
+    } catch {}
+    if (on !== st) exec(cmd);
+  }
+  exec("foreColor", f.color);
+  if (f.bg) exec("hiliteColor", f.bg);
+  refresh();
+}
+
+function insertLink() {
+  restoreRange();
+  const a = anchorEl()?.closest("a");
+  const cur = a?.getAttribute("href") ?? "https://";
+  const v = prompt(tt("dx.linkAsk"), cur);
+  if (v === null) return;
+  const t = v.trim();
+  if (!t || t === "https://") {
+    if (a) {
+      restoreRange();
+      const r = document.createRange();
+      r.selectNodeContents(a);
+      getSelection()?.removeAllRanges();
+      getSelection()?.addRange(r);
+      document.execCommand("unlink");
+      changed();
+    }
+    return;
+  }
+  const url = /^(https?:|mailto:|#)/i.test(t) ? t : t.includes("@") && !t.includes("/") ? `mailto:${t}` : `https://${t}`;
+  restoreRange();
+  const sel = getSelection();
+  const esc = (x: string) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+  if (!sel || sel.isCollapsed) exec("insertHTML", `<a href="${esc(url)}">${esc(t)}</a>`);
+  else exec("createLink", url);
+}
+
+const SYMBOLS = ["§", "№", "«»", "„“", "—", "–", "…", "°", "±", "×", "÷", "≈", "≠", "≤", "≥", "²", "³", "½", "₴", "€", "$", "©", "®", "™", "•", "→", "←", "✓"];
+function symbolItems(): MenuItem[] {
+  return SYMBOLS.map((c) => ({
+    label: c,
+    run: () => {
+      if (c.length === 2 && /[«„]/.test(c[0])) {
+        // quotes go round the selected text
+        restoreRange();
+        const t = getSelection()?.toString() ?? "";
+        exec("insertText", c[0] + t + c[1]);
+      } else exec("insertText", c);
+    },
+  }));
+}
+function insertDate() {
+  const d = new Date();
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  exec("insertText", `${p2(d.getDate())}.${p2(d.getMonth() + 1)}.${d.getFullYear()}`);
+}
+
+/** letter case of the selection, keeping its formatting: each text node is changed in place */
+function changeCase(kind: "upper" | "lower" | "sentence" | "words") {
+  restoreRange();
+  const sel = getSelection();
+  if (!sel || sel.isCollapsed || !inPage()) return;
+  const r = sel.getRangeAt(0);
+  const parts: { n: Text; a: number; b: number }[] = [];
+  const w = document.createTreeWalker(r.commonAncestorContainer, NodeFilter.SHOW_TEXT);
+  for (let n = (r.commonAncestorContainer.nodeType === 3 ? r.commonAncestorContainer : w.nextNode()) as Text | null; n; n = w.nextNode() as Text | null) {
+    if (!r.intersectsNode(n)) continue;
+    const a = n === r.startContainer ? r.startOffset : 0, b = n === r.endContainer ? r.endOffset : n.data.length;
+    if (b > a) parts.push({ n, a, b });
+    if (n === r.commonAncestorContainer) break;
+  }
+  const all = parts.map((p) => p.n.data.slice(p.a, p.b)).join("");
+  let out = all.toLocaleLowerCase();
+  if (kind === "upper") out = all.toLocaleUpperCase();
+  else if (kind === "words") out = out.replace(/(^|[^\p{L}\p{N}'’])(\p{L})/gu, (_, s: string, c: string) => s + c.toLocaleUpperCase());
+  else if (kind === "sentence") out = out.replace(/(^\s*|[.!?…]\s+)(\p{L})/gu, (_, s: string, c: string) => s + c.toLocaleUpperCase());
+  const same = out.length === all.length;
+  let at = 0;
+  const ends: number[] = [];
+  for (const p of parts) {
+    const len = p.b - p.a;
+    const piece = same ? out.slice(at, at + len) : kind === "upper" ? p.n.data.slice(p.a, p.b).toLocaleUpperCase() : p.n.data.slice(p.a, p.b).toLocaleLowerCase();
+    p.n.data = p.n.data.slice(0, p.a) + piece + p.n.data.slice(p.b);
+    ends.push(p.a + piece.length);
+    at += len;
+  }
+  if (parts.length) {
+    const nr = document.createRange();
+    nr.setStart(parts[0].n, parts[0].a);
+    const last = parts[parts.length - 1];
+    nr.setEnd(last.n, ends[ends.length - 1]);
+    sel.removeAllRanges();
+    sel.addRange(nr);
+  }
+  changed();
+}
+
+function paraDialog() {
+  restoreRange();
+  const bs = selectedBlocks();
+  const b = bs[0];
+  if (!b) return;
+  const cs = getComputedStyle(b);
+  const px2pt = (v: string) => (parseFloat(v) || 0) * 0.75;
+  const fields = {
+    l: toMm(toPt(b.style.marginLeft) ?? 0),
+    r: toMm(toPt(b.style.marginRight) ?? 0),
+    f: toMm(px2pt(cs.textIndent)),
+    before: px2pt(cs.paddingTop),
+    after: px2pt(cs.paddingBottom),
+    line: b.style.lineHeight ? Math.round((+b.style.lineHeight / LINE) * 100) / 100 : 1,
+  };
+  const num = (v: number, step: string, on: (n: number) => void) => {
+    const i = h("input", { class: "inp", type: "number", step, value: String(Math.round(v * 10) / 10) }) as HTMLInputElement;
+    i.addEventListener("input", () => on(+i.value || 0));
+    return i;
+  };
+  const lineSel = h("select", { class: "inp" }, ...[1, 1.15, 1.5, 2, 2.5, 3].map((v) => h("option", { value: String(v) }, String(v).replace(".", ",")))) as HTMLSelectElement;
+  if (![...lineSel.options].some((o) => +o.value === fields.line)) lineSel.append(h("option", { value: String(fields.line) }, String(fields.line).replace(".", ",")));
+  lineSel.value = String(fields.line);
+  const row = (label: string, el: HTMLElement) => h("label", { class: "dx-field" }, h("span", {}, label), el);
+  const body = h(
+    "div",
+    { class: "dx-dlg" },
+    row(tt("dx.pIndL"), num(fields.l, "1", (v) => (fields.l = v))),
+    row(tt("dx.pIndR"), num(fields.r, "1", (v) => (fields.r = v))),
+    row(tt("dx.pFirst"), num(fields.f, "0.5", (v) => (fields.f = v))),
+    row(tt("dx.pBefore"), num(fields.before, "1", (v) => (fields.before = v))),
+    row(tt("dx.pAfter"), num(fields.after, "1", (v) => (fields.after = v))),
+    row(tt("dx.pLine"), lineSel),
+  );
+  const d = dialog(tt("dx.paragraph"), body, [
+    h("button", { class: "btn", onclick: () => d.close() }, tt("of.cancel")),
+    h("button", {
+      class: "btn primary",
+      onclick: () => {
+        d.close();
+        blocksStyle((x) => {
+          x.style.marginLeft = fields.l > 0 ? pt(mm(fields.l)) : "";
+          x.style.marginRight = fields.r > 0 ? pt(mm(fields.r)) : "";
+          x.style.textIndent = fields.f ? pt(mm(fields.f)) : "";
+          if (fields.f < 0 && fields.l < -fields.f) x.style.marginLeft = pt(mm(-fields.f));
+          x.style.paddingTop = fields.before > 0 ? pt(fields.before) : "";
+          x.style.paddingBottom = fields.after > 0 ? pt(fields.after) : "";
+          x.style.lineHeight = String(Math.round(+lineSel.value * LINE * 100) / 100);
+        });
+      },
+    }, "OK"),
+  ]);
+}
+
+// ------------------------------------------------------------------ page layout
+function setMargins(top: number, right: number, bottom: number, left: number) {
+  doc.page = { ...doc.page, top: mm(top), right: mm(right), bottom: mm(bottom), left: mm(left) };
+  applyPage();
+  changed();
+}
+function setOrientation(land: boolean) {
+  const p = doc.page;
+  const short = Math.min(p.w, p.h), long = Math.max(p.w, p.h);
+  doc.page = { ...p, landscape: land, w: land ? long : short, h: land ? short : long };
+  applyPage();
+  changed();
+}
+const PAPER: [string, number, number][] = [["A4", 210, 297], ["A5", 148, 210], ["A3", 297, 420], ["Letter", 215.9, 279.4], ["Legal", 215.9, 355.6]];
+function setPaper(w: number, hh: number) {
+  const land = doc.page.landscape;
+  doc.page = { ...doc.page, w: mm(land ? hh : w), h: mm(land ? w : hh) };
+  applyPage();
+  changed();
+}
+function marginItems(): MenuItem[] {
+  const m = doc.page;
+  const is = (t: number, r: number, b: number, l: number) => [m.top, m.right, m.bottom, m.left].every((v, i) => Math.abs(toMm(v) - [t, r, b, l][i]) < 0.3);
+  return [
+    { label: tt("dx.mNormal"), checked: is(20, 10, 20, 30), run: () => setMargins(20, 10, 20, 30) },
+    { label: tt("dx.mNarrow"), checked: is(12.7, 12.7, 12.7, 12.7), run: () => setMargins(12.7, 12.7, 12.7, 12.7) },
+    { label: tt("dx.mModerate"), checked: is(25.4, 19.1, 25.4, 19.1), run: () => setMargins(25.4, 19.1, 25.4, 19.1) },
+    { label: tt("dx.mWide"), checked: is(25.4, 50.8, 25.4, 50.8), run: () => setMargins(25.4, 50.8, 25.4, 50.8) },
+    { sep: true },
+    { label: tt("dx.mCustom"), run: pageDialog },
+  ];
+}
+function sizeItems(): MenuItem[] {
+  const short = toMm(Math.min(doc.page.w, doc.page.h)), long = toMm(Math.max(doc.page.w, doc.page.h));
+  return PAPER.map(([n, w, hh]) => ({ label: n, hint: `${String(w).replace(".", ",")} × ${String(hh).replace(".", ",")} ${tt("dx.mm")}`, checked: Math.abs(short - w) < 1 && Math.abs(long - hh) < 1, run: () => setPaper(w, hh) }));
+}
+function zoomFit(whole: boolean) {
+  const k = 4 / 3;
+  const zw = (scrollEl.clientWidth - 56) / (doc.page.w * k);
+  const zh = (scrollEl.clientHeight - 60) / (doc.page.h * k);
+  zoom = Math.max(0.3, Math.min(3, whole ? Math.min(zw, zh) : zw));
+  applyPage();
+  refresh();
+}
+
+// ------------------------------------------------------------------ find and replace
+let findBar: HTMLElement, findIn: HTMLInputElement, replIn: HTMLInputElement, findCase: HTMLInputElement, findInfo: HTMLElement;
+function findMatches(): Range[] {
+  const q = findIn?.value ?? "";
+  const out: Range[] = [];
+  if (!q) return out;
+  const cs = findCase.checked;
+  let str = "";
+  const map: { n: Text; at: number }[] = [];
+  let last: Element | null = null;
+  const w = document.createTreeWalker(pageEl, NodeFilter.SHOW_TEXT);
+  for (let n = w.nextNode() as Text | null; n; n = w.nextNode() as Text | null) {
+    const b = n.parentElement?.closest("p, li, h1, h2, h3, h4, h5, h6, td, th, div") ?? null;
+    if (b !== last) {
+      str += "\n";
+      last = b;
+    }
+    map.push({ n, at: str.length });
+    str += n.data;
+  }
+  const hay = cs ? str : str.toLocaleLowerCase(), nee = cs ? q : q.toLocaleLowerCase();
+  const locate = (pos: number, end: boolean) => {
+    let lo = 0, hi = map.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (map[mid].at < pos || (!end && map[mid].at === pos)) lo = mid;
+      else hi = mid - 1;
+    }
+    const m = map[lo];
+    return { n: m.n, o: Math.min(m.n.data.length, pos - m.at) };
+  };
+  if (hay.length !== str.length) return out;
+  for (let i = hay.indexOf(nee); i >= 0 && out.length < 5000; i = hay.indexOf(nee, i + nee.length)) {
+    const a = locate(i, false), b = locate(i + nee.length, true);
+    const r = document.createRange();
+    r.setStart(a.n, a.o);
+    r.setEnd(b.n, b.o);
+    out.push(r);
+  }
+  return out;
+}
+function markMatches(ms: Range[]) {
+  const reg = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
+  const HL = (window as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight;
+  if (!reg || !HL) return;
+  if (ms.length && findBar && !findBar.hidden) reg.set("dx-find", new HL(...ms));
+  else reg.delete("dx-find");
+}
+function showMatch(r: Range) {
+  const sel = getSelection()!;
+  pageEl.focus({ preventScroll: true });
+  sel.removeAllRanges();
+  sel.addRange(r);
+  savedRange = r.cloneRange();
+  const rr = r.getBoundingClientRect(), sr = scrollEl.getBoundingClientRect();
+  if (rr.top < sr.top + 20 || rr.bottom > sr.bottom - 20) scrollEl.scrollTop += rr.top - sr.top - scrollEl.clientHeight / 3;
+  if (rr.left < sr.left || rr.right > sr.right) scrollEl.scrollLeft += rr.left - sr.left - 40;
+}
+function findGo(dir: 1 | -1, keepFocus = true) {
+  const ms = findMatches();
+  markMatches(ms);
+  if (!ms.length) {
+    findInfo.textContent = findIn.value ? tt("of.notFound") : "";
+    return;
+  }
+  const sel = getSelection();
+  const cur = sel && sel.rangeCount && inPage() ? sel.getRangeAt(0) : null;
+  let idx: number;
+  if (!cur) idx = dir > 0 ? 0 : ms.length - 1;
+  else if (dir > 0) {
+    idx = ms.findIndex((m) => m.compareBoundaryPoints(Range.START_TO_START, cur) > 0 || (m.compareBoundaryPoints(Range.START_TO_START, cur) === 0 && cur.collapsed));
+    if (idx < 0) idx = 0;
+  } else {
+    idx = -1;
+    ms.forEach((m, i) => m.compareBoundaryPoints(Range.START_TO_START, cur) < 0 && (idx = i));
+    if (idx < 0) idx = ms.length - 1;
+  }
+  showMatch(ms[idx]);
+  findInfo.textContent = tt("of.findCount", { i: idx + 1, n: ms.length });
+  if (keepFocus) findIn.focus({ preventScroll: true });
+}
+function replaceOne() {
+  const sel = getSelection();
+  const q = findIn.value;
+  if (sel && sel.rangeCount && inPage()) {
+    const t = sel.toString();
+    if (t && (findCase.checked ? t === q : t.toLocaleLowerCase() === q.toLocaleLowerCase())) {
+      document.execCommand("insertText", false, replIn.value);
+      changed();
+    }
+  }
+  findGo(1);
+}
+function replaceAll() {
+  const ms = findMatches();
+  if (!ms.length) {
+    findInfo.textContent = tt("of.notFound");
+    return;
+  }
+  pageEl.focus({ preventScroll: true });
+  const sel = getSelection()!;
+  // from the end, so the earlier matches' places stay as they were
+  for (const m of ms.reverse()) {
+    sel.removeAllRanges();
+    sel.addRange(m);
+    if (replIn.value) document.execCommand("insertText", false, replIn.value);
+    else document.execCommand("delete");
+  }
+  changed();
+  markMatches([]);
+  findInfo.textContent = tt("of.replaced", { n: ms.length });
+  toast(tt("of.replaced", { n: ms.length }));
+}
+function openFind(replace: boolean) {
+  saveRange();
+  findBar.hidden = false;
+  findBar.classList.toggle("dx-repl", replace);
+  const t = getSelection()?.toString() ?? "";
+  if (t && !t.includes("\n") && t.length < 120) findIn.value = t;
+  findIn.focus();
+  findIn.select();
+  markMatches(findMatches());
+}
+function closeFind() {
+  findBar.hidden = true;
+  markMatches([]);
+  restoreRange();
+}
+function buildFind(): HTMLElement {
+  findIn = h("input", { class: "inp dx-fin", placeholder: tt("of.findPh"), spellcheck: false }) as HTMLInputElement;
+  replIn = h("input", { class: "inp dx-fin", placeholder: tt("of.replacePh"), spellcheck: false }) as HTMLInputElement;
+  findCase = h("input", { type: "checkbox", onchange: () => findGo(1) }) as HTMLInputElement;
+  findInfo = h("span", { class: "dx-finfo" });
+  findIn.addEventListener("input", () => {
+    const ms = findMatches();
+    markMatches(ms);
+    findInfo.textContent = findIn.value ? (ms.length ? tt("of.findCount", { i: "–", n: ms.length }) : tt("of.notFound")) : "";
+  });
+  const keys = (e: KeyboardEvent) => {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (e.target === replIn) replaceOne();
+      else findGo(e.shiftKey ? -1 : 1);
+    } else if (e.key === "Escape") closeFind();
+  };
+  findIn.addEventListener("keydown", keys);
+  replIn.addEventListener("keydown", keys);
+  const fb = (ic: IconName, title: string, run: () => void) => h("button", { class: "of-btn", title, "aria-label": title, onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: run }, icon(ic, 15));
+  const tb = (label: string, run: () => void) => h("button", { class: "of-btn of-wide dx-rbtn", onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: run }, label);
+  return h(
+    "div",
+    { class: "dx-find", hidden: true },
+    icon("search", 15),
+    findIn,
+    fb("arrowUp", tt("of.prev") + " (Shift+Enter)", () => findGo(-1)),
+    fb("arrowDown", tt("of.next") + " (Enter)", () => findGo(1)),
+    findInfo,
+    h("label", { class: "dx-check" }, findCase, tt("of.matchCase")),
+    h("span", { class: "dx-rpart" }, h("span", { class: "dx-rsep" }), replIn, tb(tt("of.replace"), replaceOne), tb(tt("of.replaceAll"), replaceAll)),
+    h("span", { class: "of-sp" }),
+    fb("x", tt("of.close") + " (Esc)", closeFind),
+  );
+}
+
 // ------------------------------------------------------------------ the program's window
 const FONTS = ["Times New Roman", "Arial", "Calibri", "Cambria", "Verdana", "Tahoma", "Georgia", "Courier New", "Segoe UI"];
 const SIZES = [8, 9, 10, 10.5, 11, 12, 13, 14, 16, 18, 20, 24, 28, 36, 48];
@@ -808,49 +1314,136 @@ export function buildDocs(): HTMLElement {
     { label: tt("dx.pageNumbers"), checked: doc.pageNumbers, run: () => { doc.pageNumbers = !doc.pageNumbers; changed(); } },
     { label: tt("dx.pageSetup") + "…", run: pageDialog },
   ];
-  const bar = h(
-    "div",
-    { class: "of-bar" },
-    h("div", { class: "of-grp" },
-      menuBtn(tt("of.newShort"), "plus", tt("of.new"), newItems),
-      btn("open", "open", tt("of.open") + " (Ctrl+O)", () => void openDialog()),
-      btn("save", "save", tt("of.save") + " (Ctrl+S)", () => void saveFile()),
-      btn("saveAs", "download", tt("of.saveAs") + " (Ctrl+Shift+S)", () => void saveAs()),
-      btn("print", "printer", tt("dx.print") + " (Ctrl+P)", print),
-      btn("pdf", "fileDown", tt("of.pdf"), pdf),
-    ),
-    h("div", { class: "of-grp" }, btn("undo", "undo", tt("of.undo") + " (Ctrl+Z)", () => exec("undo")), btn("redo", "redo", tt("of.redo") + " (Ctrl+Y)", () => exec("redo"))),
-    h("div", { class: "of-grp" }, styleSel, fontSel, sizeSel),
-    h("div", { class: "of-grp" },
-      btn("b", "bold", tt("of.bold") + " (Ctrl+B)", () => exec("bold")),
-      btn("i", "italic", tt("of.italic") + " (Ctrl+I)", () => exec("italic")),
-      btn("u", "underline", tt("of.underline") + " (Ctrl+U)", () => exec("underline")),
-      btn("s", "strike", tt("of.strike"), () => exec("strikeThrough")),
-      menuBtn(null, "baseline", tt("of.textColor"), () => colorMenu("foreColor")),
-      menuBtn(null, "mixer", tt("dx.highlight"), () => colorMenu("hiliteColor")),
-    ),
-    h("div", { class: "of-grp" },
-      btn("aleft", "alignLeft", tt("of.alignLeft") + " (Ctrl+L)", () => setAlign("left")),
-      btn("acenter", "alignCenter", tt("of.alignCenter") + " (Ctrl+E)", () => setAlign("center")),
-      btn("aright", "alignRight", tt("of.alignRight") + " (Ctrl+R)", () => setAlign("right")),
-      btn("ajustify", "alignJustify", tt("dx.justify") + " (Ctrl+J)", () => setAlign("justify")),
-      menuBtn(null, "sliders", tt("dx.paragraph"), paraItems),
-    ),
-    h("div", { class: "of-grp" },
-      btn("ul", "list", tt("dx.bullets"), () => exec("insertUnorderedList")),
-      btn("ol", "queue", tt("dx.numbering"), () => exec("insertOrderedList")),
-      btn("ind-", "indentLess", tt("dx.indentLess"), () => indent(-1)),
-      btn("ind+", "indentMore", tt("dx.indentMore"), () => indent(1)),
-    ),
-    h("div", { class: "of-grp" },
-      menuBtn(null, "table", tt("dx.table"), tableItems),
-      btn("img", "imagePlus", tt("dx.image"), () => void pickImage()),
-      btn("pb", "pageBreak", tt("dx.pageBreak") + " (Ctrl+Enter)", () => exec("insertHTML", '<hr class="dx-pb" contenteditable="false"><p><br></p>')),
-    ),
-    h("div", { class: "of-grp" }, menuBtn(tt("dx.standard"), "check", tt("dx.standardHint"), stdItems)),
-    h("div", { class: "of-sp" }),
-    titleEl,
+  const keep = saveRange;
+  const fileItems = (): MenuItem[] => [
+    { label: tt("of.new"), sub: newItems },
+    { label: tt("of.open"), shortcut: "Ctrl+O", run: () => void openDialog() },
+    { sep: true },
+    { label: tt("of.save"), shortcut: "Ctrl+S", run: () => void saveFile() },
+    { label: tt("of.saveAs"), shortcut: "Ctrl+Shift+S", run: () => void saveAs() },
+    { label: tt("of.pdf"), run: () => void pdf() },
+    { sep: true },
+    { label: tt("dx.print"), shortcut: "Ctrl+P", run: print },
+  ];
+  const caseItems = (): MenuItem[] => [
+    { label: tt("of.caseSentence"), run: () => changeCase("sentence") },
+    { label: tt("of.caseLower"), run: () => changeCase("lower") },
+    { label: tt("of.caseUpper"), run: () => changeCase("upper") },
+    { label: tt("of.caseWords"), run: () => changeCase("words") },
+  ];
+  const orientItems = (): MenuItem[] => [
+    { label: tt("dx.portrait"), checked: !doc.page.landscape, run: () => setOrientation(false) },
+    { label: tt("dx.landscape"), checked: doc.page.landscape, run: () => setOrientation(true) },
+  ];
+  const quick = h("div", { class: "rb-quick" },
+    btn("qsave", "save", tt("of.save") + " (Ctrl+S)", () => void saveFile()),
+    btn("qundo", "undo", tt("of.undo") + " (Ctrl+Z)", () => exec("undo")),
+    btn("qredo", "redo", tt("of.redo") + " (Ctrl+Y)", () => exec("redo")),
   );
+  const rb = ribbon({
+    fileLabel: tt("rb.file"),
+    file: fileItems,
+    right: [titleEl, quick],
+    tabs: [
+      {
+        id: "home",
+        label: tt("rb.home"),
+        groups: [
+          { label: tt("rb.gClip"), items: [
+            big("undo", tt("of.undo"), tt("of.undo") + " (Ctrl+Z)", () => exec("undo"), keep),
+            rows(
+              [btn("cut", "razor", tt("of.cut") + " (Ctrl+X)", () => exec("cut")), btn("copy", "copy", tt("of.copy") + " (Ctrl+C)", () => exec("copy"))],
+              [btn("redo", "redo", tt("of.redo") + " (Ctrl+Y)", () => exec("redo")), btn("paint", "paint", tt("of.painter") + ": " + tt("of.painterHint"), pickFormat)],
+            ),
+          ] },
+          { label: tt("rb.gFont"), items: [rows(
+            [fontSel, sizeSel, btn("grow", "arrowUp", tt("of.grow") + " (Ctrl+])", () => stepSize(1)), btn("shrink", "arrowDown", tt("of.shrink") + " (Ctrl+[)", () => stepSize(-1)), menuBtn(null, "caseSm", tt("of.case"), caseItems)],
+            [
+              btn("b", "bold", tt("of.bold") + " (Ctrl+B)", () => exec("bold")),
+              btn("i", "italic", tt("of.italic") + " (Ctrl+I)", () => exec("italic")),
+              btn("u", "underline", tt("of.underline") + " (Ctrl+U)", () => exec("underline")),
+              btn("s", "strike", tt("of.strike"), () => exec("strikeThrough")),
+              btn("sub", "sub", tt("of.sub") + " (Ctrl+=)", () => exec("subscript")),
+              btn("sup", "sup", tt("of.sup") + " (Ctrl+Shift+=)", () => exec("superscript")),
+              menuBtn(null, "baseline", tt("of.textColor"), () => colorMenu("foreColor")),
+              menuBtn(null, "mixer", tt("dx.highlight"), () => colorMenu("hiliteColor")),
+              btn("clear", "clearFmt", tt("of.clear") + " (Ctrl+Space)", () => exec("removeFormat")),
+            ],
+          )] },
+          { label: tt("rb.gPara"), items: [rows(
+            [
+              btn("ul", "list", tt("dx.bullets"), () => exec("insertUnorderedList")),
+              btn("ol", "queue", tt("dx.numbering"), () => exec("insertOrderedList")),
+              btn("ind-", "indentLess", tt("dx.indentLess"), () => indent(-1)),
+              btn("ind+", "indentMore", tt("dx.indentMore"), () => indent(1)),
+              menuBtn(null, "sliders", tt("dx.paragraph"), paraItems),
+            ],
+            [
+              btn("aleft", "alignLeft", tt("of.alignLeft") + " (Ctrl+L)", () => setAlign("left")),
+              btn("acenter", "alignCenter", tt("of.alignCenter") + " (Ctrl+E)", () => setAlign("center")),
+              btn("aright", "alignRight", tt("of.alignRight") + " (Ctrl+R)", () => setAlign("right")),
+              btn("ajustify", "alignJustify", tt("dx.justify") + " (Ctrl+J)", () => setAlign("justify")),
+              btn("para", "pilcrow", tt("dx.paraMore"), paraDialog),
+            ],
+          )] },
+          { label: tt("rb.gStyles"), items: [rows([styleSel], [menuBtn(tt("dx.standard"), "check", tt("dx.standardHint"), stdItems)])] },
+          { label: tt("rb.gEdit"), items: [
+            big("search", tt("of.find"), tt("of.find") + " (Ctrl+F)", () => openFind(false), keep),
+            rows(
+              [h("button", { class: "of-btn of-wide", title: tt("of.replace") + " (Ctrl+H)", onmousedown: (e: MouseEvent) => (e.preventDefault(), saveRange()), onclick: () => openFind(true) }, icon("patch", 15), tt("of.replace"))],
+              [h("button", { class: "of-btn of-wide", title: tt("of.selectAll") + " (Ctrl+A)", onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: () => (pageEl.focus(), exec("selectAll")) }, icon("textSelect", 15), tt("of.selectAll"))],
+            ),
+          ] },
+        ],
+      },
+      {
+        id: "insert",
+        label: tt("rb.insert"),
+        groups: [
+          { label: tt("rb.gPages"), items: [big("pageBreak", tt("dx.pageBreak"), tt("dx.pageBreak") + " (Ctrl+Enter)", () => exec("insertHTML", '<hr class="dx-pb" contenteditable="false"><p><br></p>'), keep)] },
+          { label: tt("rb.gTables"), items: [bigMenu("table", tt("dx.table"), tt("dx.table"), tableItems, keep)] },
+          { label: tt("rb.gIllus"), items: [big("imagePlus", tt("dx.image"), tt("dx.image"), () => void pickImage(), keep)] },
+          { label: tt("rb.gLinks"), items: [big("link", tt("dx.link"), tt("dx.link") + " (Ctrl+K)", insertLink, keep)] },
+          { label: tt("rb.gText"), items: [
+            big("calendar", tt("dx.date"), tt("dx.date"), insertDate, keep),
+            bigMenu("omega", tt("dx.symbol"), tt("dx.symbol"), symbolItems, keep),
+          ] },
+        ],
+      },
+      {
+        id: "layout",
+        label: tt("rb.layout"),
+        groups: [
+          { label: tt("rb.gPage"), items: [
+            bigMenu("frame", tt("dx.marginsBtn"), tt("dx.marginsBtn"), marginItems, keep),
+            bigMenu("rectH", tt("dx.orient"), tt("dx.orient"), orientItems, keep),
+            bigMenu("scaling", tt("dx.sizeBtn"), tt("dx.sizeBtn"), sizeItems, keep),
+            big("hash", tt("dx.pageNumbers"), tt("dx.pageNumbers"), () => { doc.pageNumbers = !doc.pageNumbers; applyPage(); changed(); }, keep),
+            big("settings", tt("dx.pageSetup"), tt("dx.pageSetup"), pageDialog, keep),
+          ] },
+          { label: tt("rb.gPara"), items: [big("pilcrow", tt("dx.paragraph"), tt("dx.paraMore"), paraDialog, keep), rows([menuBtn(null, "sliders", tt("dx.paragraph"), paraItems)])] },
+          { label: tt("rb.gStd"), items: [
+            big("check", "ДСТУ", tt("dx.dstu") + " (ДСТУ 4163:2020)", () => applyStandard("dstu"), keep),
+            big("check", "ГОСТ", tt("dx.gost") + " (ГОСТ Р 7.0.97-2016)", () => applyStandard("gost"), keep),
+          ] },
+        ],
+      },
+      {
+        id: "view",
+        label: tt("rb.view"),
+        groups: [
+          { label: tt("rb.gZoom"), items: [
+            big("zoomIn", "100%", "100% (Ctrl+0)", () => zoomTo(1), keep),
+            big("fitWidth", tt("dx.pageWidth"), tt("dx.pageWidth"), () => zoomFit(false), keep),
+            big("fileText", tt("dx.onePage"), tt("dx.onePage"), () => zoomFit(true), keep),
+            rows([btn("zin", "plus", tt("of.zoomIn") + " (Ctrl+wheel)", () => zoomTo(zoom + 0.1))], [btn("zout", "line", tt("of.zoomOut") + " (Ctrl+wheel)", () => zoomTo(zoom - 0.1))]),
+          ] },
+        ],
+      },
+    ],
+  });
+  const bar = rb.el;
+  findBar = buildFind();
   pageEl = h("div", { class: "dx-page", contenteditable: "true", spellcheck: true, lang: "uk" });
   pageEl.addEventListener("keydown", onKey);
   pageEl.addEventListener("input", changed);
@@ -861,6 +1454,7 @@ export function buildDocs(): HTMLElement {
   });
   pageEl.addEventListener("mouseup", () => {
     saveRange();
+    if (painter) applyPainter();
     refresh();
   });
   pageEl.addEventListener("contextmenu", (e) => {
@@ -881,15 +1475,23 @@ export function buildDocs(): HTMLElement {
   document.addEventListener("selectionchange", () => {
     if (shown && inPage()) refresh();
   });
-  scrollEl = h("div", { class: "dx-scroll" }, h("style", {}, `.dx-page ${PAGE_CSS.replace(/\n([^\n{]+)\{/g, (_, sel: string) => "\n" + sel.split(",").map((s) => `.dx-page ${s.trim()}`).join(", ") + " {")}`), pageEl);
+  pagerCss = h("style", {}) as HTMLStyleElement;
+  sheetsEl = h("div", { class: "dx-sheets", "aria-hidden": "true" });
+  docEl = h("div", { class: "dx-doc" }, sheetsEl, pageEl);
+  scrollEl = h("div", { class: "dx-scroll" }, h("style", {}, `.dx-page ${PAGE_CSS.replace(/\n([^\n{]+)\{/g, (_, sel: string) => "\n" + sel.split(",").map((s) => `.dx-page ${s.trim()}`).join(", ") + " {")}`), pagerCss, docEl);
   scrollEl.addEventListener("wheel", (e) => {
     if (e.ctrlKey) {
       e.preventDefault();
       zoomTo(zoom + (e.deltaY < 0 ? 0.1 : -0.1));
     }
   }, { passive: false });
-  statusEl = h("div", { class: "dx-status" });
-  root = h("div", { class: "office docs", hidden: true }, bar, scrollEl, statusEl);
+  statusInfo = h("div", { class: "dx-sinfo" });
+  zoomRange = h("input", { type: "range", class: "of-zoom", min: "30", max: "300", step: "10", title: tt("rb.gZoom") }) as HTMLInputElement;
+  zoomRange.addEventListener("input", () => zoomTo(+zoomRange.value / 100));
+  zoomPct = h("button", { class: "of-zpct", title: "100%", onclick: () => zoomTo(1) });
+  const zb = (ic: IconName, title: string, d: number) => h("button", { class: "of-btn of-zb", title, "aria-label": title, onclick: () => zoomTo(zoom + d) }, icon(ic, 13));
+  statusEl = h("div", { class: "dx-status" }, statusInfo, h("div", { class: "of-zctl" }, zb("line", tt("of.zoomOut"), -0.1), zoomRange, zb("plus", tt("of.zoomIn"), 0.1), zoomPct));
+  root = h("div", { class: "office docs", hidden: true, style: "--tint: #5c7cfa" }, bar, findBar, scrollEl, statusEl);
   document.execCommand("defaultParagraphSeparator", false, "p");
   setHtml("<p><br></p>");
   refreshTitle();

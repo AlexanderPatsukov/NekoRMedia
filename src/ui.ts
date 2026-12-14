@@ -29,6 +29,11 @@ import {
   PictureInPicture2, Pin, PinOff, MonitorUp, Maximize2, LayoutList, EllipsisVertical, GripVertical, ThumbsUp, Heart, MessageSquare,
   House, Cloud, ArrowRight, AudioLines,
   FileText, FileSpreadsheet, FileDown, Presentation, List, IndentIncrease, IndentDecrease, AlignJustify, Table, SeparatorHorizontal,
+  ALargeSmall, RemoveFormatting, Pilcrow, TextSelect, CalendarDays, Omega, Hash, ZoomOut, RectangleVertical, ChartColumn, ChartLine, ChartPie, ChartBar,
+  Filter, ArrowDownAZ, Sigma, Percent, Snowflake, StickyNote, MonitorPlay, Rows3, Columns3, ListFilter, TableProperties,
+  AlignVerticalJustifyStart, AlignVerticalJustifyCenter, AlignVerticalJustifyEnd, ArrowDownZA, SquareFunction, BetweenHorizontalStart,
+  BetweenVerticalStart, AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal,
+  AlignHorizontalDistributeCenter, AlignVerticalDistributeCenter, Group, Ungroup, BringToFront, SendToBack, TableCellsMerge, LayoutDashboard,
 } from "lucide";
 
 const ICONS = {
@@ -76,6 +81,14 @@ const ICONS = {
   home: House, cloud: Cloud, arrowRight: ArrowRight, audioLines: AudioLines,
   fileText: FileText, fileSheet: FileSpreadsheet, fileDown: FileDown, presentation: Presentation, list: List, indentMore: IndentIncrease, indentLess: IndentDecrease,
   alignJustify: AlignJustify, table: Table, pageBreak: SeparatorHorizontal,
+  caseSm: ALargeSmall, clearFmt: RemoveFormatting, pilcrow: Pilcrow, textSelect: TextSelect, calendar: CalendarDays, omega: Omega, hash: Hash,
+  zoomOut: ZoomOut, rectV: RectangleVertical, chartCol: ChartColumn, chartLine: ChartLine, chartPie: ChartPie, chartBar: ChartBar,
+  filter: Filter, sortAz: ArrowDownAZ, sigma: Sigma, percent: Percent, freeze: Snowflake, notes: StickyNote, showSlides: MonitorPlay,
+  rows3: Rows3, cols3: Columns3, listFilter: ListFilter, tableProps: TableProperties,
+  vTop: AlignVerticalJustifyStart, vMid: AlignVerticalJustifyCenter, vBot: AlignVerticalJustifyEnd, sortZa: ArrowDownZA, fn: SquareFunction,
+  insRow: BetweenHorizontalStart, insCol: BetweenVerticalStart, alLeft: AlignStartVertical, alCenterH: AlignCenterVertical, alRight: AlignEndVertical,
+  alTop: AlignStartHorizontal, alMid: AlignCenterHorizontal, alBottom: AlignEndHorizontal, distH: AlignHorizontalDistributeCenter,
+  distV: AlignVerticalDistributeCenter, group: Group, ungroup: Ungroup, toFront: BringToFront, toBack: SendToBack, cellMerge: TableCellsMerge, layout: LayoutDashboard,
 } satisfies Record<string, IconNode>;
 export type IconName = keyof typeof ICONS;
 

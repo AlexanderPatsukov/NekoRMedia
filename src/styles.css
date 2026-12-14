@@ -2726,6 +2726,39 @@ button.gb-check { padding: 0; cursor: default; }
 .of-sw { position: absolute; left: 6px; right: 6px; bottom: 2px; height: 3px; border-radius: 1px; pointer-events: none; }
 .of-color { position: absolute; width: 0; height: 0; opacity: 0; pointer-events: none; }
 
+/* the ribbon shared by the three programs (office/ribbon.ts) */
+.rb { background: var(--panel); border-bottom: 1px solid var(--line); flex: none; }
+.rb-tabs { display: flex; align-items: flex-end; gap: 2px; height: 32px; padding: 0 8px 0 6px; }
+.rb-file { align-self: stretch; margin: 4px 8px 0 0; padding: 0 16px; border: 0; border-radius: var(--r) var(--r) 0 0; background: var(--tint); color: #fff; font: inherit; font-weight: 600; cursor: default; }
+.rb-file:hover { filter: brightness(1.1); }
+.rb-tab { height: 28px; padding: 0 13px; border: 0; border-bottom: 2px solid transparent; border-radius: var(--r) var(--r) 0 0; background: none; color: var(--text-2); font: inherit; cursor: default; }
+.rb-tab:hover { color: var(--text); background: var(--hover); }
+.rb-tab.on { color: var(--text); border-bottom-color: var(--tint); font-weight: 600; }
+.rb-sp { flex: 1; }
+.rb-tabs .of-title { align-self: center; margin-right: 10px; }
+.rb-quick { display: flex; align-self: center; gap: 1px; }
+.rb-bodies { border-top: 1px solid var(--line); }
+.rb-body { display: flex; align-items: stretch; height: 88px; padding: 4px 4px 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+.rb-body[hidden] { display: none; }
+.rb-grp { display: flex; flex-direction: column; flex: none; padding: 0 8px; border-right: 1px solid var(--line); }
+.rb-grp:last-child { border-right: 0; }
+.rb-gbody { flex: 1; display: flex; align-items: center; gap: 3px; }
+.rb-gcap { height: 18px; line-height: 16px; text-align: center; font-size: 11px; color: var(--text-2); white-space: nowrap; }
+.rb-col { display: flex; flex-direction: column; justify-content: center; gap: 4px; }
+.rb-row { display: flex; align-items: center; gap: 2px; }
+.rb-big { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-width: 52px; height: 62px; padding: 2px 6px 0; border: 1px solid transparent; border-radius: var(--r); background: none; color: var(--text); font: inherit; font-size: 11.5px; line-height: 1.15; cursor: default; white-space: nowrap; }
+.rb-big:hover:not(:disabled) { background: var(--hover); }
+.rb-big:disabled { opacity: 0.4; }
+.rb-big.on { background: var(--blue-dim); border-color: rgba(45, 140, 235, 0.45); }
+.rb-big > .ic { color: var(--tint); }
+.rb-big span { display: inline-flex; align-items: center; gap: 2px; }
+.rb .of-btn .ic { flex: none; }
+.of-zctl { display: flex; align-items: center; gap: 4px; flex: none; }
+.of-zb { min-width: 20px; height: 20px; padding: 0; }
+.of-zoom { width: 110px; accent-color: var(--tint, #2d8ceb); }
+.of-zpct { min-width: 44px; padding: 0 4px; border: 0; background: none; color: var(--text-2); font: inherit; text-align: right; cursor: default; }
+.of-zpct:hover { color: var(--text); }
+
 /* Таблиці */
 .sh-fbar { display: flex; align-items: center; gap: 6px; padding: 4px 10px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .sh-name { width: 96px; height: 24px; text-align: center; }
@@ -2748,19 +2781,31 @@ button.gb-check { padding: 0; cursor: default; }
 .sh-status b { color: var(--text); font-weight: 600; }
 
 /* Документи */
-.dx-scroll { flex: 1; min-height: 0; overflow: auto; padding: 24px 0 48px; background: #6b6e73; color-scheme: light; }
+.dx-scroll { flex: 1; min-height: 0; overflow: auto; padding: 28px 24px 56px; background: var(--app); color-scheme: light; }
+.dx-doc { position: relative; margin: 0 auto; }
+.dx-sheets { position: absolute; inset: 0; pointer-events: none; }
+.dx-sheet { position: absolute; left: 0; right: 0; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.18), 0 3px 12px rgba(0, 0, 0, 0.28); }
+.dx-pnum { position: absolute; left: 0; right: 0; text-align: center; font-size: 12pt; line-height: 18px; color: #000; }
 .dx-page {
-  margin: 0 auto; background: #fff; color: #000; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35); outline: none;
+  position: relative; background: transparent; color: #000; outline: none;
   line-height: 1.15; tab-size: var(--dx-tab); caret-color: #000; box-sizing: border-box; overflow-wrap: break-word;
-  /* where each page ends, roughly: Word's own breaks may differ by a line */
-  background-image: repeating-linear-gradient(to bottom, transparent 0, transparent calc(var(--dx-page-h) - 1px), #b9bec6 calc(var(--dx-page-h) - 1px), #b9bec6 var(--dx-page-h));
-  background-origin: content-box; background-clip: content-box; background-position: 0 0;
 }
 .dx-page ::selection { background: #b4d3f7; }
 .dx-page hr.dx-pb { border: 0; border-top: 1px dashed #8aa4c8; height: 0; margin: 6px 0; position: relative; }
 .dx-page table { margin-top: 0; margin-bottom: 0; }
 .dx-page td, .dx-page th { min-width: 12px; }
-.dx-status { display: flex; align-items: center; gap: 18px; height: 26px; padding: 0 12px; background: var(--panel); border-top: 1px solid var(--line); color: var(--text-2); white-space: nowrap; overflow: hidden; }
+.dx-status { display: flex; align-items: center; gap: 18px; height: 26px; padding: 0 8px 0 12px; background: var(--panel); border-top: 1px solid var(--line); color: var(--text-2); white-space: nowrap; overflow: hidden; }
+.dx-sinfo { display: flex; align-items: center; gap: 18px; flex: 1; min-width: 0; overflow: hidden; }
+.dx-painting { cursor: copy; }
+::highlight(dx-find) { background-color: #ffe066; color: #000; }
+.dx-find { display: flex; align-items: center; gap: 6px; padding: 5px 10px; background: var(--panel); border-bottom: 1px solid var(--line); color: var(--text-2); }
+.dx-find[hidden] { display: none; }
+.dx-fin { width: 220px; height: 26px; }
+.dx-finfo { min-width: 72px; font-size: 12px; }
+.dx-rsep { width: 1px; height: 18px; margin: 0 4px; background: var(--line); }
+.dx-rpart { display: inline-flex; align-items: center; gap: 6px; }
+.dx-find:not(.dx-repl) .dx-rpart { display: none; }
+.dx-rbtn { padding: 0 10px; border-color: var(--line-2); }
 .dx-dlg { display: grid; gap: 8px; min-width: 300px; }
 .dx-field { display: grid; grid-template-columns: 1fr 110px; align-items: center; gap: 10px; }
 .dx-check { display: flex; align-items: center; gap: 8px; }
