@@ -2398,6 +2398,9 @@ function updateTopBadge(p: CapPoll) {
 }
 
 /** A small "● REC 00:01:23" in the top bar while recording or streaming; a click shows the Record tab. */
+/** Whether hotkeys are set: they work while another program is in front, so the tab is made at launch for them. */
+export const captureHasHotkeys = () => isTauri() && hotkeyList(cs).length > 0;
+
 export function captureTopBadge(onClick: () => void): HTMLElement {
   topBadge = h("button", { class: "cap-topbadge", hidden: true, onclick: onClick, title: t("ws.capture") });
   return topBadge;

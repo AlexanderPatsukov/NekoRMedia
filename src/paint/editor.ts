@@ -7547,8 +7547,14 @@ async function frameFromVideo(asNew: boolean) {
   }
 }
 
+/** Paint is made the first time it is opened: another tab sending a picture opens it first. */
+function needPaint() {
+  if (!root) document.dispatchEvent(new CustomEvent("nv:showWs", { detail: "paint" }));
+}
+
 /** A picture from another tab (a 3D render): a new document, or a layer of the open one. */
 export function paintReceive(c: HTMLCanvasElement, name: string, asLayer: boolean) {
+  needPaint();
   if (asLayer && doc) return placeCanvas(c, name);
   const nd = new PaintDoc(name, c.width, c.height, null);
   nd.layers[0] = { ...nd.layers[0], name, canvas: c };
@@ -7557,6 +7563,7 @@ export function paintReceive(c: HTMLCanvasElement, name: string, asLayer: boolea
 
 /** A 3D model's texture with its UV layout as a locked layer on top; "Back to 3D" (Ctrl+Enter) sends the picture back. */
 export function paintEditTexture(tex: HTMLCanvasElement, uv: HTMLCanvasElement, name: string, send: (c: HTMLCanvasElement) => void) {
+  needPaint();
   // the same model's texture already open: show it
   const open = docs.find((d) => d.back && d.name === name);
   if (open) return setDoc(open);
@@ -7578,6 +7585,7 @@ const sendLabel = () => t(doc?.back ? ((doc.back.label ?? "m3.tex.back") as I18n
  * picture back through `send`. The same `key` open already: that document is shown instead.
  */
 export async function paintEditFile(path: string, name: string, key: string, label: I18nKey, send: (c: HTMLCanvasElement) => void) {
+  needPaint();
   const open = docs.find((d) => d.back?.key === key);
   if (open) return setDoc(open);
   try {
@@ -7624,6 +7632,7 @@ export function paintBrush() {
 
 /** Opens a timeline image clip's picture; "Insert into video" then replaces that clip's picture. */
 export async function editImageInPaint(path: string, name: string, clipId: string) {
+  needPaint();
   try {
     const d = await docFromFile(path, name);
     d.link = { clipId };

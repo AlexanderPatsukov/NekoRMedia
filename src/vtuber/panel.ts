@@ -890,6 +890,8 @@ export function buildVtuber(): HTMLElement {
 
 /** The engine with its panel and the last model (the Record tab may need it before this tab was ever opened). */
 export function ensureVtuber(): Engine {
+  // the tab is made only when it is first opened: another tab asking for the engine has it made, not shown
+  if (!root) document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "vtuber" }));
   if (!E) {
     E = vtEngine();
     E.onDraw = onDraw;
