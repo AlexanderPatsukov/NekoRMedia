@@ -4,6 +4,8 @@
 // to plain HTML that docx.ts turns into WordprocessingML.
 import { closeMenu, dialog, h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { A4, LINE, mm, readDocx, textToHtml, toMm, toPt, writeDocx, type HNode, type PageSetup } from "./docx";
+import { isCfb } from "./cfb";
+import { readDoc } from "./doc";
 import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, savePdf, type Opened } from "./files";
 import { tt } from "./l10n";
 import { DOC_TEMPLATES, DSTU_PAGE, GOST_PAGE } from "./templates";
@@ -606,9 +608,17 @@ async function openDialog() {
 }
 async function load(f: Opened) {
   const ext = extOf(f.name);
-  if (ext === "doc" || ext === "rtf" || ext === "odt") return toast(tt("dx.oldFormat", { ext: ext.toUpperCase() }), "error");
+  const old = isCfb(f.bytes);
+  if (!old && (ext === "doc" || ext === "rtf" || ext === "odt")) return toast(tt("dx.oldFormat", { ext: ext.toUpperCase() }), "error");
   try {
-    if (ext === "txt") {
+    if (old) {
+      const d = readDoc(f.bytes);
+      Object.assign(doc, { page: d.page, font: d.font, size: d.size, pkg: null, sect: null, pageNumbers: false });
+      setHtml(d.html);
+      filePath = null;
+      fileName = baseName(f.name) + ".docx";
+      toast(tt("dx.fromDoc"));
+    } else if (ext === "txt") {
       Object.assign(doc, { page: { ...DSTU_PAGE }, font: "Times New Roman", size: 14, pkg: null, sect: null, pageNumbers: false });
       setHtml(textToHtml(new TextDecoder().decode(f.bytes)));
       filePath = null;

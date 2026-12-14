@@ -9,6 +9,8 @@ import { tt } from "./l10n";
 import { formatValue, isDateFormat, LOC_EN, LOC_RU, fromSerial, toSerial } from "./numfmt";
 import { SHEET_TEMPLATES } from "./templates";
 import { readCsv, readXlsx, writeCsv, writeXlsx } from "./xlsx";
+import { readXls } from "./xls";
+import { isCfb } from "./cfb";
 
 // ------------------------------------------------------------------ state
 let root: HTMLElement | null = null;
@@ -1768,16 +1770,18 @@ async function openDialog() {
 }
 async function load(f: Opened) {
   const ext = extOf(f.name);
-  if (ext === "xls") return toast(tt("sh.oldXls"), "error");
+  const zipped = f.bytes[0] === 0x50 && f.bytes[1] === 0x4b;
+  const old = isCfb(f.bytes);
   try {
-    book = ext === "csv" || ext === "txt" ? readCsv(new TextDecoder(guessEnc(f.bytes)).decode(f.bytes), baseName(f.name)) : await readXlsx(f.bytes);
+    book = old ? readXls(f.bytes) : zipped || (ext !== "csv" && ext !== "txt") ? await readXlsx(f.bytes) : readCsv(new TextDecoder(guessEnc(f.bytes)).decode(f.bytes), baseName(f.name));
   } catch (e) {
     return toast(tt("sh.openFailed", { e: String(e) }), "error");
   }
   book.lang = "uk";
   book.dirty = false;
-  filePath = ext === "xlsx" ? f.path : null;
-  fileName = ext === "xlsx" ? f.name : baseName(f.name) + ".xlsx";
+  filePath = ext === "xlsx" && zipped ? f.path : null;
+  fileName = ext === "xlsx" && zipped ? f.name : baseName(f.name) + ".xlsx";
+  if (old) toast(tt("sh.fromXls"));
   if (ext === "xlsm") toast(tt("sh.noMacros"));
   reset();
 }

@@ -30,7 +30,7 @@ const en = {
 
   "sh.untitled": "Workbook",
   "sh.filter": "Spreadsheets",
-  "sh.oldXls": "Old .xls files can't be opened yet. In Excel, use Save as → Excel Workbook (.xlsx), then open that.",
+  "sh.fromXls": "Opened an old .xls file: it will be saved as .xlsx",
   "sh.openFailed": "Couldn't open the file: {e}",
   "sh.noMacros": "Macros are not run; the sheets and formulas opened, and saving writes .xlsx.",
   "sh.csvOneSheet": "CSV keeps one sheet and the values only. Save as .xlsx to keep formulas and formatting.",
@@ -131,6 +131,7 @@ const en = {
 
   "dx.untitled": "Document",
   "dx.filter": "Documents",
+  "dx.fromDoc": "Opened an old .doc file: it will be saved as .docx. Pictures, headers and footers from it are not shown",
   "dx.oldFormat": "{ext} files can't be opened yet. In Word, use Save as → Word Document (.docx), then open that.",
   "dx.openFailed": "Couldn't open the document: {e}",
   "dx.noMacros": "Macros are not run; saving writes .docx.",
@@ -232,7 +233,7 @@ const ru: Record<I18nOff, string> = {
 
   "sh.untitled": "Книга",
   "sh.filter": "Таблицы",
-  "sh.oldXls": "Старые файлы .xls пока не открываются. В Excel сохраните как «Книга Excel (.xlsx)» и откройте её.",
+  "sh.fromXls": "Открыт старый файл .xls: сохранится в формате .xlsx",
   "sh.openFailed": "Не удалось открыть файл: {e}",
   "sh.noMacros": "Макросы не запускаются; листы и формулы открыты, сохранение будет в .xlsx.",
   "sh.csvOneSheet": "CSV хранит один лист и только значения. Чтобы сохранить формулы и оформление, сохраните в .xlsx.",
@@ -333,6 +334,7 @@ const ru: Record<I18nOff, string> = {
 
   "dx.untitled": "Документ",
   "dx.filter": "Документы",
+  "dx.fromDoc": "Открыт старый файл .doc: сохранится в формате .docx. Картинки и колонтитулы из него не показываются",
   "dx.oldFormat": "Файлы {ext} пока не открываются. В Word сохраните как «Документ Word (.docx)» и откройте его.",
   "dx.openFailed": "Не удалось открыть документ: {e}",
   "dx.noMacros": "Макросы не запускаются; сохранение будет в .docx.",
