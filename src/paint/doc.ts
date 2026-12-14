@@ -11,7 +11,7 @@ import type { TextData } from "./text";
 import { applyAdj, type Adj } from "./adjust";
 import { subsPath, type PathData, type SubPath, type VecShape } from "./paths";
 import { cssBlend, gpuCompose, gpuComposeView, gpuMaskBounds, gpuMaskOf, gpuNear, gpuNearComposed, gpuReadPart, type ExtraBlend } from "./gpu";
-import { fxPatterns } from "./layerfx";
+import { fxDerive, fxPatterns, fxTake, fxTouch } from "./layerfx";
 import { addStops, type Grad } from "./gradient";
 
 export type Blend = GlobalCompositeOperation | ExtraBlend;
@@ -406,6 +406,29 @@ export function alphaToGrey(m: HTMLCanvasElement): HTMLCanvasElement {
 
 const alphaCache = new WeakMap<HTMLCanvasElement, HTMLCanvasElement>();
 /** A grey mask as alpha (white = opaque), cached per canvas (masks are copy-on-write too). */
+/** The mask was painted on in place within `r` (left out: anywhere): its alpha follows. */
+function maskAlphaAgain(m: HTMLCanvasElement, r?: Rect) {
+  const hit = alphaCache.get(m);
+  if (!hit) return;
+  if (!r) {
+    alphaCache.delete(m);
+    return;
+  }
+  const x = Math.max(0, Math.floor(r[0])),
+    y = Math.max(0, Math.floor(r[1]));
+  const w = Math.min(m.width, Math.ceil(r[0] + r[2])) - x,
+    h = Math.min(m.height, Math.ceil(r[1] + r[3])) - y;
+  if (w <= 0 || h <= 0) return;
+  const img = m.getContext("2d", { willReadFrequently: true })!.getImageData(x, y, w, h);
+  const p = img.data;
+  for (let i = 0; i < p.length; i += 4) {
+    const a = ((p[i] * 77 + p[i + 1] * 151 + p[i + 2] * 28) >> 8) * (p[i + 3] / 255);
+    p[i] = p[i + 1] = p[i + 2] = 0;
+    p[i + 3] = a;
+  }
+  ctx2d(hit).putImageData(img, x, y);
+}
+
 export function maskAlpha(m: HTMLCanvasElement): HTMLCanvasElement {
   const hit = alphaCache.get(m);
   if (hit) return hit;
@@ -541,14 +564,49 @@ export const blendIfFlat = (b: BlendIf): number[] => [...b.src, ...b.dst].flatMa
 const maskedCache = new WeakMap<HTMLCanvasElement, { mask: HTMLCanvasElement; out: HTMLCanvasElement }>();
 /** A layer's pixels through its mask (cached per pixels and mask, so the layer style's cache keeps working). */
 export function maskedPixels(c: HTMLCanvasElement, mask: HTMLCanvasElement): HTMLCanvasElement {
+  // the pixels or the mask painted on since (a stroke): only that part again, and the style hears of it
+  const n = fxTake(c),
+    nm = fxTake(mask);
   const hit = maskedCache.get(c);
-  if (hit && hit.mask === mask) return hit.out;
+  if (hit && (hit.mask === mask || (nm?.base === hit.mask && nm.r))) {
+    const r = !n && !nm ? null : n && !n.r ? undefined : nm && !nm.r ? undefined : joinRects(n?.r, nm?.r);
+    if (nm) maskAlphaAgain(mask, nm.base ? undefined : nm.r);
+    if (r !== null) {
+      const g = ctx2d(hit.out);
+      const [x, y, w, h] = r ?? [0, 0, c.width, c.height];
+      // clipped: "destination-in" would clear everything outside what it draws
+      g.save();
+      g.beginPath();
+      g.rect(x, y, w, h);
+      g.clip();
+      g.clearRect(x, y, w, h);
+      g.globalCompositeOperation = "source-over";
+      g.drawImage(c, 0, 0);
+      g.globalCompositeOperation = "destination-in";
+      g.drawImage(maskAlpha(mask), 0, 0);
+      g.restore();
+      fxTouch(hit.out, r);
+    }
+    hit.mask = mask;
+    return hit.out;
+  }
   const out = cloneCanvas(c);
   const g = ctx2d(out);
   g.globalCompositeOperation = "destination-in";
   g.drawImage(maskAlpha(mask), 0, 0);
+  g.globalCompositeOperation = "source-over";
+  // a stroke's live view of the pixels: the style of the masked pixels as they were, with the stroke's part again
+  const was = n?.base && n.r ? maskedCache.get(n.base) : undefined;
+  if (was && was.mask === mask && !nm) fxDerive(out, was.out, n!.r!);
   maskedCache.set(c, { mask, out });
   return out;
+}
+
+function joinRects(a: Rect | undefined, b: Rect | undefined): Rect {
+  if (!a || !b) return (a ?? b)!;
+  const x = Math.min(a[0], b[0]),
+    y = Math.min(a[1], b[1]);
+  return [x, y, Math.max(a[0] + a[2], b[0] + b[2]) - x, Math.max(a[1] + a[3], b[1] + b[3]) - y];
 }
 
 /** Scratch canvases reused while compositing (one per nesting depth and purpose). */

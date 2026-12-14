@@ -18,7 +18,7 @@ import { textStylesPanel, refreshTextStyles } from "./textstyles";
 import { WARP_STYLES, addRun, editorCss, listFonts, renderText, shiftRuns, textBounds, type CharStyle, type Run, type TextAlign, type TextData, type TextStyle, type TextWarp, type WarpStyle } from "./text";
 import { pathWalker } from "./paths";
 import { BLEND_LABEL, FX_LABEL, layerStyleDialog } from "./styledlg";
-import { FX_KEYS, fxPatterns, hasFx, type FxKey, type LayerFx } from "./layerfx";
+import { FX_KEYS, fxDerive, fxPatterns, fxTouch, hasFx, type FxKey, type LayerFx } from "./layerfx";
 import { IMAGE_EXT, canvasBytes, taggedBytes, openPsdFile, savePsd, autosaveDocs, dropAutosave, restoreDocs, copyPixels, docFromFile, exportImage, imageCanvas, insertIntoVideo, loadImage, openDocFile, pickImages, readClipboard, saveDoc, videoFrame } from "./io";
 import { BRUSH_DEFAULT, PRESETS, StrokeEngine, TIPS, addCustomTip, customTips, drawDab, loadCustomTips, paintDabs, readAbr, removeCustomTip, rgbOf, strokePreview, tipCanvas, type BrushSettings, type Dab, type Preset, type TipName } from "./brush";
 import { contentFillWorkspace } from "./caf";
@@ -1318,6 +1318,14 @@ function setPreview(c: HTMLCanvasElement | null, part?: Rect | null) {
   // what changed since the screen last took this canvas adds up until the next frame
   const same = !!tg && preview?.canvas === c && preview.id === tg.id && !!preview.mask === mask && !preview.many;
   preview = tg ? { id: tg.id, canvas: c!, mask, dirty: same && part !== undefined ? joinRect(preview!.dirty, part) : undefined } : null;
+  // the layer's style is worked out again only around what changed (a stroke), not over the whole layer
+  if (tg && c) {
+    const l = doc!.layer(tg.id);
+    const base = mask ? l?.mask : l?.canvas;
+    if (same) {
+      if (part !== null) fxTouch(c, part);
+    } else if (part && base) fxDerive(c, base, part);
+  }
   draw();
 }
 /** A Lab channel being changed shows on the layer (worked out at most every 120 ms: it is a whole-layer conversion). */
@@ -1518,7 +1526,8 @@ function showStroke(gs: Gesture) {
   if (gs.kind === "retouch") return setPreview(gs.work!, box);
   if (!gs.view) {
     gs.view = strokeOutput(gs);
-    return setPreview(gs.view);
+    // the layer with only the first dabs' part changed
+    return setPreview(gs.view, box ?? undefined);
   }
   if (box) {
     const part = strokeOutput(gs, box);
