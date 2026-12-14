@@ -4,6 +4,7 @@
 // `avatarFrame`). It keeps going while the Record tab uses it, even with the tab hidden.
 import { AmbientLight, Box3, DirectionalLight, HemisphereLight, PerspectiveCamera, Scene, Vector3, WebGLRenderer, SRGBColorSpace } from "three";
 import { Mic, mixMouth, type MouthSource } from "./mic";
+import { PoseSender } from "./pose3d";
 import { framingOf, loadAvatar3D, loadFbxAvatar, type Avatar3D } from "./model3d";
 import { applyChoice, choiceOf, type DressChoice, type Pic } from "./fbxavatar";
 import { pictureRefs, pictureUrl, textureLoad } from "../scene3d/texfind";
@@ -181,6 +182,9 @@ export class Engine {
   onDraw: () => void = () => {};
   /** called after each picture too, for the Record tab (it sends the avatar's frames from here) */
   onFrame: (() => void) | null = null;
+  /** the Record tab takes a 3D avatar's pose (`pose`), drawing it itself: nothing is drawn here for it alone */
+  posing = false;
+  private poser = new PoseSender();
   /** pictures a second while the Record tab uses it (the run's rate, at most 60) */
   recordFps = 30;
   /** when the next picture is due for the Record tab alone (see `run`) */
@@ -547,16 +551,20 @@ export class Engine {
       c.fillRect(0, 0, W, H);
     }
     if (this.avatar) {
-      const r = this.gl();
-      if (r) {
+      // drawn here only for the VTuber tab itself while the Record tab draws the avatar from its pose (no WebGL then)
+      const own = !this.posing || this.users.has("tab");
+      const r = own ? this.gl() : null;
+      if (r || !own) {
         // the arms are always driven: untracked (or their tracking off) they hang relaxed at the sides, never in the
         // model's bind pose (a VRM's T-pose); the solver eases them there and back
         const o: DriveOpts = { neckShare: 0.35, arms: true, fingers: true, idle: s.idle, hair: s.hairPhysics };
         this.avatar.update(st, dt, t, o);
         this.frame3D(W, H);
-        if (r.domElement.width !== W || r.domElement.height !== H) r.setSize(W, H, false);
-        r.render(this.scene, this.cam);
-        c.drawImage(r.domElement, 0, 0);
+        if (r) {
+          if (r.domElement.width !== W || r.domElement.height !== H) r.setSize(W, H, false);
+          r.render(this.scene, this.cam);
+          c.drawImage(r.domElement, 0, 0);
+        }
       }
     } else if (this.puppet) {
       const p = this.puppet.p;
@@ -628,6 +636,26 @@ export class Engine {
     this.cam.far = dist * 20 + 10;
     this.cam.lookAt(target);
     this.cam.updateProjectionMatrix();
+  }
+
+  /** Whether the picture is a 3D one that `pose` can send. */
+  get canPose() {
+    return !!this.avatar;
+  }
+
+  /**
+   * The messages that give the app the 3D avatar as it was just posed (call it from `onFrame`), for it to draw it
+   * itself: its model's parts it has not had yet, then the pose. `fresh`: it has none of them (a new connection).
+   */
+  pose(fresh = false): ArrayBuffer[] {
+    if (fresh) this.poser.reset();
+    if (!this.avatar) return [];
+    return this.poser.frame(this.scene, this.avatar.scene, this.cam, this.lights, this.out.width, this.out.height, this.backdrop());
+  }
+
+  /** The message that makes the app forget the 3D avatar (gone, or a 2D one now). */
+  poseForget(): ArrayBuffer {
+    return this.poser.forgetMessage();
   }
 
   /** Whether the picture is a 3D one that `readStart` can read back. */

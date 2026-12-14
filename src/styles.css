@@ -1267,7 +1267,7 @@ html.nv-hole body::before {
 .cap-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; color: var(--text-2); }
 .cap-screens { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .cap-scr { display: flex; flex-direction: column; gap: 4px; padding: 4px; background: var(--app); border: 1px solid var(--line-2); border-radius: var(--r); color: var(--text-2); font-size: 10.5px; text-align: left; min-width: 0; }
-.cap-scr img { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #111; border-radius: 2px; }
+.cap-scr img, .cap-scr .cap-thumb-none { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #111; border-radius: 2px; }
 .cap-scr span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cap-scr:hover:not(:disabled) { border-color: var(--text-3); }
 .cap-scr.on { border-color: var(--blue); color: var(--text); }

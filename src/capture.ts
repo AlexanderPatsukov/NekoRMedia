@@ -321,7 +321,9 @@ function syncAvatar(also?: Scene) {
  * most 60 a second, however often the screen refreshes; one at a time, never queued). They go through a local
  * WebSocket: through `invoke` each 3.6 MB picture crawled on Windows, so the recording got the avatar in jerks and the
  * tab itself drew it slowly while it was busy with them (`invoke` stays the way when the socket cannot be opened). A 3D
- * avatar's picture is read back from the GPU without waiting for it (`readStart`/`readTake`).
+ * avatar is not sent as pictures: its model and poses go through a socket of their own and the app draws it on the
+ * graphics card itself (the tab then draws it only while it is shown); without that socket its picture is read back
+ * from the GPU without waiting for it (`readStart`/`readTake`).
  */
 function pushAvatar() {
   if (avatarPushing || !isTauri()) return;
@@ -334,6 +336,11 @@ function pushAvatar() {
   // the socket once it is open (null: through invoke), and the one being opened (closed when it stops)
   let ws: WebSocket | null = null;
   let sock: WebSocket | null = null;
+  // the same for a 3D avatar's model and poses; whether the app has none of the model yet, and whether it draws it now
+  let ws3: WebSocket | null = null;
+  let sock3: WebSocket | null = null;
+  let fresh = true;
+  let posed = false;
   void api
     .captureAvatarSocket()
     .then(([port, key]) => {
@@ -345,6 +352,18 @@ function pushAvatar() {
       };
       s.onclose = s.onerror = () => {
         if (ws === s) ws = null;
+      };
+      const s3 = new WebSocket(`ws://127.0.0.1:${port}/avatar3d?t=${encodeURIComponent(key)}`);
+      sock3 = s3;
+      s3.onopen = () => {
+        if (sock3 !== s3) return;
+        ws3 = s3;
+        fresh = true;
+      };
+      s3.onclose = s3.onerror = () => {
+        if (ws3 !== s3) return;
+        ws3 = null;
+        posed = e.posing = false;
       };
     })
     .catch(() => {});
@@ -370,6 +389,10 @@ function pushAvatar() {
     if (ws) ws.send(new Uint8Array(16)); // a width of 0: forget it
     sock?.close();
     ws = sock = null;
+    // (the app forgets the 3D model when its socket closes)
+    sock3?.close();
+    ws3 = sock3 = null;
+    posed = e.posing = false;
     void api.captureAvatar(new Uint8Array(0), 0, 0).catch(() => {});
   };
   avatarStop = stop;
@@ -382,6 +405,19 @@ function pushAvatar() {
     // sent to be dropped)
     const now = performance.now();
     const due = now >= next - 1;
+    if (ws3 && e.canPose && lastPoll?.running && lastPoll.stats?.gpu) {
+      // a 3D avatar: its pose, drawn by the app on the graphics card (a model still on its way first: the poses wait
+      // for it); a canvas built on the processor has no one to draw it, so there the page draws it as before
+      e.posing = true;
+      if (!due || ws3.bufferedAmount > 1 << 20) return;
+      next = Math.max(next + 1000 / e.recordFps, now);
+      for (const m of e.pose(fresh)) ws3.send(m);
+      fresh = false;
+      posed = true;
+      return;
+    }
+    if (posed && ws3) ws3.send(e.poseForget());
+    posed = e.posing = false;
     if (ws && e.canRead) {
       // a 3D avatar: read back without waiting for the GPU, started at its rate even while the last picture is still
       // on its way to Rust (waiting for that as well let only every other picture through: 30 a second of 60)
@@ -803,7 +839,7 @@ let view: View = { x: 0, y: 0, w: 1, h: 1 };
 
 function thumbOf(index: number): HTMLImageElement | null {
   const s = devices?.screens.find((x) => x.index === index);
-  if (!s) return null;
+  if (!s?.thumb) return null;
   let img = thumbs.get(index);
   if (!img) {
     img = new Image();
@@ -1532,7 +1568,7 @@ function screenProps(l: Layer, src: Source) {
                 sourceChanged();
               },
             },
-            h("img", { src: `data:image/jpeg;base64,${x.thumb}`, alt: "" }),
+            x.thumb ? h("img", { src: `data:image/jpeg;base64,${x.thumb}`, alt: "" }) : h("span", { class: "cap-thumb-none" }),
             h("span", {}, `${t("cap.display", { n: x.index + 1 })} · ${x.width}×${x.height}`),
           ),
         ),

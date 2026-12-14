@@ -20,8 +20,11 @@
 //! instead: on the graphics card (`gpu`, the default on Windows) or on all the processor's cores (`cpu`); then ffmpeg
 //! gets the finished frame and only encodes it.
 
+#[cfg(windows)]
+mod avatar3d;
 mod cpu;
 mod gpu;
+pub mod pose;
 #[cfg(windows)]
 pub mod present;
 mod ts;
@@ -227,24 +230,27 @@ pub fn avatar_rate() -> f64 {
     }
 }
 
+/// One more of the avatar's frames came (a picture, or a 3D avatar's pose: see `pose`), for `avatar_rate`.
+pub fn count_avatar_frame() {
+    let mut r = AVATAR_RATE.lock().unwrap();
+    let now = Instant::now();
+    let (since, n, rate) = r.get_or_insert((now, 0, 0.0));
+    *n += 1;
+    let el = now.duration_since(*since).as_secs_f64();
+    if el >= 1.0 {
+        // a gap of more than two seconds: the frames before it are not counted over it
+        *rate = if el < 2.0 { *n as f64 / el } else { 0.0 };
+        *since = now;
+        *n = 0;
+    }
+}
+
 /// Takes the avatar's latest frame (RGBA, `w`×`h`; refused when the size and the bytes disagree).
 pub fn set_avatar_frame(w: u32, h: u32, px: Vec<u8>) -> anyhow::Result<()> {
     if w == 0 || h == 0 || px.len() != (w as usize) * (h as usize) * 4 {
         anyhow::bail!("an avatar frame of {w}x{h} needs {} bytes, not {}", w as usize * h as usize * 4, px.len());
     }
-    {
-        let mut r = AVATAR_RATE.lock().unwrap();
-        let now = Instant::now();
-        let (since, n, rate) = r.get_or_insert((now, 0, 0.0));
-        *n += 1;
-        let el = now.duration_since(*since).as_secs_f64();
-        if el >= 1.0 {
-            // a gap of more than two seconds: the frames before it are not counted over it
-            *rate = if el < 2.0 { *n as f64 / el } else { 0.0 };
-            *since = now;
-            *n = 0;
-        }
-    }
+    count_avatar_frame();
     let mut a = AVATAR.lock().unwrap();
     let seq = a.as_ref().map_or(0, |f| f.seq) + 1;
     *a = Some(AvatarFrame { w, h, px, seq });
@@ -2557,25 +2563,67 @@ fn parse_size(stderr: &str) -> Option<(u32, u32)> {
 }
 
 /// The displays Desktop Duplication can grab, each with a picture of it.
+/// The size of display `index` (the first graphics card's outputs, as ddagrab's `output_idx`), if there is one.
+#[cfg(windows)]
+fn output_size(index: u32) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    unsafe {
+        let f: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let r = f.EnumAdapters1(0).ok()?.EnumOutputs(index).ok()?.GetDesc().ok()?.DesktopCoordinates;
+        Some(((r.right - r.left) as u32, (r.bottom - r.top) as u32))
+    }
+}
+
+#[cfg(not(windows))]
+fn output_size(_: u32) -> Option<(u32, u32)> {
+    None
+}
+
 pub fn list_screens() -> Vec<Screen> {
     let Some(bin) = ffmpeg::ffmpeg_path() else { return vec![] };
     let probes: Vec<_> = (0..6u32)
         .map(|i| {
             let bin = bin.clone();
             std::thread::spawn(move || {
-                let o = ffmpeg::command(&bin)
+                let mut c = ffmpeg::command(&bin)
                     .args(["-hide_banner", "-v", "info", "-f", "lavfi", "-i"])
                     .arg(format!("ddagrab=output_idx={i}:framerate=5"))
                     .args(["-frames:v", "1", "-vf", "hwdownload,format=bgra,scale=320:-2", "-c:v", "mjpeg", "-q:v", "5", "-f", "image2pipe", "pipe:1"])
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .output()
+                    .spawn()
                     .ok()?;
-                if !o.status.success() || o.stdout.len() < 100 {
+                let read = |r: Option<Box<dyn std::io::Read + Send>>| {
+                    std::thread::spawn(move || {
+                        let mut v = Vec::new();
+                        if let Some(mut r) = r {
+                            let _ = r.read_to_end(&mut v);
+                        }
+                        v
+                    })
+                };
+                let out = read(c.stdout.take().map(|r| Box::new(r) as _));
+                let err = read(c.stderr.take().map(|r| Box::new(r) as _));
+                // a display whose picture does not change gives Desktop Duplication nothing to hand over, and ddagrab
+                // then waits for good: such a one is listed without its picture
+                let due = Instant::now() + Duration::from_secs(3);
+                let ok = loop {
+                    match c.try_wait() {
+                        Ok(Some(st)) => break st.success(),
+                        Ok(None) if Instant::now() < due => std::thread::sleep(Duration::from_millis(30)),
+                        _ => {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                            return output_size(i).map(|(w, h)| Screen { index: i, width: w, height: h, thumb: String::new() });
+                        }
+                    }
+                };
+                let (o, e) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+                if !ok || o.len() < 100 {
                     return None;
                 }
-                let (w, h) = parse_size(&String::from_utf8_lossy(&o.stderr))?;
-                Some(Screen { index: i, width: w, height: h, thumb: base64::engine::general_purpose::STANDARD.encode(&o.stdout) })
+                let (w, h) = parse_size(&String::from_utf8_lossy(&e))?;
+                Some(Screen { index: i, width: w, height: h, thumb: base64::engine::general_purpose::STANDARD.encode(&o) })
             })
         })
         .collect();

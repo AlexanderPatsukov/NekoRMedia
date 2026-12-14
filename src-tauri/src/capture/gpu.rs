@@ -284,6 +284,7 @@ pub(super) use win::start;
 mod win {
     use super::super::{client_on_screen, find_game_at, hwenc, open_windows, pointer_now, present, publish_with, relay_frames, Ctl, Feed, HudStore, WindowInfo, WindowSrc, AVATAR};
     use super::*;
+    use super::super::avatar3d::{Avatar3d, Poll};
     use super::super::ts::beat;
     use crate::capaudio::now_us;
     use std::io::Write;
@@ -1024,6 +1025,8 @@ float4 ps(V i) : SV_Target {
             shown.push(x);
         }
         let mut avatar_seen = 0u64;
+        // the 3D avatar's drawing (made the first time the tab poses one)
+        let mut a3d: Option<Avatar3d> = None;
         // HUD pictures on the card and the picture number each one is
         let mut planes: Vec<(Option<Tex>, u64)> = (0..scene.planes * 2).map(|_| (None, 0)).collect();
         // the pointer: its shape (by its cursor's handle) on the card, the inverting part too
@@ -1106,7 +1109,38 @@ float4 ps(V i) : SV_Target {
                         x.pic = pic;
                     }
                 }
-                if scene.srcs.iter().any(|s| matches!(s, Some(Src::Avatar { .. }))) {
+                let avatar_wanted = scene.srcs.iter().zip(&want).any(|(s, &on)| on && matches!(s, Some(Src::Avatar { .. })));
+                // a 3D avatar posed by the VTuber tab: drawn here (see `avatar3d`); its pictures no longer come whole
+                let mut posed = false;
+                if avatar_wanted && (a3d.is_some() || super::super::pose::active()) {
+                    if a3d.is_none() {
+                        match Avatar3d::new(&g.device) {
+                            Ok(r) => a3d = Some(r),
+                            Err(e) => eprintln!("avatar: no 3D drawing on the card: {e}"),
+                        }
+                    }
+                    if let Some(r) = a3d.as_mut() {
+                        match r.poll(&g.device, &g.ctx) {
+                            Poll::Drawn(tex, srv, w, h) => {
+                                for ((x, s), &on) in shown.iter_mut().zip(&scene.srcs).zip(&want) {
+                                    if on && matches!(s, Some(Src::Avatar { .. })) {
+                                        x.pic = Some(Tex { tex: tex.clone(), srv: srv.clone(), w, h });
+                                    }
+                                }
+                                posed = true;
+                            }
+                            Poll::Same => posed = super::super::pose::active(),
+                            Poll::Gone => {
+                                for (x, s) in shown.iter_mut().zip(&scene.srcs) {
+                                    if matches!(s, Some(Src::Avatar { .. })) {
+                                        x.pic = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !posed && scene.srcs.iter().any(|s| matches!(s, Some(Src::Avatar { .. }))) {
                     let a = AVATAR.lock().unwrap();
                     match a.as_ref() {
                         Some(fr) if fr.seq != avatar_seen => {
