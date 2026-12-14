@@ -1,6 +1,7 @@
 // Opening, saving and printing for the office programs: the system dialogs in the app, a file picker and a
 // download in a plain browser.
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
 import { api, fileUrl, isTauri } from "../backend";
 import { dialog, h } from "../ui";
 import { tt } from "./l10n";
@@ -50,6 +51,19 @@ export async function saveBytes(bytes: Uint8Array, name: string, filters: { name
 
 export const extOf = (name: string) => (/\.([^.\\/]+)$/.exec(name)?.[1] ?? "").toLowerCase();
 export const baseName = (name: string) => name.replace(/\.[^.\\/]+$/, "");
+
+/** The printout saved as a PDF file (the app: WebView2 prints it; a browser: its print dialog, where "Save as PDF"
+ *  is one of the printers). `w`, `h`: the paper in points. Where it went, "" for the browser, null if cancelled. */
+export async function savePdf(html: string, name: string, w: number, h: number): Promise<string | null> {
+  if (!isTauri()) {
+    printHtml(html);
+    return "";
+  }
+  const p = await save({ defaultPath: name, filters: [{ name: "PDF", extensions: ["pdf"] }] });
+  if (!p) return null;
+  await invoke("save_pdf", { html, path: p, width: w / 72, height: h / 72 });
+  return p;
+}
 
 /** A page printed (or saved as PDF from the print dialog): the HTML in a frame of its own. */
 export function printHtml(html: string) {

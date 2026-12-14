@@ -4,7 +4,7 @@
 // to plain HTML that docx.ts turns into WordprocessingML.
 import { closeMenu, dialog, h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { A4, LINE, mm, readDocx, textToHtml, toMm, toPt, writeDocx, type HNode, type PageSetup } from "./docx";
-import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, type Opened } from "./files";
+import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, savePdf, type Opened } from "./files";
 import { tt } from "./l10n";
 import { DOC_TEMPLATES, DSTU_PAGE, GOST_PAGE } from "./templates";
 
@@ -686,17 +686,26 @@ async function saveAs(): Promise<boolean> {
     return false;
   }
 }
-/** printing, and PDF through the print dialog: the page's own margins, numbers from page 2 */
-function print() {
+/** the printout and the PDF: the page's own margins, numbers from page 2 */
+function printout() {
   const p = doc.page;
   const body = pageEl.innerHTML;
-  printHtml(`<!doctype html><html><head><meta charset="utf-8"><title>${(fileName || tt("dx.untitled")).replace(/</g, "&lt;")}</title><style>
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${(fileName || tt("dx.untitled")).replace(/</g, "&lt;")}</title><style>
 @page { size: ${toMm(p.w).toFixed(1)}mm ${toMm(p.h).toFixed(1)}mm; margin: ${pt(p.top)} ${pt(p.right)} ${pt(p.bottom)} ${pt(p.left)};
   ${doc.pageNumbers ? `@top-center { content: counter(page); font: 12pt '${doc.font}', 'Times New Roman', serif; }` : ""} }
 @page :first { @top-center { content: none; } }
 body { margin: 0; font: ${pt(doc.size)} '${doc.font}', 'Times New Roman', serif; }
 ${PAGE_CSS}
-</style></head><body>${body}</body></html>`);
+</style></head><body>${body}</body></html>`;
+}
+const print = () => printHtml(printout());
+async function pdf() {
+  try {
+    const p = await savePdf(printout(), `${baseName(fileName || tt("dx.untitled"))}.pdf`, doc.page.w, doc.page.h);
+    if (p) toast(tt("of.pdfDone"));
+  } catch (e) {
+    toast(String(e), "error");
+  }
 }
 /** what the editor and the printout share */
 const PAGE_CSS = `
@@ -798,6 +807,7 @@ export function buildDocs(): HTMLElement {
       btn("save", "save", tt("of.save") + " (Ctrl+S)", () => void saveFile()),
       btn("saveAs", "download", tt("of.saveAs") + " (Ctrl+Shift+S)", () => void saveAs()),
       btn("print", "printer", tt("dx.print") + " (Ctrl+P)", print),
+      btn("pdf", "fileDown", tt("of.pdf"), pdf),
     ),
     h("div", { class: "of-grp" }, btn("undo", "undo", tt("of.undo") + " (Ctrl+Z)", () => exec("undo")), btn("redo", "redo", tt("of.redo") + " (Ctrl+Y)", () => exec("redo"))),
     h("div", { class: "of-grp" }, styleSel, fontSel, sizeSel),

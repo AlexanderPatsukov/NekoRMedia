@@ -3,7 +3,7 @@
 import { getLang } from "../i18n";
 import { closeMenu, h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { Book, key, keyC, keyR, newSheet, type Border, type BorderStyle, type Cell, type CellStyle, type Merge } from "./book";
-import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, type Opened } from "./files";
+import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, savePdf, type Opened } from "./files";
 import { cellName, colName, E, FErr, formulaRefs, localFormula, normalizeFormula, parseCell, shiftFormula, toNumber, FUNCTION_NAMES, type Val } from "./formula";
 import { tt } from "./l10n";
 import { formatValue, isDateFormat, LOC_EN, LOC_RU, fromSerial, toSerial } from "./numfmt";
@@ -1831,7 +1831,8 @@ async function saveAs(): Promise<boolean> {
 }
 
 /** the used part of the sheet as a page to print (or to save as PDF from the print dialog) */
-function print() {
+/** the printout and the PDF: the selection if it is more than one cell, else the whole sheet; null if empty */
+function printout(): string | null {
   if (editing) commitEdit(null);
   const si = book.active;
   const s = sheet();
@@ -1839,7 +1840,10 @@ function print() {
   const { r0, c0, r1, c1 } = range();
   // a selection of more than one cell prints alone
   const part = r1 > r0 || c1 > c0 ? { r0, c0, r1: Math.min(r1, ext.rows - 1), c1: Math.min(c1, ext.cols - 1) } : { r0: 0, c0: 0, r1: ext.rows - 1, c1: ext.cols - 1 };
-  if (part.r1 < part.r0) return toast(tt("sh.nothingToPrint"));
+  if (part.r1 < part.r0) {
+    toast(tt("sh.nothingToPrint"));
+    return null;
+  }
   const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
   const bcss = (b?: Border) => (b ? `${b.style === "medium" ? 2 : b.style === "thick" ? 3 : b.style === "double" ? 3 : 1}px ${b.style === "double" ? "double" : b.style === "dashed" ? "dashed" : b.style === "dotted" || b.style === "hair" ? "dotted" : "solid"} ${b.color ?? "#000"}` : "");
   let width = 0;
@@ -1884,12 +1888,27 @@ function print() {
   const pageW = s.landscape ? 277 : 190; // mm inside the margins
   const pagePx = (pageW / 25.4) * 96;
   const scale = width > pagePx ? pagePx / width : 1;
-  printHtml(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(fileName || tt("sh.untitled"))}</title><style>
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(fileName || tt("sh.untitled"))}</title><style>
 @page { size: A4 ${s.landscape ? "landscape" : "portrait"}; margin: 10mm; }
 body { margin: 0; font: ${book.defaultSize}pt '${book.defaultFont}', Calibri, Arial, sans-serif; }
 table { border-collapse: collapse; table-layout: fixed; width: ${width}px; zoom: ${scale}; }
 td { padding: 1px 3px; overflow: hidden; }
-</style></head><body><table>${cols.join("")}${rows}</table></body></html>`);
+</style></head><body><table>${cols.join("")}${rows}</table></body></html>`;
+}
+function print() {
+  const html = printout();
+  if (html) printHtml(html);
+}
+async function pdf() {
+  const html = printout();
+  if (!html) return;
+  const port = !sheet().landscape;
+  try {
+    const p = await savePdf(html, `${baseName(fileName || tt("sh.untitled"))}.pdf`, port ? 595.3 : 841.9, port ? 841.9 : 595.3);
+    if (p) toast(tt("of.pdfDone"));
+  } catch (e) {
+    toast(String(e), "error");
+  }
 }
 
 // ------------------------------------------------------------------ the program's window
@@ -1960,6 +1979,7 @@ export function buildSheets(): HTMLElement {
       tb("save", "save", tt("of.save") + " (Ctrl+S)", () => void saveFile()),
       tb("saveAs", "download", tt("of.saveAs") + " (Ctrl+Shift+S)", () => void saveAs()),
       tb("print", "printer", tt("of.print") + " (Ctrl+P)", print),
+      tb("pdf", "fileDown", tt("of.pdf"), pdf),
     ),
     h("div", { class: "of-grp" }, tb("undo", "undo", tt("of.undo") + " (Ctrl+Z)", undo), tb("redo", "redo", tt("of.redo") + " (Ctrl+Y)", redo)),
     h("div", { class: "of-grp" }, fontSel, sizeSel, tb("b", "bold", tt("of.bold") + " (Ctrl+B)", () => toggle("b")), tb("i", "italic", tt("of.italic") + " (Ctrl+I)", () => toggle("i")), tb("u", "underline", tt("of.underline") + " (Ctrl+U)", () => toggle("u")), tb("s", "strike", tt("of.strike"), () => toggle("s")),
