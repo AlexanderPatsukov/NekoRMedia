@@ -28,6 +28,7 @@ import {
   Shuffle, Repeat1, ListMusic, Library, ExternalLink, Disc3, RefreshCw, Headphones, CloudDownload,
   PictureInPicture2, Pin, PinOff, MonitorUp, Maximize2, LayoutList, EllipsisVertical, GripVertical, ThumbsUp, Heart, MessageSquare,
   House, Cloud, ArrowRight, AudioLines,
+  FileText, FileSpreadsheet, FileDown, Presentation, List, IndentIncrease, IndentDecrease, AlignJustify, Table, SeparatorHorizontal,
 } from "lucide";
 
 const ICONS = {
@@ -73,6 +74,8 @@ const ICONS = {
   pip: PictureInPicture2, pin: Pin, pinOff: PinOff, widget: MonitorUp, expand: Maximize2, listView: LayoutList, more: EllipsisVertical, grip: GripVertical,
   thumbsUp: ThumbsUp, heart: Heart, comment: MessageSquare,
   home: House, cloud: Cloud, arrowRight: ArrowRight, audioLines: AudioLines,
+  fileText: FileText, fileSheet: FileSpreadsheet, fileDown: FileDown, presentation: Presentation, list: List, indentMore: IndentIncrease, indentLess: IndentDecrease,
+  alignJustify: AlignJustify, table: Table, pageBreak: SeparatorHorizontal,
 } satisfies Record<string, IconNode>;
 export type IconName = keyof typeof ICONS;
 

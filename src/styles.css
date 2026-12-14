@@ -2699,3 +2699,98 @@ button.gb-check { padding: 0; cursor: default; }
 .ws-tab:hover .ws-x, .ws-tab.on .ws-x { opacity: 1; }
 .ws-x:hover { background: var(--hover); color: var(--text); }
 .ws-tab .ws-x .ic { margin-right: 0; color: inherit; vertical-align: 0; }
+
+/* ------------------------------------------------------------ office: Документи and Таблиці (office/) */
+.office[hidden] { display: none !important; }
+.office { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--app); }
+.of-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.of-grp { display: flex; align-items: center; gap: 2px; padding-right: 8px; border-right: 1px solid var(--line); }
+.of-grp:last-of-type { border-right: 0; }
+.of-sp { flex: 1; }
+.of-title { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 32ch; }
+.of-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 26px; height: 26px; padding: 0 5px; background: none; border: 1px solid transparent; border-radius: var(--r); color: var(--text); cursor: default; font: inherit; }
+.of-btn:hover:not(:disabled) { background: var(--hover); }
+.of-btn.on { background: var(--blue-dim); border-color: rgba(45, 140, 235, 0.45); }
+.of-btn:disabled { opacity: 0.4; }
+.of-wide { padding: 0 8px; }
+.of-txt { font-weight: 600; font-size: 12px; }
+.of-sum { font-size: 15px; }
+.of-sel { height: 26px; background: var(--panel-2); color: var(--text); border: 1px solid var(--line-2); border-radius: var(--r); font: inherit; padding: 0 4px; }
+.of-font { width: 138px; }
+.of-size { width: 56px; }
+.of-fmt { width: 150px; }
+.of-style { width: 150px; }
+.of-split { display: inline-flex; align-items: center; position: relative; }
+.of-split .of-more { min-width: 14px; padding: 0 1px; }
+.of-split > .of-btn:first-child { position: relative; }
+.of-sw { position: absolute; left: 6px; right: 6px; bottom: 2px; height: 3px; border-radius: 1px; pointer-events: none; }
+.of-color { position: absolute; width: 0; height: 0; opacity: 0; pointer-events: none; }
+
+/* Таблиці */
+.sh-fbar { display: flex; align-items: center; gap: 6px; padding: 4px 10px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.sh-name { width: 96px; height: 24px; text-align: center; }
+.sh-st-zoom, .sh-fx { flex: 1; height: 24px; font-family: Consolas, "Cascadia Mono", monospace; }
+.sh-fxlbl { font-style: italic; color: var(--text-2); }
+.sh-view { position: relative; flex: 1; min-height: 0; background: #fff; overflow: hidden; }
+.sh-cv { position: absolute; inset: 0; pointer-events: none; }
+.sh-scroll { position: absolute; inset: 0; overflow: auto; cursor: cell; color-scheme: light; }
+.sh-spacer { pointer-events: none; }
+.sh-editor { position: absolute; z-index: 2; margin: 0; padding: 1px 3px; border: 2px solid #1f8a5b; outline: none; resize: none; overflow: hidden; background: #fff; color: #000; white-space: pre-wrap; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25); }
+.sh-editor[hidden] { display: none; }
+.sh-kb { position: absolute; left: -9999px; top: 0; width: 10px; height: 10px; opacity: 0; }
+.sh-foot { display: flex; align-items: stretch; height: 28px; background: var(--panel); border-top: 1px solid var(--line); }
+.sh-tabs { display: flex; align-items: stretch; gap: 1px; overflow-x: auto; min-width: 0; flex: 1; padding-left: 6px; }
+.sh-tab { padding: 0 14px; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--text-2); white-space: nowrap; cursor: default; font: inherit; }
+.sh-tab:hover { background: var(--hover); color: var(--text); }
+.sh-tab.on { background: var(--panel-2); color: var(--text); border-bottom-color: #20a565; font-weight: 600; }
+.sh-add { padding: 0 8px; display: inline-flex; align-items: center; }
+.sh-status { display: flex; align-items: center; gap: 16px; padding: 0 12px; color: var(--text-2); white-space: nowrap; }
+.sh-status b { color: var(--text); font-weight: 600; }
+
+/* Документи */
+.dx-scroll { flex: 1; min-height: 0; overflow: auto; padding: 24px 0 48px; background: #6b6e73; color-scheme: light; }
+.dx-page {
+  margin: 0 auto; background: #fff; color: #000; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35); outline: none;
+  line-height: 1.15; tab-size: var(--dx-tab); caret-color: #000; box-sizing: border-box; overflow-wrap: break-word;
+  /* where each page ends, roughly: Word's own breaks may differ by a line */
+  background-image: repeating-linear-gradient(to bottom, transparent 0, transparent calc(var(--dx-page-h) - 1px), #b9bec6 calc(var(--dx-page-h) - 1px), #b9bec6 var(--dx-page-h));
+  background-origin: content-box; background-clip: content-box; background-position: 0 0;
+}
+.dx-page ::selection { background: #b4d3f7; }
+.dx-page hr.dx-pb { border: 0; border-top: 1px dashed #8aa4c8; height: 0; margin: 6px 0; position: relative; }
+.dx-page table { margin-top: 0; margin-bottom: 0; }
+.dx-page td, .dx-page th { min-width: 12px; }
+.dx-status { display: flex; align-items: center; gap: 18px; height: 26px; padding: 0 12px; background: var(--panel); border-top: 1px solid var(--line); color: var(--text-2); white-space: nowrap; overflow: hidden; }
+.dx-dlg { display: grid; gap: 8px; min-width: 300px; }
+.dx-field { display: grid; grid-template-columns: 1fr 110px; align-items: center; gap: 10px; }
+.dx-check { display: flex; align-items: center; gap: 8px; }
+
+/* «Презентації»: slides on the left, the slide on a stage (office/slides.ts) */
+.sl-main { flex: 1; min-height: 0; display: flex; }
+.sl-panel { width: 200px; flex: none; overflow-y: auto; padding: 10px 8px 24px 4px; background: var(--panel); border-right: 1px solid var(--line); outline: none; }
+.sl-thumb { display: flex; align-items: flex-start; gap: 4px; padding: 4px 0; }
+.sl-num { width: 18px; flex: none; text-align: right; color: var(--text-2); font-size: 11px; }
+.sl-tframe { position: relative; overflow: hidden; border: 2px solid transparent; border-radius: 3px; box-shadow: 0 0 0 1px var(--line-2); flex: none; }
+.sl-thumb:hover .sl-tframe { border-color: rgba(240, 140, 0, 0.45); }
+.sl-thumb.on .sl-tframe { border-color: #f08c00; }
+.sl-thumb.hid .sl-tframe { opacity: 0.45; }
+.sl-thumb.hid .sl-num { text-decoration: line-through; }
+.sl-thumb.drop-a { box-shadow: 0 -2px 0 #f08c00; }
+.sl-thumb.drop-b { box-shadow: 0 2px 0 #f08c00; }
+.sl-stage { flex: 1; min-width: 0; overflow: auto; display: grid; place-items: center; padding: 24px; background: #5f6368; outline: none; color-scheme: light; }
+.sl-host { position: relative; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35); }
+.sl-edit .sl-sh[data-i] { cursor: move; }
+.sl-edit .sl-empty { outline: 1px dashed rgba(120, 120, 120, 0.7); }
+.sl-prompt { position: absolute; left: 0; right: 0; padding: inherit; color: rgba(120, 120, 120, 0.9); pointer-events: none; white-space: pre-wrap; }
+.sl-edit .sl-editing-sh { cursor: text; }
+.sl-edit .sl-body[contenteditable="true"] { cursor: text; caret-color: auto; }
+.sl-sel { position: absolute; box-sizing: border-box; border: calc(1px / var(--z)) solid #f08c00; pointer-events: none; z-index: 5; }
+.sl-sel.sl-editing { border-style: dashed; }
+.sl-hd, .sl-rot { position: absolute; width: calc(8px / var(--z)); height: calc(8px / var(--z)); margin: calc(-4px / var(--z)) 0 0 calc(-4px / var(--z)); background: #fff; border: calc(1px / var(--z)) solid #f08c00; box-sizing: border-box; pointer-events: auto; }
+.sl-rot { left: 50%; top: calc(-22px / var(--z)); border-radius: 50%; cursor: grab; }
+.sl-show { position: fixed; inset: 0; z-index: 10000; background: #000; display: grid; place-items: center; outline: none; cursor: default; }
+.sl-show.idle { cursor: none; }
+.sl-show.black .sl-showbox { visibility: hidden; }
+.sl-showbox { position: relative; overflow: hidden; animation: sl-in 0.25s ease; }
+.sl-showend { color: #bbb; font-size: 18px; }
+@keyframes sl-in { from { opacity: 0.4; } to { opacity: 1; } }

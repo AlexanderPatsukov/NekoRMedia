@@ -1,4 +1,5 @@
 mod audio;
+mod pdf;
 mod audiodsp;
 mod avatarws;
 mod capaudio;
@@ -387,6 +388,12 @@ fn clipboard_write_image(request: tauri::ipc::Request) -> Result<u32, String> {
     let (w, h) = size.split_once('x').ok_or("bad x-size")?;
     let (w, h): (usize, usize) = (w.parse().map_err(err)?, h.parse().map_err(err)?);
     clipboard::write_image(w, h, bytes).map_err(err)
+}
+
+/// Saves the printout's HTML as a PDF (Documents and Spreadsheets); paper in inches.
+#[tauri::command]
+async fn save_pdf(app: AppHandle, html: String, path: String, width: f64, height: f64) -> Result<(), String> {
+    pdf::save(app, html, path, width, height).await
 }
 
 /// Raw binary write: the body is the file's bytes, the path travels base64-encoded in the `x-path` header
@@ -946,6 +953,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_status,
+            save_pdf,
             probe_media,
             prepare_media,
             media_thumbnails,
