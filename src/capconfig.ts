@@ -747,6 +747,7 @@ export function buildConfig(s: CapSettings, devices: CapDevices | null, live: { 
     ownCapture: s.ownCapture,
     gpu: s.gpuCompose,
     previewFps: s.smoothPreview ? null : 15,
+    nativeView: true,
   };
 }
 

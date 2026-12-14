@@ -22,6 +22,11 @@
 
 mod cpu;
 mod gpu;
+#[cfg(windows)]
+pub mod present;
+mod ts;
+#[cfg(windows)]
+mod hwenc;
 
 use crate::capaudio::{now_us, AudioEngine, AudioLink};
 use crate::ffmpeg;
@@ -435,6 +440,13 @@ pub struct CaptureConfig {
     /// set when the run starts (none: ffmpeg builds it)
     #[serde(skip)]
     pub canvas_feed: Option<(Feed, bool)>,
+    /// the page shows the preview the graphics card draws into the window (see `present`) when the canvas is built
+    /// there: no picture is made for the page then (and a preview alone runs no ffmpeg at all)
+    #[serde(default)]
+    pub native_view: bool,
+    /// the canvas comes encoded by the graphics card (see `hwenc`), HEVC or not; set when the run starts
+    #[serde(skip)]
+    pub canvas_encoded: Option<bool>,
 }
 
 fn q23() -> u32 {
@@ -602,6 +614,40 @@ impl CaptureConfig {
     /// A recording and streams with different settings: two encodings.
     fn two_encodings(&self, streaming: bool) -> bool {
         streaming && self.record.is_some() && self.record_quality.is_some()
+    }
+
+    /// The preview is the graphics card's, in the window (the canvas is built there and the page asked for it).
+    pub fn view_in_window(&self) -> bool {
+        cfg!(windows) && self.native_view && matches!(self.canvas_feed, Some((_, true)))
+    }
+
+    /// How the graphics card encodes the run's picture itself (see `hwenc`): for a recording or streams with one of
+    /// its H.264/HEVC encoders (not a second encoding for the recording: ffmpeg makes both then).
+    fn card_encoding(&self, streaming: bool) -> Option<ts::EncSpec> {
+        let enc = self.encoder.as_str();
+        let hw = enc.ends_with("_nvenc") || enc.ends_with("_amf") || enc.ends_with("_qsv");
+        let hevc = enc.starts_with("hevc");
+        if !cfg!(windows) || !self.live() || !self.has_video() || !self.native_view || !hw || !(hevc || enc.starts_with("h264")) || self.two_encodings(streaming) {
+            return None;
+        }
+        // the preset's place in its list, 0 (fastest) … 100
+        let pr = preset_for(enc, &self.preset);
+        let list: &[&str] = if enc.ends_with("_nvenc") {
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7"]
+        } else if enc.ends_with("_amf") {
+            &["speed", "balanced", "quality"]
+        } else {
+            &["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"]
+        };
+        let i = list.iter().position(|p| *p == pr).unwrap_or(list.len() / 2);
+        Some(ts::EncSpec {
+            hevc,
+            fps: self.fps.max(1),
+            quality: self.quality,
+            cbr: streaming.then_some(self.bitrate),
+            effort: (i * 100 / (list.len() - 1).max(1)) as u32,
+            bframes: 2,
+        })
     }
 }
 
@@ -794,7 +840,13 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
     // the sources
     let gpu = c.canvas_feed.as_ref();
     if let Some((gf, nv12)) = gpu {
-        a.extend(feed_input_as(gf, if *nv12 { "nv12" } else { "yuv420p" }));
+        if c.canvas_encoded.is_some() {
+            // encoded already (see `hwenc`), with its own times on the run's clock (a second ahead: see `ts::LEAD`);
+            // read until its first keyframe tells its size
+            push(&mut a, &["-itsoffset", "-1", "-probesize", "8M", "-analyzeduration", "500000", "-thread_queue_size", "512", "-f", "mpegts", "-i", &format!("tcp://127.0.0.1:{}", gf.port)]);
+        } else {
+            a.extend(feed_input_as(gf, if *nv12 { "nv12" } else { "yuv420p" }));
+        }
         n_in += 1;
     }
     for group in groups.iter().filter(|_| gpu.is_none()) {
@@ -922,7 +974,21 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
     let two = live && c.two_encodings(streaming);
     if has_video {
         let anc = anchor(t0);
-        if let Some((gf, _)) = gpu {
+        if c.canvas_encoded.is_some() {
+            // drawn and encoded on the graphics card, the preview drawn into the window there: copied as it is
+        } else if let (Some((gf, _)), true) = (gpu, c.view_in_window()) {
+            // the preview is drawn into the window by the graphics card: only the recording's frames
+            g.push(format!("[0:v]{},setsar=1[b]", anchor_steady(t0, gf.fps)));
+            if live {
+                if two {
+                    g.push(format!("[b]fps={fps},split[r0][q0]"));
+                    g.push(format!("[q0]format=nv12,{TAG_709}[q]"));
+                } else {
+                    g.push(format!("[b]fps={fps}[r0]"));
+                }
+                g.push(format!("[r0]format=nv12,{TAG_709}[r]"));
+            }
+        } else if let Some((gf, _)) = gpu {
             // everything is drawn already: on the run's clock, at an even beat, then to the encoder and the preview
             g.push(format!("[0:v]{},setsar=1[b]", anchor_steady(t0, gf.fps)));
             if live {
@@ -1072,44 +1138,58 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
                 g.push(format!("[{b}]fps={pfps},scale={}:-2,format=yuvj420p[p]", c.preview_width));
             }
         }
-        push(&mut a, &["-filter_complex", &g.join(";")]);
+        if !g.is_empty() {
+            push(&mut a, &["-filter_complex", &g.join(";")]);
+        }
     }
 
-    // the outputs: one encoding for the file and every server (or a second one for the file)
+    // the outputs: one encoding for the file and every server (or a second one for the file); the graphics card's
+    // stream copied to each (the file on its own then: Matroska and FLV want the codec tagged differently, and the
+    // tee hands every server the same tag)
     if live {
         let aac = |a: &mut Vec<String>, ai: usize| push(a, &["-map", &format!("{ai}:a"), "-c:a", "aac", "-b:a", &format!("{}k", c.audio_bitrate), "-ar", "48000", "-ac", "2"]);
-        if has_video {
-            push(&mut a, &["-map", "[r]"]);
-            a.extend(video_codec_args(enc, fps, c.quality, c.bitrate, streaming, &c.preset));
-            // the picture is BT.709 (on the fast path the encoder converts the display's RGB itself and tags it)
-            if !fast {
-                push(&mut a, &COLOR_ARGS);
+        let copied = c.canvas_encoded;
+        let hevc = copied == Some(true);
+        let rec_alone = two || copied.is_some();
+        if !rec_alone || !urls.is_empty() {
+            if has_video && copied.is_some() {
+                // FLV's codec ids (H.264's; HEVC's of Enhanced RTMP)
+                push(&mut a, &["-map", "0:v", "-c:v", "copy", "-tag:v", if hevc { "0x68766331" } else { "7" }]);
+            } else if has_video {
+                push(&mut a, &["-map", "[r]"]);
+                a.extend(video_codec_args(enc, fps, c.quality, c.bitrate, streaming, &c.preset));
+                // the picture is BT.709 (on the fast path the encoder converts the display's RGB itself and tags it)
+                if !fast {
+                    push(&mut a, &COLOR_ARGS);
+                }
             }
+            if let Some(ai) = audio_in {
+                aac(&mut a, ai);
+            }
+            let mut slaves: Vec<String> = Vec::new();
+            if let (Some(path), false) = (&c.record, rec_alone) {
+                slaves.push(format!("[f=matroska]{}", tesc(path)));
+            }
+            for u in urls {
+                // its own queue (a slow network never holds up the recording), reconnecting every few seconds when the
+                // connection drops, starting again on a keyframe
+                slaves.push(format!("[f=flv:onfail=ignore:use_fifo=1]{}", tesc(u)));
+            }
+            push(&mut a, &["-flags", "+global_header", "-max_muxing_queue_size", "4096"]);
+            if !urls.is_empty() {
+                // the queues' settings (the tee hands them to every queue; the recording has none and writes straight to disk)
+                push(
+                    &mut a,
+                    &["-fifo_options", "attempt_recovery=1:recover_any_error=1:max_recovery_attempts=0:recovery_wait_time=3:restart_with_keyframe=1:drop_pkts_on_overflow=1:queue_size=600"],
+                );
+            }
+            push(&mut a, &["-f", "tee", &slaves.join("|")]);
         }
-        if let Some(ai) = audio_in {
-            aac(&mut a, ai);
-        }
-        let mut slaves: Vec<String> = Vec::new();
-        if let (Some(path), false) = (&c.record, two) {
-            slaves.push(format!("[f=matroska]{}", tesc(path)));
-        }
-        for u in urls {
-            // its own queue (a slow network never holds up the recording), reconnecting every few seconds when the
-            // connection drops, starting again on a keyframe
-            slaves.push(format!("[f=flv:onfail=ignore:use_fifo=1]{}", tesc(u)));
-        }
-        push(&mut a, &["-flags", "+global_header", "-max_muxing_queue_size", "4096"]);
-        if !urls.is_empty() {
-            // the queues' settings (the tee hands them to every queue; the recording has none and writes straight to disk)
-            push(
-                &mut a,
-                &["-fifo_options", "attempt_recovery=1:recover_any_error=1:max_recovery_attempts=0:recovery_wait_time=3:restart_with_keyframe=1:drop_pkts_on_overflow=1:queue_size=600"],
-            );
-        }
-        push(&mut a, &["-f", "tee", &slaves.join("|")]);
-        if two {
-            // the recording at its own quality
-            if has_video {
+        if let (true, Some(path)) = (rec_alone, &c.record) {
+            // the recording at its own quality, or the graphics card's stream as it is
+            if has_video && copied.is_some() {
+                push(&mut a, &["-map", "0:v", "-c:v", "copy", "-tag:v", if hevc { "HEVC" } else { "H264" }]);
+            } else if has_video {
                 push(&mut a, &["-map", "[q]"]);
                 a.extend(video_codec_args(enc, fps, c.record_quality.unwrap_or(c.quality), c.bitrate, false, &c.preset));
                 push(&mut a, &COLOR_ARGS);
@@ -1117,10 +1197,10 @@ pub fn build_args(c: &CaptureConfig, urls: &[String], t0: i64, audio_port: Optio
             if let Some(ai) = audio_in {
                 aac(&mut a, ai);
             }
-            push(&mut a, &["-max_muxing_queue_size", "4096", "-f", "matroska", c.record.as_deref().unwrap_or_default()]);
+            push(&mut a, &["-max_muxing_queue_size", "4096", "-f", "matroska", path]);
         }
     }
-    if has_video {
+    if has_video && !c.view_in_window() {
         let pq = c.preview_quality.clamp(2, 31).to_string();
         // each picture out as soon as it is made (not when the pipe's buffer fills)
         push(&mut a, &["-map", "[p]", "-c:v", "mjpeg", "-q:v", &pq, "-flush_packets", "1", "-f", "image2pipe", "pipe:1"]);
@@ -1157,6 +1237,10 @@ pub struct Stats {
     pub gpu: bool,
     /// the canvas is built here (on the graphics card or the processor), not by ffmpeg
     pub own_canvas: bool,
+    /// the preview is drawn into the window by the graphics card (see `present`): the page leaves its place clear
+    pub native: bool,
+    /// the graphics card encodes the picture itself (see `hwenc`)
+    pub card_encodes: bool,
     /// the sources (by their index in the run) whose picture stopped (a window closed, a camera unplugged) or that
     /// were not there when it started; the run goes on without them
     pub lost: Vec<usize>,
@@ -1872,7 +1956,8 @@ fn control(port: u16, ctl: Arc<Ctl>, l: Layout, shown: Shown, store: Arc<HudStor
 }
 
 pub struct Session {
-    child: Child,
+    /// ffmpeg (none for a preview the graphics card draws into the window alone)
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
     pub stats: Arc<Mutex<Stats>>,
     /// the latest preview picture (JPEG) and its number
@@ -2001,7 +2086,8 @@ fn parse_progress(line: &str, st: &mut Stats) {
 /// Starts the canvas built here for `cfg` (frames `fps` a second): on the graphics card when asked for and it can be
 /// set up (else why not goes into `notes`), on the processor otherwise. Where the run reads it goes into
 /// `cfg.canvas_feed`; its thread and what changes the scene while it runs.
-fn start_canvas(cfg: &mut CaptureConfig, fps: u32, store: &Arc<HudStore>, stop: &Arc<AtomicBool>, bin: &std::path::Path, notes: &mut Vec<String>) -> anyhow::Result<(std::thread::JoinHandle<()>, Arc<Ctl>)> {
+#[allow(clippy::too_many_arguments)]
+fn start_canvas(cfg: &mut CaptureConfig, fps: u32, store: &Arc<HudStore>, stop: &Arc<AtomicBool>, bin: &std::path::Path, notes: &mut Vec<String>, t0: i64, streaming: bool) -> anyhow::Result<(std::thread::JoinHandle<()>, Arc<Ctl>)> {
     let canvas = cfg.canvas();
     let inputs = cfg.inputs();
     let infos: Vec<WindowInfo> = if cfg.sources.iter().any(|s| matches!(s, Source::Window(_))) { open_windows().into_iter().map(|(w, _)| w).collect() } else { Vec::new() };
@@ -2038,9 +2124,27 @@ fn start_canvas(cfg: &mut CaptureConfig, fps: u32, store: &Arc<HudStore>, stop: 
     #[cfg(windows)]
     if cfg.gpu {
         let (l, f) = feed()?;
-        match gpu::start(l, f.clone(), scene.clone(), store.clone(), ctl.clone(), stop.clone()) {
-            Ok(t) => {
+        // encoded on the card when it can (else read back for ffmpeg to encode); nothing at all for a preview in the
+        // window alone
+        let out = match cfg.card_encoding(streaming) {
+            Some(spec) => gpu::Out::Encoded { spec, t0 },
+            None if cfg.native_view && !cfg.live() => gpu::Out::Nothing,
+            None => gpu::Out::Raw,
+        };
+        let hevc = matches!(&out, gpu::Out::Encoded { spec, .. } if spec.hevc);
+        match gpu::start(l, f.clone(), scene.clone(), store.clone(), ctl.clone(), stop.clone(), out) {
+            Ok((t, enc)) => {
                 cfg.canvas_feed = Some((f, true));
+                match enc {
+                    Some(Ok(name)) => {
+                        cfg.canvas_encoded = Some(hevc);
+                        if std::env::var_os("NV_CAPTURE_DEBUG").is_some() {
+                            eprintln!("capture: encoded on the graphics card by {name}");
+                        }
+                    }
+                    Some(Err(e)) => notes.push(format!("graphics card encoder: {e}; ffmpeg encodes")),
+                    None => {}
+                }
                 return Ok((t, ctl));
             }
             Err(e) if screens => anyhow::bail!("graphics card: {e}"),
@@ -2150,7 +2254,7 @@ impl Session {
         let mut gpu_ctl = None;
         let mut notes: Vec<String> = Vec::new();
         if cfg.compose_fits() {
-            match start_canvas(&mut cfg, feed_fps, &store, &gpu_stop, &bin, &mut notes) {
+            match start_canvas(&mut cfg, feed_fps, &store, &gpu_stop, &bin, &mut notes, t0, !urls.is_empty()) {
                 Ok((t, c)) => {
                     threads.push(t);
                     gpu_ctl = Some(c);
@@ -2234,36 +2338,43 @@ impl Session {
         let canvas = cfg.canvas();
         let planes_on: Vec<Option<[i32; 4]>> =
             (0..cfg.huds()).map(|i| if i / planes.max(1) == cfg.place.set.min(1) { store.part(i, canvas, None) } else { None }).collect();
-        let args = build_args(&cfg, &urls, t0, port, &hud_ports, zmq, &planes_on);
-        if std::env::var_os("NV_CAPTURE_DEBUG").is_some() {
-            eprintln!("ffmpeg {}", args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" "));
-        }
-        let mut cmd = ffmpeg::command(&bin);
-        cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                hud_stop.store(true, Ordering::Relaxed);
-                gpu_stop.store(true, Ordering::Relaxed);
-                return Err(e.into());
-            }
-        };
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let stats = Arc::new(Mutex::new(Stats { gpu: card, own_canvas: on_gpu, messages: notes, ..Default::default() }));
+        let native = cfg.view_in_window();
+        let stats = Arc::new(Mutex::new(Stats { gpu: card, own_canvas: on_gpu, native, card_encodes: cfg.canvas_encoded.is_some(), messages: notes, ..Default::default() }));
         let frame = Arc::new(Mutex::new((0u64, Vec::new())));
-        let f2 = frame.clone();
-        threads.push(std::thread::Builder::new().name("capture-preview".into()).spawn(move || read_frames(stdout, f2))?);
-        let s2 = stats.clone();
-        threads.push(std::thread::Builder::new().name("capture-stats".into()).spawn(move || {
-            let r = BufReader::new(stderr);
-            for line in r.split(b'\n').map_while(Result::ok) {
-                let l = String::from_utf8_lossy(&line).replace('\r', "");
-                parse_progress(&l, &mut s2.lock().unwrap());
+        // a preview drawn into the window by the graphics card needs no ffmpeg; anything else does
+        let mut child = None;
+        let mut stdin = None;
+        if cfg.live() || !native {
+            let args = build_args(&cfg, &urls, t0, port, &hud_ports, zmq, &planes_on);
+            if std::env::var_os("NV_CAPTURE_DEBUG").is_some() {
+                eprintln!("ffmpeg {}", args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" "));
             }
-            s2.lock().unwrap().ended = true;
-        })?);
+            let mut cmd = ffmpeg::command(&bin);
+            cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut c = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    hud_stop.store(true, Ordering::Relaxed);
+                    gpu_stop.store(true, Ordering::Relaxed);
+                    return Err(e.into());
+                }
+            };
+            stdin = c.stdin.take();
+            let stdout = c.stdout.take().unwrap();
+            let stderr = c.stderr.take().unwrap();
+            let f2 = frame.clone();
+            threads.push(std::thread::Builder::new().name("capture-preview".into()).spawn(move || read_frames(stdout, f2))?);
+            let s2 = stats.clone();
+            threads.push(std::thread::Builder::new().name("capture-stats".into()).spawn(move || {
+                let r = BufReader::new(stderr);
+                for line in r.split(b'\n').map_while(Result::ok) {
+                    let l = String::from_utf8_lossy(&line).replace('\r', "");
+                    parse_progress(&l, &mut s2.lock().unwrap());
+                }
+                s2.lock().unwrap().ended = true;
+            })?);
+            child = Some(c);
+        }
         let mut ctl = gpu_ctl;
         if let Some(zp) = zmq {
             let c = Arc::new(Ctl::default());
@@ -2282,12 +2393,16 @@ impl Session {
                 eng.detach();
             }
         }
-        let rec_in_tee = cfg.record.is_some() && !cfg.two_encodings(!urls.is_empty());
+        let rec_in_tee = cfg.record.is_some() && !cfg.two_encodings(!urls.is_empty()) && cfg.canvas_encoded.is_none();
         Ok(Session { child, stdin, stats, frame, threads, audio: link, hud_stop, gpu_stop, ctl, rec_in_tee, inputs, missing, cfg, started: Instant::now(), t0, _timer: timer })
     }
 
     pub fn running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match &mut self.child {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            // the graphics card's canvas alone: until it stops (it stops itself when the card fails)
+            None => !self.gpu_stop.load(Ordering::Relaxed),
+        }
     }
 
     /// The statistics, with the streams that gave up by their own numbers.
@@ -2343,12 +2458,12 @@ impl Session {
             let _ = s.flush();
         }
         let until = Instant::now() + grace;
-        loop {
-            match self.child.try_wait() {
+        while let Some(child) = &mut self.child {
+            match child.try_wait() {
                 Ok(Some(_)) | Err(_) => break,
                 Ok(None) if Instant::now() > until => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
+                    let _ = child.kill();
+                    let _ = child.wait();
                     break;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -2367,9 +2482,11 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop_control();
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if let Some(c) = &mut self.child {
+            if matches!(c.try_wait(), Ok(None)) {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
     }
 }
@@ -3322,6 +3439,8 @@ mod tests {
             preview_fps: None,
             gpu: false,
             canvas_feed: None,
+            native_view: false,
+            canvas_encoded: None,
         }
     }
 
@@ -3553,7 +3672,7 @@ mod tests {
         assert!(c.compose_fits());
         let (store, stop) = (Arc::new(HudStore::default()), Arc::new(AtomicBool::new(false)));
         let mut notes = Vec::new();
-        let (t, _) = start_canvas(&mut c, 60, &store, &stop, &ffmpeg::ffmpeg_path().unwrap(), &mut notes).unwrap();
+        let (t, _) = start_canvas(&mut c, 60, &store, &stop, &ffmpeg::ffmpeg_path().unwrap(), &mut notes, now_us(), false).unwrap();
         let (f, card) = c.canvas_feed.clone().unwrap();
         assert!(card && notes.is_empty(), "{notes:?}");
         let mut s = std::net::TcpStream::connect(("127.0.0.1", f.port)).unwrap();
@@ -3566,6 +3685,94 @@ mod tests {
         t.join().unwrap();
         let y = &buf[..(f.width * f.height) as usize];
         assert!(y.iter().any(|&v| v > 40), "no picture of the display");
+    }
+
+    /// What a run of a real display and the avatar built on the graphics card costs the processor: NV_REC=<file.mkv>
+    /// records it (NVENC) besides the preview, NV_PW the preview's width (1920), NV_SECS (10). By hand:
+    /// `cargo test display_run_cpu -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn display_run_cpu() {
+        let var = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let secs = var("NV_SECS", 10) as u64;
+        let mut c = cfg();
+        c.sources.push(avatar(1280, 720));
+        c.slots = vec![0, 1];
+        c.place.slots = vec![at([0, 0, 2560, 1440]), at([1600, 800, 960, 540])];
+        c.hud = true;
+        c.gpu = true;
+        c.audio = false;
+        c.record = std::env::var("NV_REC").ok();
+        c.preview_width = var("NV_PW", 1920);
+        c.preview_quality = 2;
+        // NV_NATIVE: the preview drawn into the window (none here), the recording encoded on the card
+        c.native_view = std::env::var_os("NV_NATIVE").is_some();
+        if c.record.is_none() {
+            // only previewing: the canvas at the preview's size (as the panel asks for it)
+            c.width = c.preview_width;
+            c.height = c.preview_width * 9 / 16;
+            c.place.slots = vec![at([0, 0, c.width as i32, c.height as i32]), at([c.width as i32 * 5 / 8, c.height as i32 * 5 / 9, c.width as i32 * 3 / 8, c.height as i32 * 3 / 8])];
+        }
+        let fps = if c.live() { c.fps } else { c.preview_rate() };
+        let (store, stop) = (Arc::new(HudStore::default()), Arc::new(AtomicBool::new(false)));
+        let bin = ffmpeg::ffmpeg_path().unwrap();
+        let mut notes = Vec::new();
+        let run_t0 = now_us();
+        let (t, _) = start_canvas(&mut c, fps, &store, &stop, &bin, &mut notes, run_t0, false).unwrap();
+        assert!(matches!(c.canvas_feed, Some((_, true))), "{notes:?}");
+        eprintln!("encoded on the card: {:?}; notes {notes:?}", c.canvas_encoded);
+        if c.native_view && c.record.is_some() {
+            assert!(c.canvas_encoded.is_some(), "{notes:?}");
+        }
+        let use_ffmpeg = c.live() || !c.view_in_window();
+        let args = if use_ffmpeg { build_args(&c, &[], run_t0, None, &[], None, &[]) } else { vec!["-hide_banner".into(), "-f".into(), "lavfi".into(), "-i".into(), "nullsrc".into(), "-f".into(), "null".into(), "-".into()] };
+        eprintln!("ffmpeg {}", args.join(" "));
+        let mut child = ffmpeg::command(&bin).args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if use_ffmpeg { Stdio::inherit() } else { Stdio::null() }).spawn().unwrap();
+        if !use_ffmpeg {
+            // no ffmpeg in this run: a stand-in that does nothing (counted as nothing)
+            let _ = child.kill();
+        }
+        let mut out = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let (mut chunk, mut n) = (vec![0u8; 1 << 16], 0usize);
+            while let Ok(k) = out.read(&mut chunk) {
+                if k == 0 {
+                    break;
+                }
+                n += chunk[..k].windows(2).filter(|x| *x == [0xFF, 0xD9]).count();
+            }
+            n
+        });
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::FILETIME;
+        let times = |h: windows_sys::Win32::Foundation::HANDLE| {
+            let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut c0, mut e0, mut k, mut u) = (z, z, z, z);
+            unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(h, &mut c0, &mut e0, &mut k, &mut u) };
+            let s = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 1e7;
+            s(k) + s(u)
+        };
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        std::thread::sleep(Duration::from_secs(2));
+        let (f0, m0, t0) = (times(child.as_raw_handle() as _), times(me), Instant::now());
+        std::thread::sleep(Duration::from_secs(secs));
+        let (f1, m1, el) = (times(child.as_raw_handle() as _), times(me), t0.elapsed().as_secs_f64());
+        let _ = child.stdin.take().unwrap().write_all(b"q");
+        let _ = child.wait();
+        let pictures = reader.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+        let pct = |v: f64| v / el * 100.0 / cores;
+        eprintln!(
+            "canvas {}x{} at {fps}, recording {}: ffmpeg {:.1}% of the processor, the compositor {:.1}% ({cores} threads); {pictures} preview pictures",
+            c.width,
+            c.height,
+            c.record.is_some(),
+            pct(f1 - f0),
+            pct(m1 - m0)
+        );
     }
 
     #[test]

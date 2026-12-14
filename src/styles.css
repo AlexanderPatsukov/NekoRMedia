@@ -1155,6 +1155,13 @@ body.thumb-mode .mon-bar-c, body.thumb-mode .mon-scrub, body.thumb-mode .mon-bar
 .cap { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(160px, 1fr) auto clamp(190px, 30vh, 270px) auto; min-width: 0; overflow: hidden; min-height: 0; background: var(--app); }
 .cap-view { position: relative; min-height: 0; background: #0d0d0d; }
 .cap-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+/* the Record tab's preview drawn by the graphics card under the page (capture.ts syncView): everything above it is
+   clear, the app's background painted around the hole instead */
+html.nv-hole, html.nv-hole body, html.nv-hole #app, html.nv-hole .cap, html.nv-hole .cap-view { background: transparent !important; }
+html.nv-hole body::before {
+  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: var(--app);
+  clip-path: polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, var(--hole-l) var(--hole-t), var(--hole-r) var(--hole-t), var(--hole-r) var(--hole-b), var(--hole-l) var(--hole-b), var(--hole-l) var(--hole-t));
+}
 .cap-badge[hidden] { display: none; }
 .cap-badge { position: absolute; left: 12px; top: 12px; display: flex; gap: 6px; align-items: center; pointer-events: none; }
 .cap-badge > span { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 3px; background: rgba(0, 0, 0, 0.66); font-weight: 600; letter-spacing: 0.04em; }

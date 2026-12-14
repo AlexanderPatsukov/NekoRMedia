@@ -263,6 +263,7 @@ function pushPlace() {
     placeQueued = false;
     const r = current();
     if (r && run) void api.capturePlace({ slots: r.slots, set: run.set }).catch(() => {});
+    syncAvatar();
   });
 }
 
@@ -281,6 +282,7 @@ async function startRun(cfg: CaptureConfig) {
   if (cfg.hud) await planes.now(r.groups, scene().layers, cfg.width, cfg.height, 0).catch(() => {});
   await api.captureStart(cfg);
   run = { cfg, layout, set: 0 };
+  syncAvatar();
   if (cfg.sources.some((x) => x.kind === "avatar")) pushAvatar();
   previewSince = performance.now();
   lostIds = new Set();
@@ -296,6 +298,24 @@ function avatarRateOf(cfg: CaptureConfig): number {
 }
 
 let avatarPushing = false;
+/** ends `pushAvatar`'s sending (set while it sends) */
+let avatarStop: (() => void) | null = null;
+
+/** Whether the scene on screen (or `also`, the one a change is going to) shows the avatar. */
+function avatarShown(also?: Scene): boolean {
+  return [scene(), also].some((sc) => sc?.layers.some((l) => l.kind === "avatar" && l.visible));
+}
+
+/**
+ * The avatar drawn for the run only while a scene on screen shows it: hidden (its eye off) or in no scene shown, the
+ * VTuber tab draws nothing for it and nothing is sent (the run keeps its last picture, unseen). Its sending ends with
+ * a run without it.
+ */
+function syncAvatar(also?: Scene) {
+  if (!avatarPushing) return;
+  if (!run || !run.cfg.sources.some((x) => x.kind === "avatar")) return void avatarStop?.();
+  vtEngine().use("record", avatarShown(also));
+}
 /**
  * Sends the VTuber tab's picture while the run has the avatar: each one as soon as it is drawn, at the run's rate (at
  * most 60 a second, however often the screen refreshes; one at a time, never queued). They go through a local
@@ -342,17 +362,21 @@ function pushAvatar() {
     dv.setUint8(15, bg ? 255 : 0);
     s.send(b.subarray(0, n + 16));
   };
+  const stop = () => {
+    avatarPushing = false;
+    avatarStop = null;
+    e.onFrame = null;
+    e.use("record", false);
+    if (ws) ws.send(new Uint8Array(16)); // a width of 0: forget it
+    sock?.close();
+    ws = sock = null;
+    void api.captureAvatar(new Uint8Array(0), 0, 0).catch(() => {});
+  };
+  avatarStop = stop;
   const onFrame = () => {
-    if (!run || !run.cfg.sources.some((x) => x.kind === "avatar")) {
-      avatarPushing = false;
-      e.onFrame = null;
-      e.use("record", false);
-      if (ws) ws.send(new Uint8Array(16)); // a width of 0: forget it
-      sock?.close();
-      ws = sock = null;
-      void api.captureAvatar(new Uint8Array(0), 0, 0).catch(() => {});
-      return;
-    }
+    if (!run || !run.cfg.sources.some((x) => x.kind === "avatar")) return stop();
+    // (the VTuber tab draws it for itself: nothing goes to the run while no scene on screen shows it)
+    if (!avatarShown()) return;
     e.recordFps = avatarRateOf(run.cfg);
     // at the avatar's rate (the VTuber tab draws on each screen refresh, 144 a second on some: the rest would only be
     // sent to be dropped)
@@ -387,7 +411,7 @@ function pushAvatar() {
   };
   e.onFrame = onFrame;
   if (run) e.recordFps = avatarRateOf(run.cfg);
-  e.use("record", true);
+  e.use("record", avatarShown());
 }
 
 async function startPreview() {
@@ -458,6 +482,8 @@ async function switchScene(id: string) {
     const r = sceneRun(sc, run.layout, run.cfg.width, run.cfg.height);
     const back = (run.set ^ 1) as 0 | 1;
     if (run.cfg.hud) await planes.now(r.groups, sc.layers, run.cfg.width, run.cfg.height, back * planesIn(run.cfg));
+    // drawn through the change when either scene shows it
+    syncAvatar(sc);
     await api.captureSwitch({ slots: r.slots, set: back }, cs.transition);
     switchGrace = performance.now() + 250;
     run.set = back;
@@ -469,6 +495,8 @@ async function switchScene(id: string) {
     toast(String(e), "error");
   } finally {
     switching = false;
+    // (once the old scene has faded out)
+    setTimeout(() => syncAvatar(), cs.transition.kind === "fade" ? cs.transition.ms : 0);
     renderAll();
     paint();
     if (!live) sceneChanged();
@@ -683,7 +711,8 @@ function frameStep() {
   frameRaf = 0;
   if (!shown) return;
   frameRaf = requestAnimationFrame(frameStep);
-  if (fetchingFrame) return;
+  // (none comes while the graphics card draws the preview into the window)
+  if (fetchingFrame || nativeView()) return;
   fetchingFrame = true;
   void fetchFrame()
     .catch(() => {})
@@ -753,6 +782,9 @@ async function tick() {
     // (the pictures themselves: `frameStep`) a new run numbers them from 1 again
     if (p.frameSeq < lastSeq) lastSeq = 0;
     updateLive(p);
+    // the window's preview follows the panel (and starts or ends with the run): drawn again when that changed
+    if (nativeView() !== (viewSent !== "" && viewSent !== "null")) paint();
+    else syncView();
   } catch {
   } finally {
     ticking = false;
@@ -804,7 +836,11 @@ function paint() {
   view = viewIn(r.width, r.height, cv.w, cv.h);
   const now = new Date();
   g.imageSmoothingQuality = "medium";
-  if (lastFrame) {
+  const native = nativeView();
+  if (native) {
+    // the graphics card's picture shows through here (see `syncView`)
+    g.clearRect(view.x, view.y, view.w, view.h);
+  } else if (lastFrame) {
     g.drawImage(lastFrame, view.x, view.y, view.w, view.h);
   } else {
     // the scene as it will look: the background, the displays' snapshots, camera boxes, the HUD layers
@@ -856,7 +892,7 @@ function paint() {
     g.restore();
   }
   const sel = selLayer();
-  if (sel && drag && isHud(sel) && lastFrame) {
+  if (sel && drag && isHud(sel) && (lastFrame || native)) {
     // the capture's picture lags a little behind a drag: show the layer where it is now
     g.save();
     g.globalAlpha = 0.85;
@@ -871,6 +907,7 @@ function paint() {
     layoutText(g2, sel, cv.w, cv.h, now);
   }
   if (sel && sel.visible) drawSelection(g, sel, view, cv.w, cv.h, drag?.guides ?? null);
+  syncView();
 }
 
 function pointAt(e: MouseEvent) {
@@ -2740,4 +2777,37 @@ export function showCapture(v: boolean) {
       lastFrame = null;
     }
   }
+  syncView();
+}
+
+/** The graphics card draws the preview into the window under the page (as OBS does): no picture comes to the page. */
+const nativeView = () => !!(run && shown && lastPoll?.running && lastPoll.stats?.native);
+
+/** The window's preview where the page shows it (the picture's place, `view`), or nowhere; the page clear there. */
+let viewSent = "";
+function syncView() {
+  let rect: [number, number, number, number] | null = null;
+  if (nativeView() && preview) {
+    const r = preview.getBoundingClientRect();
+    const dpr = devicePixelRatio || 1;
+    const x = Math.round((r.left + view.x) * dpr),
+      y = Math.round((r.top + view.y) * dpr);
+    const x2 = Math.round((r.left + view.x + view.w) * dpr),
+      y2 = Math.round((r.top + view.y + view.h) * dpr);
+    if (x2 > x && y2 > y) rect = [x, y, x2 - x, y2 - y];
+  }
+  // the page's own background has a hole there (the canvas leaves it clear too: see `paint`)
+  const de = document.documentElement;
+  de.classList.toggle("nv-hole", !!rect);
+  if (rect) {
+    const dpr = devicePixelRatio || 1;
+    de.style.setProperty("--hole-l", `${rect[0] / dpr}px`);
+    de.style.setProperty("--hole-t", `${rect[1] / dpr}px`);
+    de.style.setProperty("--hole-r", `${(rect[0] + rect[2]) / dpr}px`);
+    de.style.setProperty("--hole-b", `${(rect[1] + rect[3]) / dpr}px`);
+  }
+  const key = JSON.stringify(rect);
+  if (key === viewSent || !isTauri()) return;
+  viewSent = key;
+  void api.captureView(rect).catch(() => {});
 }

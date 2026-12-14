@@ -182,6 +182,8 @@ export interface CaptureConfig {
   gpu: boolean;
   /** the preview's frames a second; null: the canvas's */
   previewFps: number | null;
+  /** the page shows the preview the graphics card draws into the window (when the canvas is built there) */
+  nativeView: boolean;
 }
 export interface CapStats {
   frame: number;
@@ -203,6 +205,10 @@ export interface CapStats {
   gpu: boolean;
   /** the canvas is built by the app (on the graphics card or the processor's cores), not by ffmpeg */
   ownCanvas: boolean;
+  /** the preview is drawn into the window by the graphics card: the page leaves its place clear (see captureView) */
+  native: boolean;
+  /** the graphics card encodes the picture itself (ffmpeg only writes it and the sound) */
+  cardEncodes: boolean;
   /** the run's sources (by index in its config) whose picture stopped (a window closed) or that were not there */
   lost: number[];
 }
@@ -319,6 +325,8 @@ export const api = {
   capturePoll: () => invoke<CapPoll>("capture_poll"),
   /** the latest preview picture: its number (8 bytes, little-endian) then the JPEG; empty when nothing newer than `after` */
   captureFrame: (after: number) => invoke<ArrayBuffer>("capture_frame", { after }),
+  /** Where the graphics card's preview shows in the window (device pixels of its client area); null: nowhere. */
+  captureView: (rect: [number, number, number, number] | null) => invoke<void>("capture_view", { rect }),
   captureIdle: () => invoke<void>("capture_idle"),
   /** a HUD picture (PNG, the canvas's size; kept as QOI) for the running capture and the next ones */
   captureHud: (index: number, png: Uint8Array) => invoke<void>("capture_hud", png, { headers: { "x-index": String(index) } }),
