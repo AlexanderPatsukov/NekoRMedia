@@ -712,19 +712,25 @@ export function buildConfig(s: CapSettings, devices: CapDevices | null, live: { 
   const slots = slotsOf(s.scenes.map((sc) => sc.layers.filter((l) => isVideo(l) && ids.includes(l.src ?? "")).map((l) => ids.indexOf(l.src!))));
   const anyHud = s.scenes.some((sc) => sc.layers.some(isHud));
   const hud = anyHud || !s.fast || s.ownCapture;
-  const run = sceneRun(sceneOf(s), { sources: ids, slots, hud }, cv.w, cv.h);
+  const pv = previewOf(s.preview, cv.w);
+  // only previewing: the canvas is built at the preview's size (at full size it took about four times the processor,
+  // only to be shrunk for the preview); a recording or a stream gets the full canvas. Places and HUD pictures follow
+  // the run's size, the layers being in parts of the canvas.
+  const onAir = !!live.record || live.streams.length > 0;
+  const rw = onAir ? cv.w : pv.width,
+    rh = onAir ? cv.h : Math.min(cv.h, even((cv.h * pv.width) / cv.w));
+  const run = sceneRun(sceneOf(s), { sources: ids, slots, hud }, rw, rh);
   const place: CapPlace = { slots: run.slots, set: 0 };
   const recQ = s.quality === "same" ? null : QUALITY[s.quality];
   const both = !!live.record && live.streams.length > 0;
-  const pv = previewOf(s.preview, cv.w);
   return {
     sources: srcs.map((x) => capSource(x, devices)),
     slots,
     hud,
     place,
     audio: s.mic.on || s.system.on,
-    width: cv.w,
-    height: cv.h,
+    width: rw,
+    height: rh,
     fps: s.fps,
     record: live.record,
     streams: live.streams.map((id) => ({ id, server: s.dests[id].server })),
