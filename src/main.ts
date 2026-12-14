@@ -6,6 +6,8 @@ import { buildMotion, keyMotion, motionActive, showMotion } from "./motion/shell
 import { buildVtuber, showVtuber, vtuberActive, vtuberDrop, vtuberKey } from "./vtuber/panel";
 import { buildMusic, musicActive, musicDrop, musicKey, showMusic } from "./music/panel";
 import { buildGrab, grabActive, grabDrop, showGrab } from "./grab/panel";
+import { buildDocs, docsActive, docsConfirmClose, docsDirty, docsDrop, showDocs } from "./office/docs";
+import { buildSheets, sheetsActive, sheetsConfirmClose, sheetsDirty, sheetsDrop, showSheets } from "./office/sheets";
 import { buildCapture, captureActive, captureHasHotkeys, captureCanRedo, captureCanUndo, captureKey, captureTopBadge, captureUndo, showCapture } from "./capture";
 import { newTimeline } from "./timelines";
 import "@fontsource-variable/inter";
@@ -133,9 +135,9 @@ const sizes = (() => {
   }
 })();
 // workspaces: panel-size presets, like Premiere's Editing / Effects / Audio
-type WsId = "home" | "edit" | "effects" | "audio" | "thumb" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab";
+type WsId = "home" | "edit" | "effects" | "audio" | "thumb" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab" | "docs" | "sheets";
 /** tabs that take the whole window in place of the editing panels */
-const fullTab = (id: WsId) => id === "home" || id === "paint" || id === "model3d" || id === "motion" || id === "capture" || id === "vtuber" || id === "music" || id === "grab";
+const fullTab = (id: WsId) => id === "home" || id === "paint" || id === "model3d" || id === "motion" || id === "capture" || id === "vtuber" || id === "music" || id === "grab" || id === "docs" || id === "sheets";
 const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: number }> = {
   // the programs, opened from here (each gets its tabs at the top)
   home: { key: "ws.home", bin: 290, fx: 460, row: 0.56 },
@@ -158,11 +160,14 @@ const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: num
   music: { key: "ws.music", bin: 290, fx: 460, row: 0.56 },
   // a download manager with search: YouTube, GIFs, boorus, files by type (grab/)
   grab: { key: "ws.grab", bin: 290, fx: 460, row: 0.56 },
+  // office: documents by ДСТУ 4163 and spreadsheets with formulas (office/)
+  docs: { key: "ws.docs", bin: 290, fx: 460, row: 0.56 },
+  sheets: { key: "ws.sheets", bin: 290, fx: 460, row: 0.56 },
 };
 // ------------------------------------------------------------ programs
 // The home screen lists the programs; an opened one gets its tabs at the top and is remembered. A program is built
 // the first time it is shown (or another one needs it), so the ones not used never load.
-type AppId = "video" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab";
+type AppId = "video" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab" | "docs" | "sheets";
 const APPS: { id: AppId; key: I18nKey; desc: I18nKey; icon: IconName; tint: string; ws: WsId[] }[] = [
   { id: "video", key: "ws.edit", desc: "app.video.d", icon: "clapper", tint: "#4d8df7", ws: ["edit", "effects", "audio", "thumb"] },
   { id: "paint", key: "ws.paint", desc: "app.paint.d", icon: "paint", tint: "#e5534b", ws: ["paint"] },
@@ -172,10 +177,12 @@ const APPS: { id: AppId; key: I18nKey; desc: I18nKey; icon: IconName; tint: stri
   { id: "vtuber", key: "ws.vtuber", desc: "app.vtuber.d", icon: "subject", tint: "#db61a2", ws: ["vtuber"] },
   { id: "music", key: "ws.music", desc: "app.music.d", icon: "headphones", tint: "#3fb950", ws: ["music"] },
   { id: "grab", key: "ws.grab", desc: "app.grab.d", icon: "cloudDown", tint: "#39c5cf", ws: ["grab"] },
+  { id: "docs", key: "ws.docs", desc: "app.docs.d", icon: "fileText", tint: "#5c7cfa", ws: ["docs"] },
+  { id: "sheets", key: "ws.sheets", desc: "app.sheets.d", icon: "fileSheet", tint: "#20a565", ws: ["sheets"] },
 ];
 const appOf = (id: WsId): AppId | null => (id === "home" ? null : fullTab(id) ? (id as AppId) : "video");
-const BUILD: Partial<Record<AppId, () => HTMLElement>> = { paint: buildPaint, model3d: build3D, motion: buildMotion, capture: buildCapture, vtuber: buildVtuber, music: buildMusic, grab: buildGrab };
-const SHOW: Partial<Record<AppId, (v: boolean) => void>> = { paint: showPaint, model3d: show3D, motion: showMotion, capture: showCapture, vtuber: showVtuber, music: showMusic, grab: showGrab };
+const BUILD: Partial<Record<AppId, () => HTMLElement>> = { paint: buildPaint, model3d: build3D, motion: buildMotion, capture: buildCapture, vtuber: buildVtuber, music: buildMusic, grab: buildGrab, docs: buildDocs, sheets: buildSheets };
+const SHOW: Partial<Record<AppId, (v: boolean) => void>> = { paint: showPaint, model3d: show3D, motion: showMotion, capture: showCapture, vtuber: showVtuber, music: showMusic, grab: showGrab, docs: showDocs, sheets: showSheets };
 /** the video editor's panels are the app's core (the project, its autosave): always made */
 const built = new Set<AppId>(["video"]);
 /** set once the launch has restored the project: Paint's unsaved pictures are reopened when Paint is made */
@@ -760,6 +767,8 @@ const COMMANDS: Record<Cmd, () => void> = {
 const THUMB_CMDS = new Set<Cmd>(["undo", "redo", "copy", "cut", "paste", "selectAll", "deselect", "save", "saveAs", "open", "new", "import", "export", "lift", "rippleDelete", "help", "grabFrame"]);
 
 document.addEventListener("keydown", (e) => {
+  // the office programs take their keys in their own page and grid
+  if (docsActive() || sheetsActive()) return;
   // the Paint tab has its own keys (and must not start playback or cut clips)
   if (paintActive()) {
     if (document.querySelector("dialog[open]") || isTyping(e)) return;
@@ -893,7 +902,7 @@ async function setupDragDrop() {
     const x = p.position.x / dpr,
       y = p.position.y / dpr;
     if (p.type === "enter" || p.type === "over") {
-      if (activeWs !== "home" && !paintActive() && !active3D() && !motionActive() && !captureActive() && !vtuberActive() && !musicActive() && !grabActive()) showDropZone(zoneAt(x, y));
+      if (activeWs !== "home" && !paintActive() && !active3D() && !motionActive() && !captureActive() && !vtuberActive() && !musicActive() && !grabActive() && !docsActive() && !sheetsActive()) showDropZone(zoneAt(x, y));
       return;
     }
     // the home screen takes no files
@@ -903,6 +912,8 @@ async function setupDragDrop() {
     if (p.type === "drop" && vtuberActive()) return void vtuberDrop(p.paths);
     if (p.type === "drop" && musicActive()) return void musicDrop(p.paths);
     if (p.type === "drop" && grabActive()) return;
+    if (p.type === "drop" && docsActive()) return void docsDrop(p.paths);
+    if (p.type === "drop" && sheetsActive()) return void sheetsDrop(p.paths);
     if (p.type === "drop") {
       showDropZone(null);
       const zone = zoneAt(x, y);
@@ -923,7 +934,7 @@ window.addEventListener("contextmenu", (e) => {
   if (!(e.target as HTMLElement).closest("input, textarea")) e.preventDefault();
 });
 window.addEventListener("beforeunload", (e) => {
-  if ((S.dirty || paintDirty() || dirty3D()) && !isTauri()) e.preventDefault();
+  if ((S.dirty || paintDirty() || dirty3D() || (built.has("docs") && docsDirty()) || (built.has("sheets") && sheetsDirty())) && !isTauri()) e.preventDefault();
 });
 
 // ------------------------------------------------------------ boot
@@ -962,8 +973,11 @@ emit("project", "selection", "time", "status", "media", "tool");
   let closing = false;
   await getCurrentWindow().onCloseRequested(async (e) => {
     if (closing) return;
-    closing = true;
     e.preventDefault();
+    // an office document with changes: saved, left or the closing called off
+    if (built.has("docs") && !(await docsConfirmClose())) return;
+    if (built.has("sheets") && !(await sheetsConfirmClose())) return;
+    closing = true;
     const work = Promise.all([S.dirty ? autosaveNow() : true, built.has("paint") ? paintAutosave() : true, autosave3D()]);
     await Promise.race([work, new Promise((r) => setTimeout(r, 4000))]).catch(() => {});
     await getCurrentWindow().destroy();
