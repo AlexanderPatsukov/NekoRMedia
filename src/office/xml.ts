@@ -7,6 +7,10 @@ export interface XNode {
   /** attributes: by full name ("w:val") and by local name ("val") */
   a: Record<string, string>;
   c: (XNode | string)[];
+  /** the name as written (p:sp), when it had a prefix; writeXml puts it back */
+  q?: string;
+  /** the attributes' names as written, in order (a has local aliases too) */
+  k?: string[];
 }
 
 const ENT: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
@@ -81,13 +85,16 @@ export function parseXml(src: string): XNode {
     const sp = inner.search(/\s/);
     const qname = sp < 0 ? inner : inner.slice(0, sp);
     const el: XNode = { n: local(qname), a: {}, c: [] };
+    if (qname !== el.n) el.q = qname;
     if (sp >= 0) {
+      el.k = [];
       attrRe.lastIndex = 0;
       const rest = inner.slice(sp);
       let m: RegExpExecArray | null;
       while ((m = attrRe.exec(rest))) {
         const v = unesc(m[3] ?? m[4] ?? "");
         el.a[m[1]] = v;
+        el.k!.push(m[1]);
         const l = local(m[1]);
         if (!(l in el.a)) el.a[l] = v;
       }
@@ -125,4 +132,45 @@ export function onOff(n: XNode | undefined): boolean | undefined {
   if (!n) return undefined;
   const v = n.a.val;
   return v === undefined || !(v === "0" || v === "false" || v === "off" || v === "none");
+}
+
+const escT = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const escA = (s: string) => escT(s).replace(/"/g, "&quot;");
+/** An element written back as it was read: the same prefixes, attributes and text. */
+export function writeXml(n: XNode): string {
+  const name = n.q ?? n.n;
+  const keys = n.k ?? Object.keys(n.a);
+  let s = `<${name}`;
+  for (const k of keys) if (n.a[k] !== undefined) s += ` ${k}="${escA(n.a[k])}"`;
+  if (!n.c.length) return s + "/>";
+  s += ">";
+  for (const x of n.c) s += typeof x === "string" ? escT(x) : writeXml(x);
+  return s + `</${name}>`;
+}
+/** A new element, as if read: el("a:off", { x: "0", y: "0" }) */
+export function el(q: string, attrs: Record<string, string | number | undefined> = {}, c: (XNode | string)[] = []): XNode {
+  const n: XNode = { n: local(q), a: {}, c, k: [] };
+  if (q !== n.n) n.q = q;
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined) continue;
+    n.a[k] = String(v);
+    n.k!.push(k);
+    const l = local(k);
+    if (!(l in n.a)) n.a[l] = String(v);
+  }
+  return n;
+}
+/** set (or with undefined, drop) an attribute by its written name */
+export function setAttr(n: XNode, k: string, v: string | number | undefined) {
+  const l = local(k);
+  n.k ??= Object.keys(n.a);
+  if (v === undefined) {
+    delete n.a[k];
+    if (l !== k) delete n.a[l];
+    n.k = n.k.filter((x) => x !== k);
+    return;
+  }
+  if (!(k in n.a)) n.k.push(k);
+  n.a[k] = String(v);
+  if (l !== k) n.a[l] = String(v);
 }
