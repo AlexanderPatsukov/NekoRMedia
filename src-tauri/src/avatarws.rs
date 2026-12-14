@@ -9,6 +9,9 @@
 //! `capture_avatar_socket`. Each binary message is the RGBA picture (straight alpha) with 16 bytes after it: its width,
 //! its height and its flags (three u32, little-endian; flag 1: its rows come bottom first, as WebGL reads them back),
 //! then the background it goes over (red, green, blue, and 255; 0 there: transparent). A width of 0 forgets the frame.
+//!
+//! A 3D avatar is not sent as pictures: on the path `/avatar3d` come its model and poses instead (see `capture::pose`),
+//! drawn by the app on the graphics card; the model is forgotten when that socket closes.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -18,6 +21,9 @@ use base64::Engine as _;
 
 /// The largest message taken: a 4096×4096 RGBA picture and what comes after it.
 const MAX_MESSAGE: usize = 4096 * 4096 * 4 + TRAILER;
+
+/// The largest message taken on `/avatar3d` (a mesh with its morph targets).
+const MAX_POSE_MESSAGE: usize = 1 << 29;
 
 /// The bytes after a picture: width, height, flags, background.
 const TRAILER: usize = 16;
@@ -37,13 +43,25 @@ pub fn address() -> Result<(u16, String), String> {
                     let k = k.clone();
                     let _ = std::thread::Builder::new().name("avatar-socket-conn".into()).spawn(move || {
                         let _ = s.set_nodelay(true);
-                        let _ = serve(s, &k, |w, h, px| {
-                            if w == 0 {
-                                crate::capture::clear_avatar_frame();
-                            } else {
-                                let _ = crate::capture::set_avatar_frame(w, h, px);
-                            }
-                        });
+                        let posed = std::cell::Cell::new(false);
+                        let _ = serve(
+                            s,
+                            &k,
+                            |w, h, px| {
+                                if w == 0 {
+                                    crate::capture::clear_avatar_frame();
+                                } else {
+                                    let _ = crate::capture::set_avatar_frame(w, h, px);
+                                }
+                            },
+                            |m| {
+                                posed.set(true);
+                                crate::capture::pose::take(m);
+                            },
+                        );
+                        if posed.get() {
+                            crate::capture::pose::clear();
+                        }
                     });
                 }
             })
@@ -67,14 +85,15 @@ fn random_key() -> String {
 }
 
 /// One connection: the WebSocket handshake (refused without `key` in the path), then each picture to `frame` (width,
-/// height, RGBA) until it closes.
-fn serve(s: TcpStream, key: &str, mut frame: impl FnMut(u32, u32, Vec<u8>)) -> std::io::Result<()> {
+/// height, RGBA) until it closes; on `/avatar3d` each message to `pose` instead.
+fn serve(s: TcpStream, key: &str, mut frame: impl FnMut(u32, u32, Vec<u8>), mut pose: impl FnMut(&[u8])) -> std::io::Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let mut w = s;
     // the request: its first line and the headers, a few kB at most
     let mut line = String::new();
     let mut seen = 0usize;
     let mut path_ok = false;
+    let mut posed = false;
     let mut ws_key = None;
     loop {
         line.clear();
@@ -89,7 +108,8 @@ fn serve(s: TcpStream, key: &str, mut frame: impl FnMut(u32, u32, Vec<u8>)) -> s
         }
         if let Some(rest) = l.strip_prefix("GET ") {
             let path = rest.split(' ').next().unwrap_or("");
-            path_ok = path.split_once('?').is_some_and(|(p, q)| p == "/avatar" && q.split('&').any(|kv| kv == format!("t={key}")));
+            path_ok = path.split_once('?').is_some_and(|(p, q)| (p == "/avatar" || p == "/avatar3d") && q.split('&').any(|kv| kv == format!("t={key}")));
+            posed = path.starts_with("/avatar3d?");
         } else if let Some((name, value)) = l.split_once(':') {
             if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
                 ws_key = Some(value.trim().to_string());
@@ -124,7 +144,9 @@ fn serve(s: TcpStream, key: &str, mut frame: impl FnMut(u32, u32, Vec<u8>)) -> s
             }
             n => n as usize,
         };
-        if len > MAX_MESSAGE || msg.len() + len > MAX_MESSAGE {
+        // a model's mesh with all its face's morph targets can be larger than a picture
+        let max = if posed { MAX_POSE_MESSAGE } else { MAX_MESSAGE };
+        if len > max || msg.len() + len > max {
             return close(&mut w, 1009);
         }
         let mut mask = [0u8; 4];
@@ -157,7 +179,9 @@ fn serve(s: TcpStream, key: &str, mut frame: impl FnMut(u32, u32, Vec<u8>)) -> s
             continue;
         }
         let m = std::mem::take(&mut msg);
-        if msg_op == 2 {
+        if msg_op == 2 && posed {
+            pose(&m);
+        } else if msg_op == 2 {
             if let Some((fw, fh, px)) = picture(m) {
                 frame(fw, fh, px);
             }
@@ -359,7 +383,7 @@ mod tests {
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let tx = tx.clone();
-                std::thread::spawn(move || serve(s, key, |w, h, px| tx.send((w, h, px)).unwrap()));
+                std::thread::spawn(move || serve(s, key, |w, h, px| tx.send((w, h, px)).unwrap(), |_| {}));
             }
         });
         (port, rx)
