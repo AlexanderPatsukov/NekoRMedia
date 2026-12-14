@@ -840,6 +840,16 @@ fn capture_poll(state: State<'_, AppState>) -> CapPoll {
     }
 }
 
+/// Where the page shows the Record tab's preview the graphics card draws into the window (see `capture::present`):
+/// the picture's place in the window's client area, in device pixels (none: nowhere, the page covers it).
+#[tauri::command]
+fn capture_view(window: tauri::WebviewWindow, rect: Option<[i32; 4]>) {
+    #[cfg(windows)]
+    capture::present::want(capture::present::Want { hwnd: window.hwnd().map(|h| h.0 as isize).unwrap_or(0), rect });
+    #[cfg(not(windows))]
+    let _ = (window, rect);
+}
+
 /// The latest preview picture: its number (8 bytes, little-endian) and the JPEG; nothing when it has not changed since
 /// `after`. Asked for once a screen refresh (off the main thread), so each picture shows as soon as it comes.
 #[tauri::command(async)]
@@ -903,6 +913,19 @@ fn open_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// The page's own background made transparent (its body paints one anyway): where the page leaves a hole, the
+/// window under it shows (the Record tab's preview, drawn there by the graphics card: see `capture::present`).
+#[cfg(windows)]
+fn page_clear(w: &tauri::WebviewWindow) {
+    let _ = w.with_webview(|pw| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Controller2, COREWEBVIEW2_COLOR};
+        use windows_core::Interface;
+        if let Ok(c) = pw.controller().cast::<ICoreWebView2Controller2>() {
+            let _ = c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 });
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // the copy Windows started elevated to set up the music-to-microphone effect: does only that
@@ -913,6 +936,14 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState::default())
+        .setup(|app| {
+            #[cfg(windows)]
+            if let Some(w) = app.get_webview_window("main") {
+                page_clear(&w);
+            }
+            let _ = app;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             app_status,
             probe_media,
@@ -968,6 +999,7 @@ pub fn run() {
             capture_stop,
             capture_poll,
             capture_frame,
+            capture_view,
             capture_idle,
             capture_hud,
             capture_avatar,

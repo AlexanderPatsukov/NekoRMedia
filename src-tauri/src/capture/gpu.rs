@@ -208,6 +208,24 @@ pub(super) struct Scene {
     pub planes: usize,
 }
 
+/// The sources some slot shows in `place` (or in `next`, a scene change's): the others are not captured at all.
+pub(super) fn wanted(scene: &Scene, place: &Place, next: Option<&Place>) -> Vec<bool> {
+    let on = |p: &Place, k: usize| p.slots.get(k).is_some_and(|s| s.visible);
+    (0..scene.srcs.len()).map(|i| scene.slots.iter().enumerate().any(|(k, &si)| si == i && (on(place, k) || next.is_some_and(|n| on(n, k))))).collect()
+}
+
+/// What becomes of the canvas's frames.
+#[derive(Clone, Debug)]
+pub(super) enum Out {
+    /// read back as NV12 for the run's ffmpeg to encode
+    Raw,
+    /// encoded on the card (see `hwenc`) and handed to the run's ffmpeg as a transport stream, shown at their times
+    /// on the run's clock (µs since `t0`); read back as `Raw` when the card has no encoder that takes them
+    Encoded { spec: super::ts::EncSpec, t0: i64 },
+    /// nothing (only the preview in the window shows them: see `present`)
+    Nothing,
+}
+
 /// Keeps what the canvas shows in line with what the panel wants (`Ctl`, as the filter graph's control thread does):
 /// the slots' places, and a scene change, faded through black when asked.
 pub(super) struct Director {
@@ -219,6 +237,10 @@ pub(super) struct Director {
 impl Director {
     pub fn new(ctl: &Ctl) -> Director {
         Director { place: ctl.want.lock().unwrap().place.clone(), change: None }
+    }
+    /// The place a scene change under way goes to (shown from its middle on).
+    pub fn upcoming(&self) -> Option<&Place> {
+        self.change.as_ref().map(|c| &c.0)
     }
     /// What to show now: how far to black (0 … 1); none: time to stop.
     pub fn tick(&mut self, ctl: &Ctl) -> Option<f64> {
@@ -260,8 +282,11 @@ pub(super) use win::start;
 
 #[cfg(windows)]
 mod win {
-    use super::super::{client_on_screen, find_game_at, open_windows, pointer_now, publish_with, relay_frames, Ctl, Feed, HudStore, WindowInfo, WindowSrc, AVATAR};
+    use super::super::{client_on_screen, find_game_at, hwenc, open_windows, pointer_now, present, publish_with, relay_frames, Ctl, Feed, HudStore, WindowInfo, WindowSrc, AVATAR};
     use super::*;
+    use super::super::ts::beat;
+    use crate::capaudio::now_us;
+    use std::io::Write;
     use std::sync::atomic::{AtomicBool, AtomicIsize};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -309,6 +334,7 @@ float4 ps(V i) : SV_Target {
         float3 p = c.rgb * color.x;
         return dot(p, float3(0.18259, 0.61423, 0.06201)) + 16.0 / 255.0;
     }
+    if (mode.x == 5) return float4(c.rgb * color.x, 1);
     if (mode.x == 4) {
         float3 p = c.rgb * color.x;
         return float4(dot(p, float3(-0.10064, -0.33857, 0.43922)) + 128.0 / 255.0, dot(p, float3(0.43922, -0.39894, -0.04027)) + 128.0 / 255.0, 0, 1);
@@ -318,7 +344,8 @@ float4 ps(V i) : SV_Target {
 "#;
 
     /// The constants of one draw: where (left, top, right, bottom in clip space), which part of the texture, a
-    /// colour or a factor, and the kind (0 opaque picture, 1 solid colour, 2 picture with alpha, 3 luma, 4 chroma) and
+    /// colour or a factor, and the kind (0 opaque picture, 1 solid colour, 2 picture with alpha, 3 luma, 4 chroma, 5
+    /// opaque picture faded by the factor) and
     /// how the picture is turned (a display's: see `dda::turned`).
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -349,7 +376,10 @@ float4 ps(V i) : SV_Target {
         raster: ID3D11RasterizerState,
         alpha: ID3D11BlendState,
         invert: ID3D11BlendState,
+        /// the canvas (its view: the full-size picture only)
         canvas: (ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView),
+        /// the canvas with its smaller copies (made for the preview in the window, shrunk without sparkling)
+        canvas_mips: ID3D11ShaderResourceView,
         luma: (ID3D11Texture2D, ID3D11RenderTargetView),
         chroma: (ID3D11Texture2D, ID3D11RenderTargetView),
         /// where the frames are read back from, a few frames behind (the card is never waited on)
@@ -395,17 +425,13 @@ float4 ps(V i) : SV_Target {
         unsafe fn new(size: (u32, u32)) -> R<Gpu> {
             let mut device = None;
             let mut ctx = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )?;
+            // with the card's video engines (its encoder reads the canvas: see `hwenc`) when the driver has them
+            let make = |flags: D3D11_CREATE_DEVICE_FLAG, device: &mut Option<ID3D11Device>, ctx: &mut Option<ID3D11DeviceContext>| {
+                D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(device), None, Some(ctx))
+            };
+            if make(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, &mut device, &mut ctx).is_err() {
+                make(D3D11_CREATE_DEVICE_BGRA_SUPPORT, &mut device, &mut ctx)?;
+            }
             let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (some(device)?, some(ctx)?);
             // Windows Graphics Capture uses the device from threads of its own
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
@@ -471,8 +497,20 @@ float4 ps(V i) : SV_Target {
                 }
                 Ok((t, some(rtv)?, s))
             };
-            let c = target(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, true)?;
-            let canvas = (c.0, c.1, some(c.2)?);
+            let mut cd = desc(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+            cd.MipLevels = 0;
+            cd.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
+            let mut ct = None;
+            device.CreateTexture2D(&cd, None, Some(&mut ct))?;
+            let ct = some(ct)?;
+            let mut crtv = None;
+            device.CreateRenderTargetView(&ct, None, Some(&mut crtv))?;
+            let mut top = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D, ..Default::default() };
+            top.Anonymous.Texture2D = D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 };
+            let (mut c0, mut call) = (None, None);
+            device.CreateShaderResourceView(&ct, Some(&top), Some(&mut c0))?;
+            device.CreateShaderResourceView(&ct, None, Some(&mut call))?;
+            let canvas = (ct, some(crtv)?, some(c0)?);
             let l = target(w, h, DXGI_FORMAT_R8_UNORM, false)?;
             let u = target(w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, false)?;
             let staging = |w: u32, h: u32, f: DXGI_FORMAT| -> R<ID3D11Texture2D> {
@@ -500,6 +538,7 @@ float4 ps(V i) : SV_Target {
                 alpha,
                 invert,
                 canvas,
+                canvas_mips: some(call)?,
                 luma: (l.0, l.1),
                 chroma: (u.0, u.1),
                 ring,
@@ -592,22 +631,40 @@ float4 ps(V i) : SV_Target {
 
         /// The canvas as NV12 into the ring's slot `n` (each `fade` of the way to black).
         unsafe fn convert(&self, fade: f64, n: usize) {
+            self.nv12(fade, &self.luma.1, &self.chroma.1);
+            let (sy, suv) = &self.ring[n % RING];
+            self.ctx.CopyResource(sy, &self.luma.0);
+            self.ctx.CopyResource(suv, &self.chroma.0);
+        }
+
+        /// The canvas as NV12 (`fade` of the way to black): its luma into `luma` (R8, the canvas's size), its chroma
+        /// into `chroma` (R8G8, half of it each way).
+        unsafe fn nv12(&self, fade: f64, luma: &ID3D11RenderTargetView, chroma: &ID3D11RenderTargetView) {
             let (w, h) = self.size;
             let all = [0, 0, w as i32, h as i32];
             let full = [0.0, 0.0, w as f64, h as f64];
             let k = [(1.0 - fade.clamp(0.0, 1.0)) as f32, 0.0, 0.0, 0.0];
-            self.target(&self.luma.1, w, h);
+            self.target(luma, w, h);
             self.ctx.PSSetSamplers(0, Some(&[Some(self.point.clone())]));
             self.quad((w, h), all, full, [0.0, 0.0, 1.0, 1.0], Some(&self.canvas.2), 3.0, k, None);
             // chroma: each pixel the middle of four of the canvas's, which the linear sampler averages
-            self.target(&self.chroma.1, w / 2, h / 2);
+            self.target(chroma, w / 2, h / 2);
             self.ctx.PSSetSamplers(0, Some(&[Some(self.linear.clone())]));
             let half = [0, 0, (w / 2) as i32, (h / 2) as i32];
             self.quad((w / 2, h / 2), half, [0.0, 0.0, (w / 2) as f64, (h / 2) as f64], [0.0, 0.0, 1.0, 1.0], Some(&self.canvas.2), 4.0, k, None);
             self.ctx.PSSetShaderResources(0, Some(&[None]));
-            let (sy, suv) = &self.ring[n % RING];
-            self.ctx.CopyResource(sy, &self.luma.0);
-            self.ctx.CopyResource(suv, &self.chroma.0);
+            self.ctx.OMSetRenderTargets(None, None);
+        }
+
+        /// The canvas shrunk into `rtv` (`w`×`h`, the preview in the window), `fade` of the way to black.
+        unsafe fn preview(&self, fade: f64, rtv: &ID3D11RenderTargetView, w: u32, h: u32) {
+            self.ctx.GenerateMips(&self.canvas_mips);
+            self.target(rtv, w, h);
+            self.ctx.PSSetSamplers(0, Some(&[Some(self.linear.clone())]));
+            let k = [(1.0 - fade.clamp(0.0, 1.0)) as f32, 0.0, 0.0, 0.0];
+            self.quad((w, h), [0, 0, w as i32, h as i32], [0.0, 0.0, w as f64, h as f64], [0.0, 0.0, 1.0, 1.0], Some(&self.canvas_mips), 5.0, k, None);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+            self.ctx.OMSetRenderTargets(None, None);
         }
 
         /// The ring's slot `n` as one NV12 frame (`out`, w·h·3/2 bytes).
@@ -823,15 +880,59 @@ float4 ps(V i) : SV_Target {
         retry: Option<Instant>,
     }
 
-    /// Starts the canvas on the graphics card: frames `f.fps` a second, `f`'s size (the canvas's), NV12, to the run
-    /// that connects to `l`, until `stop` (or `ctl` says so). The scene's changes come through `ctl` (as the filter
-    /// graph's do). Returns once the card is set up (an error: it could not be, and nothing runs).
-    pub fn start(l: std::net::TcpListener, f: Feed, scene: Scene, store: Arc<HudStore>, ctl: Arc<Ctl>, stop: Arc<AtomicBool>) -> anyhow::Result<std::thread::JoinHandle<()>> {
-        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    /// The card's encoder by name, or why it could not encode.
+    type Encoder = Result<String, String>;
+
+    /// Starts the canvas on the graphics card: frames `f.fps` a second, `f`'s size (the canvas's), to the run that
+    /// connects to `l` as `out` says, until `stop` (or `ctl` says so). The scene's changes come through `ctl` (as the
+    /// filter graph's do). Returns once the card is set up (an error: it could not be, and nothing runs), with the
+    /// encoder's name when the card encodes (or why it does not, when asked to: the frames go as NV12 then).
+    pub fn start(l: std::net::TcpListener, f: Feed, scene: Scene, store: Arc<HudStore>, ctl: Arc<Ctl>, stop: Arc<AtomicBool>, out: Out) -> anyhow::Result<(std::thread::JoinHandle<()>, Option<Encoder>)> {
+        type Ready = Result<Option<Encoder>, String>;
+        let (tx, rx) = std::sync::mpsc::channel::<Ready>();
         let (w, h, fps) = (f.width, f.height, f.fps.max(1));
         let blank = super::super::black_i420(w as usize, h as usize);
         let stop2 = stop.clone();
         let t = std::thread::Builder::new().name("capture-gpu".into()).spawn(move || {
+            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            let mut why = None;
+            match out {
+                Out::Encoded { spec, t0 } => {
+                    let made = unsafe { Gpu::new((w, h)) }.map_err(|e| e.to_string()).and_then(|g| match unsafe { hwenc::Enc::new(&g.device, w, h, &spec) } {
+                        Ok(e) => Ok((g, e)),
+                        Err(e) => Err(e.to_string()),
+                    });
+                    match made {
+                        Ok((g, enc)) => {
+                            let _ = tx.send(Ok(Some(Ok(enc.name.clone()))));
+                            let (btx, brx) = std::sync::mpsc::channel::<Vec<u8>>();
+                            let st = stop2.clone();
+                            let writer = std::thread::Builder::new().name("capture-gpu-out".into()).spawn(move || write_stream(l, brx, st));
+                            let period = 1_000_000 / fps as i64;
+                            run(g, scene, store, ctl, fps, Sink::Encoded { enc, tx: btx, t0, prev: None, period }, &stop2);
+                            if let Ok(w) = writer {
+                                let _ = w.join();
+                            }
+                            return;
+                        }
+                        Err(e) => why = Some(Err(e)),
+                    }
+                }
+                Out::Nothing => {
+                    match unsafe { Gpu::new((w, h)) } {
+                        Ok(g) => {
+                            let _ = tx.send(Ok(None));
+                            run(g, scene, store, ctl, fps, Sink::Nothing, &stop2);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                            stop2.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    return;
+                }
+                Out::Raw => {}
+            }
             relay_frames(
                 l,
                 f,
@@ -842,7 +943,7 @@ float4 ps(V i) : SV_Target {
                     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
                     let g = match unsafe { Gpu::new((w, h)) } {
                         Ok(g) => {
-                            let _ = tx.send(Ok(()));
+                            let _ = tx.send(Ok(why));
                             g
                         }
                         Err(e) => {
@@ -851,13 +952,13 @@ float4 ps(V i) : SV_Target {
                             return;
                         }
                     };
-                    run(g, scene, store, ctl, fps, &latest, &stop);
+                    run(g, scene, store, ctl, fps, Sink::Raw(&latest), &stop);
                 },
                 || {},
             )
         })?;
         match rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(())) => Ok(t),
+            Ok(Ok(enc)) => Ok((t, enc)),
             Ok(Err(e)) => {
                 let _ = t.join();
                 anyhow::bail!("{e}")
@@ -869,7 +970,34 @@ float4 ps(V i) : SV_Target {
         }
     }
 
-    fn run(g: Gpu, scene: Scene, store: Arc<HudStore>, ctl: Arc<Ctl>, fps: u32, latest: &super::super::Latest, stop: &Arc<AtomicBool>) {
+    /// The encoded stream to the run that connects to `l` (30 s at most), as it comes.
+    fn write_stream(l: std::net::TcpListener, rx: std::sync::mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>) {
+        let _ = l.set_nonblocking(true);
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut s = loop {
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !stop.load(Ordering::Relaxed) && Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => return,
+            }
+        };
+        let _ = s.set_nonblocking(false);
+        let _ = s.set_nodelay(true);
+        for b in rx {
+            if s.write_all(&b).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Where each frame goes once drawn (see `Out`).
+    enum Sink<'a> {
+        Raw(&'a super::super::Latest),
+        Encoded { enc: hwenc::Enc, tx: std::sync::mpsc::Sender<Vec<u8>>, t0: i64, prev: Option<i64>, period: i64 },
+        Nothing,
+    }
+
+    fn run(g: Gpu, scene: Scene, store: Arc<HudStore>, ctl: Arc<Ctl>, fps: u32, mut sink: Sink, stop: &Arc<AtomicBool>) {
         let debug = std::env::var_os("NV_CAPTURE_DEBUG").is_some();
         let (cw, ch) = g.size;
         let background = rgb_of(&scene.background);
@@ -906,14 +1034,25 @@ float4 ps(V i) : SV_Target {
         let size = cw as usize * ch as usize * 3 / 2;
         let mut n = 0usize;
         let mut next = Instant::now();
+        // the preview in the window (made when the page asks for it; tried again a second after it could not be)
+        let mut view: Option<present::Present> = None;
+        let mut view_retry = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             let Some(fade) = dir.tick(&ctl) else { break };
             let place = &dir.place;
+            // what no slot shows (hidden, or in another scene) is not captured: its duplication or window capture
+            // closed, and made again once it shows
+            let want = wanted(&scene, place, dir.upcoming());
             unsafe {
                 // the displays' newest pictures (copied on the card; a display shown twice is read once)
                 for i in 0..shown.len() {
                     let Some(index) = shown[i].screen else { continue };
-                    if let Some(j) = (0..i).find(|&j| shown[j].screen == Some(index)) {
+                    if !want[i] {
+                        let x = &mut shown[i];
+                        (x.dup, x.pic, x.retry) = (None, None, None);
+                        continue;
+                    }
+                    if let Some(j) = (0..i).find(|&j| want[j] && shown[j].screen == Some(index)) {
                         (shown[i].pic, shown[i].display) = (shown[j].pic.clone(), shown[j].display);
                         continue;
                     }
@@ -940,8 +1079,12 @@ float4 ps(V i) : SV_Target {
                     }
                 }
                 // the pictures that changed onto the card
-                for x in shown.iter_mut() {
+                for (x, &on) in shown.iter_mut().zip(&want) {
                     let Some(hw) = &x.hwnd else { continue };
+                    if !on {
+                        (x.cap, x.pic) = (None, None);
+                        continue;
+                    }
                     let h = hw.load(Ordering::Relaxed);
                     if x.cap.as_ref().map(|c| c.hwnd) != Some(h).filter(|&h| h != 0) {
                         x.cap = None;
@@ -968,8 +1111,8 @@ float4 ps(V i) : SV_Target {
                     match a.as_ref() {
                         Some(fr) if fr.seq != avatar_seen => {
                             avatar_seen = fr.seq;
-                            for (x, s) in shown.iter_mut().zip(&scene.srcs) {
-                                if matches!(s, Some(Src::Avatar { .. })) {
+                            for ((x, s), &on) in shown.iter_mut().zip(&scene.srcs).zip(&want) {
+                                if on && matches!(s, Some(Src::Avatar { .. })) {
                                     x.pic = g.upload(x.pic.take(), fr.w, fr.h, DXGI_FORMAT_R8G8B8A8_UNORM, &fr.px);
                                 }
                             }
@@ -995,7 +1138,7 @@ float4 ps(V i) : SV_Target {
                         };
                     }
                 }
-                let pointer = if shown.iter().any(|x| x.cursor) { pointer_now(&mut pcache) } else { None };
+                let pointer = if shown.iter().zip(&want).any(|(x, &on)| on && x.cursor) { pointer_now(&mut pcache) } else { None };
                 if let Some((p, handle)) = &pointer {
                     if pshape.as_ref().map(|s| s.0) != Some(*handle) {
                         pshape = cursor_images(p).and_then(|(w, h, over, xor)| {
@@ -1066,11 +1209,89 @@ float4 ps(V i) : SV_Target {
                         }
                     }
                 }
-                g.convert(fade, n);
-                // the frame drawn RING − 1 frames ago (long done by now) to the run
-                if n + 1 >= RING {
-                    let back = n + 1 - RING;
-                    publish_with(latest, size, |buf| g.read(back, buf));
+                // the preview in the window
+                let want = present::wanted();
+                match want.rect.filter(|r| want.hwnd != 0 && r[2] > 0 && r[3] > 0) {
+                    Some(r) => {
+                        if view.as_ref().is_some_and(|v| v.hwnd() != want.hwnd) {
+                            view = None;
+                        }
+                        if view.is_none() && Instant::now() >= view_retry {
+                            match present::Present::new(&g.device, want.hwnd) {
+                                Ok(v) => view = Some(v),
+                                Err(e) => {
+                                    if debug {
+                                        eprintln!("gpu: preview in the window: {e}");
+                                    }
+                                    view_retry = Instant::now() + Duration::from_secs(1);
+                                }
+                            }
+                        }
+                        if let Some(v) = &mut view {
+                            match v.target(&g.device, r) {
+                                Ok((_, rtv)) => {
+                                    g.preview(fade, &rtv, r[2] as u32, r[3] as u32);
+                                    if let Err(e) = v.present() {
+                                        if debug {
+                                            eprintln!("gpu: preview in the window: {e}");
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    if debug {
+                                        eprintln!("gpu: preview in the window: {e}");
+                                    }
+                                    view = None;
+                                    view_retry = Instant::now() + Duration::from_secs(1);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(v) = &mut view {
+                            v.hide();
+                        }
+                    }
+                }
+                match &mut sink {
+                    Sink::Raw(latest) => {
+                        g.convert(fade, n);
+                        // the frame drawn RING − 1 frames ago (long done by now) to the run
+                        if n + 1 >= RING {
+                            let back = n + 1 - RING;
+                            publish_with(latest, size, |buf| g.read(back, buf));
+                        }
+                    }
+                    Sink::Encoded { enc, tx, t0, prev, period } => {
+                        // straight into the encoder's own texture (none free: this frame is skipped)
+                        let mut out = Vec::new();
+                        match enc.slot(&g.device, &mut out) {
+                            Ok(Some(slot)) => {
+                                g.nv12(fade, &slot.luma, &slot.chroma);
+                                let t = beat(now_us() - *t0, *prev, *period);
+                                *prev = Some(t);
+                                if let Err(e) = enc.push(slot, t, &mut out) {
+                                    if debug {
+                                        eprintln!("gpu: encoder: {e}");
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                if debug {
+                                    eprintln!("gpu: the encoder took no frame");
+                                }
+                            }
+                            Err(e) => {
+                                if debug {
+                                    eprintln!("gpu: encoder: {e}");
+                                }
+                            }
+                        }
+                        if !out.is_empty() {
+                            let _ = tx.send(out);
+                        }
+                    }
+                    Sink::Nothing => {}
                 }
                 g.ctx.Flush();
             }
@@ -1082,6 +1303,15 @@ float4 ps(V i) : SV_Target {
             }
             std::thread::sleep(next - now);
         }
+        // what is still in the encoder (the stream's last pictures)
+        if let Sink::Encoded { enc, tx, .. } = &mut sink {
+            let mut out = Vec::new();
+            unsafe { enc.finish(&mut out) };
+            if !out.is_empty() {
+                let _ = tx.send(out);
+            }
+        }
+        drop(view);
         ctl.busy.store(false, Ordering::Relaxed);
     }
 }
@@ -1133,7 +1363,12 @@ mod tests {
         let (dw, dh) = (var("NV_DW", 2560) as i32, var("NV_DH", 1440) as i32);
         let region = (var("NV_REGION", 0) == 1).then_some([dw / 4, dh / 4, dw / 2, dh / 2]);
         let frame = region.map(|r| (r[2] as u32, r[3] as u32)).unwrap_or((dw as u32, dh as u32));
-        let scene = Scene { background: "#000000".into(), srcs: vec![Some(Src::Screen { index: 0, region, cursor: true, frame })], slots: vec![0], planes: 0 };
+        // NV_WINDOW=<title>: that window instead (Windows Graphics Capture), filling the canvas
+        let src = match std::env::var("NV_WINDOW") {
+            Ok(t) => Src::Window { spec: WindowSrc { title: t, exe: std::env::var("NV_EXE").ok(), cursor: false, game: false, gdi: false, feed: None, test: false, missing: false }, frame: (w, h) },
+            Err(_) => Src::Screen { index: 0, region, cursor: true, frame },
+        };
+        let scene = Scene { background: "#000000".into(), srcs: vec![Some(src)], slots: vec![0], planes: 0 };
         let ctl = Arc::new(Ctl::default());
         ctl.want.lock().unwrap().place = Place { slots: vec![SlotPlace { visible: true, rect: [0, 0, w as i32, h as i32], ..Default::default() }], set: 0 };
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1147,7 +1382,7 @@ mod tests {
             let s = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 1e7;
             s(k) + s(u)
         };
-        let t = start(l, f.clone(), scene, Arc::new(HudStore::default()), ctl, stop.clone()).unwrap();
+        let (t, _) = start(l, f.clone(), scene, Arc::new(HudStore::default()), ctl, stop.clone(), Out::Raw).unwrap();
         let mut s = std::net::TcpStream::connect(("127.0.0.1", f.port)).unwrap();
         let size = (w * h * 3 / 2) as usize;
         let mut buf = vec![0u8; size];
@@ -1171,6 +1406,18 @@ mod tests {
             std::fs::write(p, &buf).unwrap();
         }
         assert!(spread > 3.0, "the frame is flat: no picture of the display");
+    }
+
+    #[test]
+    fn hidden_sources_are_not_captured() {
+        let scene = Scene { background: String::new(), srcs: vec![None, None, None], slots: vec![0, 1, 0], planes: 0 };
+        let at = |v: &[bool]| Place { slots: v.iter().map(|&visible| SlotPlace { visible, ..Default::default() }).collect(), set: 0 };
+        assert_eq!(wanted(&scene, &at(&[false, true, false]), None), [false, true, false]);
+        // a source in two slots, one of them shown
+        assert_eq!(wanted(&scene, &at(&[false, false, true]), None), [true, false, false]);
+        // a scene change's next place too
+        assert_eq!(wanted(&scene, &at(&[false, false, false]), Some(&at(&[true, false, false]))), [true, false, false]);
+        assert_eq!(wanted(&scene, &at(&[]), None), [false, false, false]);
     }
 
     #[test]
