@@ -5165,3 +5165,277 @@ function fxFrame(now: number) {
     g.restore();
   }
 }
+
+// ------------------------------------------------------------ AI apps (MCP, src/mcp/tools.ts): the Player by its data
+
+/** a track as an AI app sees it */
+const trackInfo = (tr: Track) => ({
+  path: tr.path,
+  title: tr.title,
+  artist: tr.artist || undefined,
+  album: tr.album || undefined,
+  duration: tr.duration ? Math.round(tr.duration) : undefined,
+});
+const hitInfo = (x: Hit, i: number) => ({ n: i + 1, title: x.title, author: x.author || undefined, duration: x.duration ? Math.round(x.duration) : undefined, url: x.url });
+const webList = () => ytHits.filter((x) => x.id !== "yt:list");
+
+/** A playlist by its id or name (any case; a part of the name when only one has it). */
+function playlistBy(key: string): Playlist {
+  const k = key.trim().toLowerCase();
+  const p =
+    S.playlists.find((x) => x.id === key) ??
+    S.playlists.find((x) => x.name.toLowerCase() === k) ??
+    (() => {
+      const some = S.playlists.filter((x) => x.name.toLowerCase().includes(k));
+      return some.length === 1 ? some[0] : undefined;
+    })();
+  if (!p) throw new Error(`no playlist "${key}"; there are: ${S.playlists.map((x) => x.name).join(", ") || "none"}`);
+  return p;
+}
+
+/** The tracks of a playlist, or of the whole library (in its sort order). */
+const listOf = (pl?: Playlist): Track[] => (pl ? pl.paths.map(trackOf) : sortTracks([...tracks.values()], S.sort));
+
+/** Paths named directly, or the tracks a query finds (in a playlist, or the library). */
+function pathsFrom(o: { paths?: string[]; query?: string; playlist?: string }, max = 500): string[] {
+  if (o.paths?.length) {
+    const bad = o.paths.filter((p) => !tracks.has(p) && !S.playlists.some((x) => x.paths.includes(p)));
+    if (bad.length) throw new Error(`not in the library: ${bad.slice(0, 3).join(", ")} (music_find gives the paths)`);
+    return o.paths;
+  }
+  if (!o.query?.trim()) throw new Error("name the tracks: paths, or a query");
+  const found = filterTracks(listOf(o.playlist ? playlistBy(o.playlist) : undefined), o.query);
+  if (!found.length) throw new Error(`no track matches "${o.query}"`);
+  return found.slice(0, max).map((t) => t.path);
+}
+
+export const musicMcp = {
+  /** the library read once (it is read when the Player is first opened) */
+  async ready() {
+    if (started) return;
+    started = true;
+    await rescan();
+  },
+  state() {
+    const cur = queue.current();
+    const web = webWatch;
+    return {
+      playing: web && webPlaying()
+        ? { web: true, title: web.title, author: web.author || undefined, url: web.url, paused: !webOn(), time: Math.round(webT()), duration: Math.round(webDur()) || undefined }
+        : cur
+          ? { ...trackInfo(trackOf(cur)), paused: audio.paused, time: Math.round(audio.currentTime), duration: Math.round(audio.duration || trackOf(cur).duration || 0) || undefined }
+          : null,
+      volume: Math.round(S.volume * 100),
+      muted: S.muted,
+      shuffle: S.shuffle,
+      repeat: S.repeat,
+      speed: S.rate,
+      queue: { from: queueSrc || undefined, tracks: queue.items.length, next: queue.upcoming(10).map((p) => trackInfo(trackOf(p)).title) },
+      library: tracks.size,
+      folders: S.folders,
+      playlists: S.playlists.map((p) => ({ name: p.name, tracks: p.paths.length })),
+      webResults: webList().length ? { query: ytQuery, count: webList().length } : undefined,
+      widget: widgetOpen(),
+      mini: miniShown(),
+    };
+  },
+  /** tracks whose title, artist, album or file name has every word of `query` */
+  find(query: string, pl?: string, limit = 30) {
+    const p = pl ? playlistBy(pl) : undefined;
+    const all = filterTracks(listOf(p), query);
+    const inLists = (path: string) => S.playlists.filter((x) => x.paths.includes(path)).map((x) => x.name);
+    return {
+      in: p ? p.name : "library",
+      found: all.length,
+      tracks: all.slice(0, limit).map((t) => ({ ...trackInfo(t), playlists: inLists(t.path) })),
+      more: Math.max(0, all.length - limit) || undefined,
+    };
+  },
+  /** plays a playlist or the library (from a track, or shuffled), or puts tracks next / at the end of what plays */
+  play(o: { path?: string; query?: string; playlist?: string; shuffle?: boolean; when?: "now" | "next" | "end" }) {
+    const when = o.when ?? "now";
+    if (when !== "now") {
+      const paths = o.path ? pathsFrom({ paths: [o.path] }) : pathsFrom(o, 200);
+      for (const p of when === "next" ? [...paths].reverse() : paths) when === "next" ? queue.playNext(p) : queue.enqueue(p);
+      if (!audio.src) void playPath(queue.current());
+      renderSide();
+      if (view === "queue") renderList();
+      return { queued: paths.length, where: when };
+    }
+    const pl = o.playlist ? playlistBy(o.playlist) : undefined;
+    let list = listOf(pl);
+    if (o.query?.trim() && !o.path) list = filterTracks(list, o.query);
+    if (!list.length) throw new Error(o.query ? `no track matches "${o.query}"` : "nothing to play: the list is empty");
+    if (o.shuffle !== undefined) setShuffle(o.shuffle);
+    let i = 0;
+    if (o.path) {
+      i = list.findIndex((t) => t.path === o.path);
+      if (i < 0) {
+        if (!tracks.has(o.path)) throw new Error(`not in the library: ${o.path}`);
+        list = [trackOf(o.path), ...list];
+        i = 0;
+      }
+    } else if (S.shuffle) i = Math.floor(Math.random() * list.length);
+    playList(list, i, pl ? pl.name : o.query?.trim() ? `«${o.query.trim()}»` : tt("mp.library"));
+    return { playing: trackInfo(list[i]), queue: list.length, shuffle: S.shuffle };
+  },
+  async control(o: { action: string; value?: number; on?: boolean }) {
+    const v = o.value;
+    switch (o.action) {
+      case "toggle":
+        togglePlay();
+        break;
+      case "play":
+        if (webPlaying() ? !webOn() : audio.paused) togglePlay();
+        break;
+      case "pause":
+        if (webPlaying() ? webOn() : !audio.paused) togglePlay();
+        break;
+      case "next":
+        next();
+        break;
+      case "prev":
+        prev();
+        break;
+      case "seek": {
+        if (v === undefined) throw new Error("seek needs value: seconds");
+        if (webPlaying()) webSeekTo(Math.max(0, v));
+        else if (audio.src) audio.currentTime = Math.max(0, Math.min(audio.duration || v, v));
+        else throw new Error("nothing is playing");
+        break;
+      }
+      case "volume":
+        if (v === undefined) throw new Error("volume needs value: 0 to 100");
+        setVolume(v / 100);
+        break;
+      case "mute":
+        setMuted(o.on ?? true);
+        webVolume();
+        break;
+      case "shuffle":
+        setShuffle(o.on ?? !S.shuffle);
+        break;
+      case "repeat": {
+        const want = v === undefined ? null : (["off", "all", "one"] as const)[Math.round(v)];
+        if (v !== undefined && !want) throw new Error("repeat value: 0 off, 1 all, 2 one");
+        do cycleRepeat();
+        while (want && S.repeat !== want);
+        break;
+      }
+      case "speed":
+        if (v === undefined) throw new Error("speed needs value: 0.5 to 2");
+        setRate(v);
+        break;
+      case "widget":
+        if ((o.on ?? !widgetOpen()) !== widgetOpen()) {
+          if (widgetOpen()) toggleWidget();
+          else await toWidget();
+        }
+        break;
+      case "mini":
+        if ((o.on ?? !S.mini) !== S.mini) toggleMini();
+        break;
+      default:
+        throw new Error(`no action "${o.action}"`);
+    }
+    await new Promise((r) => setTimeout(r, 200));
+    return musicMcp.state();
+  },
+  playlist(o: { action: string; playlist?: string; name?: string; paths?: string[]; query?: string; from?: string }) {
+    switch (o.action) {
+      case "list":
+        return S.playlists.map((p) => ({ name: p.name, tracks: p.paths.length, from: p.src }));
+      case "show": {
+        const p = playlistBy(o.playlist ?? "");
+        return { name: p.name, tracks: p.paths.map((x) => trackInfo(trackOf(x))) };
+      }
+      case "create": {
+        const name = (o.name ?? o.playlist ?? "").trim();
+        if (!name) throw new Error("create needs name");
+        if (S.playlists.some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new Error(`there is a playlist "${name}" already`);
+        const paths = o.paths?.length || o.query ? pathsFrom({ paths: o.paths, query: o.query, playlist: o.from }) : [];
+        const p = newPlaylist(name, paths);
+        renderSide();
+        return { created: p.name, tracks: p.paths.length };
+      }
+      case "add": {
+        const p = playlistBy(o.playlist ?? "");
+        const paths = pathsFrom({ paths: o.paths, query: o.query, playlist: o.from });
+        const had = p.paths.length;
+        addToPlaylist(p, paths);
+        return { playlist: p.name, added: p.paths.length - had, already: paths.length - (p.paths.length - had), tracks: p.paths.length };
+      }
+      case "remove": {
+        const p = playlistBy(o.playlist ?? "");
+        const paths = new Set(pathsFrom({ paths: o.paths, query: o.query, playlist: p.id }));
+        const had = p.paths.length;
+        p.paths = p.paths.filter((x) => !paths.has(x));
+        save();
+        renderSide();
+        if (view === `pl:${p.id}`) renderList();
+        return { playlist: p.name, removed: had - p.paths.length, tracks: p.paths.length };
+      }
+      case "rename": {
+        const p = playlistBy(o.playlist ?? "");
+        const name = (o.name ?? "").trim();
+        if (!name) throw new Error("rename needs name");
+        p.name = name;
+        save();
+        renderSide();
+        if (view === `pl:${p.id}`) renderList();
+        return { renamed: name };
+      }
+      case "delete": {
+        const p = playlistBy(o.playlist ?? "");
+        S.playlists = S.playlists.filter((x) => x !== p);
+        if (view === `pl:${p.id}`) view = "all";
+        save();
+        renderSide();
+        renderList();
+        return { deleted: p.name, note: "only the list: its files stay where they are" };
+      }
+      default:
+        throw new Error(`no action "${o.action}"`);
+    }
+  },
+  /** YouTube or SoundCloud: search, watch a result, download it */
+  async web(o: { action: string; query?: string; site?: YtSite; n?: number; playlist?: string }) {
+    const pick = () => {
+      const list = webList();
+      const n = o.n ?? 1;
+      const hit = list[n - 1];
+      if (!hit) throw new Error(list.length ? `n is 1 to ${list.length}` : "search first (action search)");
+      return hit;
+    };
+    switch (o.action) {
+      case "search": {
+        if (!o.query?.trim()) throw new Error("search needs query (words, or a link to a video or playlist)");
+        if (o.site && o.site !== S.ytSite) {
+          S.ytSite = o.site;
+          save();
+        }
+        await ytFind(o.query);
+        if (ytMsg && !webList().length) throw new Error(ytMsg);
+        return { query: ytQuery, site: S.ytSite, playlist: isUrl(ytQuery) ? ytTitle || undefined : undefined, results: webList().map(hitInfo) };
+      }
+      case "results":
+        return { query: ytQuery, results: webList().map(hitInfo) };
+      case "watch": {
+        const hit = pick();
+        watch(hit);
+        return { watching: hit.title, note: "it plays in the Player's web view; music_control works it" };
+      }
+      case "close":
+        closeWatch();
+        return { closed: true };
+      case "download": {
+        const hit = pick();
+        const to = o.playlist ? playlistBy(o.playlist).id : "";
+        const r = await ytDownload(hit, false, undefined, to);
+        return { title: hit.title, result: r === "have" ? "in the library already" : r === "queued" ? `downloading (to ${to ? playlistBy(o.playlist!).name : "the library"}); it shows in the library when done` : "nothing to download" };
+      }
+      default:
+        throw new Error(`no action "${o.action}"`);
+    }
+  },
+};

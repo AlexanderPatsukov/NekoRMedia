@@ -62,6 +62,14 @@ const ownPath = (info: { path: string | null }) => info.path;
 const docs = async () => (await import("../office/docs")).docsMcp;
 const sheets = async () => (await import("../office/sheets")).sheetsMcp;
 const slides = async () => (await import("../office/slides")).slidesMcp;
+/** the Player, made (not shown) and its library read: it plays under any program */
+const music = async () => {
+  document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "music" }));
+  const m = (await import("../music/panel")).musicMcp;
+  await m.ready();
+  return m;
+};
+const strs = (a: Json, k: string) => (Array.isArray(a[k]) ? (a[k] as unknown[]).filter((x): x is string => typeof x === "string") : undefined);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** after a click, a key or a typed word: a frame for the page to answer */
 const settle = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)));
@@ -687,11 +695,106 @@ export const TOOLS: Tool[] = [
       return s.info();
     },
   },
+  // ---- the Player (music): works it by its data, wherever the person is in the app
+  {
+    name: "music_state",
+    title: "The Player",
+    description: "What plays (track or web video, time, paused), volume, shuffle, repeat, speed, what is queued next, how many tracks the library has, its folders, the playlists, the last web search, and whether the desktop widget and the small player are open.",
+    inputSchema: obj({}),
+    read: true,
+    run: async () => (await music()).state(),
+  },
+  {
+    name: "music_find",
+    title: "Find tracks",
+    description: "Finds tracks in the whole library, or in one playlist, by words of their title, artist, album or file name (every word must be there; empty query: all). Gives each track's path (for music_play and music_playlist), its length and the playlists it is in. No scrolling needed.",
+    inputSchema: obj({ query: str("words to look for; empty for all"), playlist: str("a playlist's name: look only there"), limit: int("most tracks given (30)") }),
+    read: true,
+    async run(a) {
+      return (await music()).find(optStr(a, "query") ?? "", optStr(a, "playlist"), Math.max(1, Math.min(500, optNum(a, "limit") ?? 30)));
+    },
+  },
+  {
+    name: "music_play",
+    title: "Play music",
+    description: "Plays local tracks. when now (default): the queue becomes the playlist named (or the whole library, or the tracks the query finds there) and plays from path, or from the start, or from a random track with shuffle: true. when next or end: path (or the tracks query finds) go right after what plays, or at the end of the queue. A web video playing stops.",
+    inputSchema: obj({
+      path: str("a track's path from music_find"),
+      query: str("words: the tracks that have them"),
+      playlist: str("a playlist's name"),
+      shuffle: bool("shuffle on or off"),
+      when: str("now, next or end", { enum: ["now", "next", "end"] }),
+    }),
+    async run(a) {
+      return (await music()).play({ path: optStr(a, "path"), query: optStr(a, "query"), playlist: optStr(a, "playlist"), shuffle: typeof a.shuffle === "boolean" ? a.shuffle : undefined, when: optStr(a, "when") as "now" | "next" | "end" | undefined });
+    },
+  },
+  {
+    name: "music_control",
+    title: "Player controls",
+    description: "Works what plays (a track, or the web video on screen): toggle, play, pause, next, prev, seek (value: seconds), volume (value: 0 to 100), mute (on: true or false), shuffle (on), repeat (value: 0 off, 1 all, 2 one), speed (value: 0.5 to 2). widget opens or closes the desktop widget (a small always-on-top window with the controls; on: true or false), mini the small player over every tab. Gives the Player's state after.",
+    inputSchema: obj(
+      {
+        action: str("what to do", { enum: ["toggle", "play", "pause", "next", "prev", "seek", "volume", "mute", "shuffle", "repeat", "speed", "widget", "mini"] }),
+        value: num("for seek, volume, repeat, speed"),
+        on: bool("for mute, shuffle, widget, mini (left out: switch it)"),
+      },
+      ["action"],
+    ),
+    async run(a) {
+      return (await music()).control({ action: need(optStr(a, "action"), "action"), value: optNum(a, "value"), on: typeof a.on === "boolean" ? a.on : undefined });
+    },
+  },
+  {
+    name: "music_playlist",
+    title: "Playlists",
+    description: "list (every playlist), show (a playlist's tracks), create (name; tracks optional), add (tracks to playlist), remove (tracks from playlist), rename (playlist to name), delete (the list only; its files stay). Tracks are paths (from music_find) or a query (in the library, or in the playlist from).",
+    inputSchema: obj(
+      {
+        action: str("what to do", { enum: ["list", "show", "create", "add", "remove", "rename", "delete"] }),
+        playlist: str("the playlist's name"),
+        name: str("for create and rename"),
+        paths: { type: "array", items: { type: "string" }, description: "tracks' paths" },
+        query: str("words: the tracks that have them"),
+        from: str("a playlist to take the query's tracks from (else the library)"),
+      },
+      ["action"],
+    ),
+    async run(a, ctx) {
+      const m = await music();
+      const action = need(optStr(a, "action"), "action");
+      if (action === "delete" && ctx.mode !== "free") {
+        const p = m.find("", optStr(a, "playlist"), 1);
+        if (!(await ctx.ask(t("mcp.q.delPlaylist", { name: p.in })))) throw new Error("the person said no: the playlist stays");
+      }
+      return m.playlist({ action, playlist: optStr(a, "playlist"), name: optStr(a, "name"), paths: strs(a, "paths"), query: optStr(a, "query"), from: optStr(a, "from") });
+    },
+  },
+  {
+    name: "music_web",
+    title: "YouTube and SoundCloud",
+    description: "search (query: words or a link; site youtube or soundcloud) gives numbered results; results gives them again; watch plays result n in the Player (YouTube's own player, music_control works it); close stops it; download saves result n into the library, and into playlist when named (in the Player's format, MP3 or MP4). Needs yt-dlp (the app offers to get it).",
+    inputSchema: obj(
+      {
+        action: str("what to do", { enum: ["search", "results", "watch", "close", "download"] }),
+        query: str("for search"),
+        site: str("youtube or soundcloud", { enum: ["youtube", "soundcloud"] }),
+        n: int("a result's number (1 is the first)"),
+        playlist: str("for download: a playlist's name"),
+      },
+      ["action"],
+    ),
+    async run(a) {
+      // a video is to be seen: the Player comes to the front for it
+      if (a.action === "watch") mcpHost().show("music");
+      return (await music()).web({ action: need(optStr(a, "action"), "action"), query: optStr(a, "query"), site: optStr(a, "site") as "youtube" | "soundcloud" | undefined, n: optNum(a, "n"), playlist: optStr(a, "playlist") });
+    },
+  },
 ];
 
 /** what the server tells the client the app is and how to work it */
 export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, and office programs for documents, spreadsheets and presentations.
-Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
+Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, playlists, YouTube, the desktop widget) without opening it or scrolling its lists. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
 The person is working in the app too: keep to what they asked. Some steps (overwriting a file, deleting, quitting, going live) ask them in the app first; if they say no, do not try another way.`;
 
 /** the list the server hands to clients */
