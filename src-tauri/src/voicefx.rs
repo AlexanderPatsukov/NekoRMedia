@@ -16,6 +16,13 @@ const FRAME: usize = DenoiseState::FRAME_SIZE;
 const HOLD_MS: f32 = 300.0;
 /// RNNoise's speech probability above which a frame counts as speech
 const VAD: f32 = 0.6;
+/// RNNoise is slow to call a soft start (a quiet consonant) speech, up to half a second: what it lets through this
+/// much louder than the quiet before it (15 dB) opens the gate at once
+const ONSET: f32 = 5.6;
+/// how fast the quiet level is let rise while it is louder (3 dB a second, per 10 ms frame)
+const FLOOR_RISE: f32 = 1.0035;
+/// and how fast it falls (1 dB a frame)
+const FLOOR_FALL: f32 = 0.891;
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -93,6 +100,8 @@ pub struct In {
     hold: usize,
     g: f32,
     on: bool,
+    /// the cleaned sound's quiet level (a 10 ms frame's rms)
+    floor: f32,
 }
 
 impl Default for In {
@@ -105,6 +114,7 @@ impl Default for In {
             hold: 0,
             g: 0.0,
             on: false,
+            floor: 1.0,
         }
     }
 }
@@ -130,7 +140,14 @@ impl In {
                     .process_frame(&mut self.frame, &self.queue[done..done + FRAME]);
                 let rms =
                     (self.frame.iter().map(|v| v * v).sum::<f32>() / FRAME as f32).sqrt() / 32768.0;
-                speech |= vad >= VAD && rms >= thr;
+                speech |= rms >= thr && (vad >= VAD || rms >= self.floor * ONSET);
+                // it follows the quiet down slowly too, so a single near-silent frame of steady noise doesn't make
+                // the next one look like a start
+                self.floor = if rms < self.floor {
+                    (self.floor * FLOOR_FALL).max(rms).max(1e-7)
+                } else {
+                    self.floor * FLOOR_RISE
+                };
                 self.out.extend(self.frame.iter().map(|v| v / 32768.0));
                 done += FRAME;
             }
@@ -471,6 +488,34 @@ mod tests {
         }
         assert_eq!(x.len(), 48000);
         assert!(rms(&x[24000..]) < 0.0005, "{}", rms(&x[24000..]));
+    }
+
+    #[test]
+    fn the_gate_opens_as_soon_as_a_voice_starts() {
+        // half a second of faint hiss, then a vowel (a 140 Hz voice with its overtones)
+        let mut seed = 7u32;
+        let mut x: Vec<f32> = (0..24000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.001
+            })
+            .collect();
+        let vowel: Vec<f32> = (0..24000)
+            .map(|n| {
+                let t = n as f32 / RATE;
+                (1..12).map(|k| (2.0 * PI * 140.0 * k as f32 * t).sin() * 0.08 / k as f32).sum()
+            })
+            .collect();
+        x.extend_from_slice(&vowel);
+        let mut i = In::default();
+        for c in x.chunks_mut(960) {
+            i.run(c, true, -50.0);
+        }
+        // the cleaned vowel is through within 40 ms of its start (10 of them are RNNoise's own delay)
+        let at = 24000 + (0.04 * RATE) as usize;
+        let late = rms(&x[at..at + 4800]);
+        let whole = rms(&x[36000..]);
+        assert!(late > whole * 0.5, "{late} vs {whole}");
     }
 
     #[test]
