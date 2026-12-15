@@ -2809,6 +2809,13 @@ button.gb-check { padding: 0; cursor: default; }
 .dx-dlg { display: grid; gap: 8px; min-width: 300px; }
 .dx-field { display: grid; grid-template-columns: 1fr 110px; align-items: center; gap: 10px; }
 .dx-check { display: flex; align-items: center; gap: 8px; }
+.dx-presets { display: flex; flex-direction: column; gap: 6px; min-width: 460px; max-height: 60vh; overflow: auto; }
+.dx-pr-row { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.dx-pr-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.dx-pr-text small { opacity: .7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dx-pr-def { margin-left: 8px; font-weight: 500; font-size: 11px; padding: 1px 6px; border-radius: 6px; background: color-mix(in srgb, var(--tint, #5c7cfa) 20%, transparent); }
+.dx-pr-empty { opacity: .7; margin: 8px 0; }
+.dx-prdlg .dx-field { grid-template-columns: 1fr 190px; }
 
 /* «Презентації»: slides on the left, the slide on a stage (office/slides.ts) */
 .sl-main { flex: 1; min-height: 0; display: flex; }

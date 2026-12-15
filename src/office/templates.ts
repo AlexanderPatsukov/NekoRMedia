@@ -1,16 +1,16 @@
-// Ready forms. Documents follow ДСТУ 4163:2020 (А4; margins 30 left, 10 right, 20 top and bottom; Times New Roman
-// 14; the addressee from 90 mm, a signature's name from 125 mm; page numbers from page 2 at the top centre).
+// Ready forms. Documents are А4 with margins 30 left, 10 right, 20 top and bottom, Times New Roman 14; the addressee
+// from 90 mm, a signature's name from 125 mm; page numbers from page 2 at the top centre.
 // Sheets are the usual accounting pair: an invoice and an act of work done, with totals and the sum in words.
 import { Book, type CellStyle } from "./book";
 import type { I18nOff } from "./l10n";
 import { mm, type PageSetup } from "./docx";
 
-export const DSTU_PAGE: PageSetup = { w: mm(210), h: mm(297), top: mm(20), right: mm(10), bottom: mm(20), left: mm(30), landscape: false };
-export const GOST_PAGE: PageSetup = { w: mm(210), h: mm(297), top: mm(20), right: mm(10), bottom: mm(20), left: mm(20), landscape: false };
+/** the page new documents get when no preset is set for them */
+export const DEFAULT_PAGE: PageSetup = { w: mm(210), h: mm(297), top: mm(20), right: mm(10), bottom: mm(20), left: mm(30), landscape: false };
 
 const r2 = (v: number) => Math.round(v * 100) / 100;
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const TEXT_W = 170; // mm between ДСТУ margins
+const TEXT_W = 170; // mm between the margins
 const tabs = (...t: [number, string][]) => ` data-tabs='${JSON.stringify(t.map(([pos, val]) => ({ pos: r2(mm(pos)), val })))}'`;
 const T = '<span class="dx-tab">\t</span>';
 const P = (text: string, css = "", extra = "") => `<p${extra} style="${css}">${text ? esc(text).replace(/\t/g, T) : "<br>"}</p>`;
@@ -19,7 +19,7 @@ const SMALL = "font-size:12pt";
 const BODY = `text-align:justify;text-indent:${r2(mm(10))}pt`;
 const ADDR = `margin-left:${r2(mm(90))}pt`;
 const empty = P("");
-/** ДСТУ: a document's name in capitals, bold, centred */
+/** a document's name in capitals, bold, centred */
 const title = (t: string) => `<p style="text-align:center;padding-top:12pt;padding-bottom:12pt"><span style="font-weight:bold;letter-spacing:2pt">${esc(t)}</span></p>`;
 /** the date, the place and the number on one line */
 const dateLine = (place = "м. Київ") => P(`__.__.20__\t${place}\t№ ____`, "", tabs([85, "center"], [TEXT_W, "right"]));

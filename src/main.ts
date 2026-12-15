@@ -161,7 +161,7 @@ const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: num
   music: { key: "ws.music", bin: 290, fx: 460, row: 0.56 },
   // a download manager with search: YouTube, GIFs, boorus, files by type (grab/)
   grab: { key: "ws.grab", bin: 290, fx: 460, row: 0.56 },
-  // office: documents by ДСТУ 4163 and spreadsheets with formulas (office/)
+  // office: documents, spreadsheets with formulas and slides (office/)
   docs: { key: "ws.docs", bin: 290, fx: 460, row: 0.56 },
   sheets: { key: "ws.sheets", bin: 290, fx: 460, row: 0.56 },
   slides: { key: "ws.slides", bin: 290, fx: 460, row: 0.56 },
