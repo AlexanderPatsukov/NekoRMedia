@@ -9,7 +9,7 @@ import { invoke, log } from "../applog";
 import { api, isTauri, onEvent, type MicfxMic, type MicfxStatus, type CapAudioDevice } from "../backend";
 import { comboLabel, comboOf, normCombo } from "../capconfig";
 import { t, type I18nKey } from "../i18n";
-import { h, icon, toast } from "../ui";
+import { h, icon, toast, type IconName } from "../ui";
 import * as E from "./engine";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -207,6 +207,7 @@ let el: {
   presets: Record<string, HTMLButtonElement>;
   fxRanges: Record<string, HTMLInputElement>;
   fxVals: Record<string, HTMLElement>;
+  aiSec: HTMLElement;
 } | null = null;
 
 const FX_SLIDERS: { key: FxKey; min: number; max: number; step: number }[] = [
@@ -235,11 +236,30 @@ const SLIDERS: Slider[] = [
 const show = (k: Slider["key"], v: number) =>
   k === "pitch" ? (v > 0 ? `+${v}` : String(v)) : k === "gateDb" ? tt("vc.live.db", { n: v }) : k === "blockMs" ? tt("vc.live.ms", { n: v }) : `${Math.round(v * 100)}%`;
 
+/** A small tile: the name and value on top, the slider under them (in place of a slider across the card). */
+function tile(label: string, hint: string, r: HTMLInputElement, val: HTMLElement, cls = ""): HTMLElement {
+  return h("label", { class: `vc-tile${cls ? ` ${cls}` : ""}`, title: hint }, h("span", { class: "vc-tile-top" }, h("span", { class: "vc-tile-name" }, label), val), r);
+}
+
+/** The ready effects' pictures */
+const PRESET_ICON: Record<string, IconName> = {
+  none: "ban",
+  robot: "bot",
+  demon: "flame",
+  chipmunk: "squirrel",
+  giant: "footprints",
+  alien: "rocket",
+  radio: "radioTower",
+  megaphone: "megaphone",
+  cave: "clay",
+  hall: "landmark",
+};
+
 export function buildLive(engineReady: () => boolean): HTMLElement {
   ready = engineReady;
   const ranges: Record<string, HTMLInputElement> = {};
   const vals: Record<string, HTMLElement> = {};
-  const rows: HTMLElement[] = [];
+  const tiles: Record<string, HTMLElement> = {};
   for (const s of [...SLIDERS, { key: "monitorVolume", min: 0, max: 2, step: 0.05, label: "vc.live.monVolume", hint: "vc.live.monVolume" } as Slider]) {
     const r = h("input", { type: "range", class: "vc-range", min: s.min, max: s.max, step: s.step, value: opts[s.key], "aria-label": tt(s.label) }) as HTMLInputElement;
     vals[s.key] = h("span", { class: "vc-val" });
@@ -252,11 +272,11 @@ export function buildLive(engineReady: () => boolean): HTMLElement {
     if (s.key === "blockMs") ((r.oninput = () => (vals[s.key].textContent = show(s.key, Number(r.value)))), (r.onchange = apply));
     else r.oninput = apply;
     ranges[s.key] = r;
-    if (s.key !== "monitorVolume") rows.push(h("label", { class: "vc-l", title: tt(s.hint) }, tt(s.label)), h("div", { class: "vc-row" }, r, vals[s.key]));
+    if (s.key !== "monitorVolume") tiles[s.key] = tile(tt(s.label), tt(s.hint), r, vals[s.key]);
   }
   const fxRanges: Record<string, HTMLInputElement> = {};
   const fxVals: Record<string, HTMLElement> = {};
-  const fxRows: HTMLElement[] = [];
+  const fxTiles: Record<string, HTMLElement> = {};
   for (const s of FX_SLIDERS) {
     const r = h("input", { type: "range", class: "vc-range", min: s.min, max: s.max, step: s.step, value: opts.fx[s.key], "aria-label": tt(`vc.fx.${s.key}`) }) as HTMLInputElement;
     fxVals[s.key] = h("span", { class: "vc-val" });
@@ -265,12 +285,22 @@ export function buildLive(engineReady: () => boolean): HTMLElement {
       setFx({ ...opts.fx, [s.key]: Number(r.value) });
       sync(false);
     };
+    // a double click puts it back to nothing
+    r.ondblclick = () => {
+      r.value = "0";
+      r.oninput?.(new Event("input"));
+    };
     fxRanges[s.key] = r;
-    fxRows.push(h("label", { class: "vc-l", title: tt(`vc.fx.${s.key}T`) }, tt(`vc.fx.${s.key}`)), h("div", { class: "vc-row" }, r, fxVals[s.key]));
+    fxTiles[s.key] = tile(tt(`vc.fx.${s.key}`), tt(`vc.fx.${s.key}T`), r, fxVals[s.key]);
   }
   const presets: Record<string, HTMLButtonElement> = {};
   for (const k of Object.keys(PRESETS)) {
-    presets[k] = h("button", { class: "btn btn-sm", "aria-pressed": "false", onclick: () => (setFx(presetFx(k, opts.fx.denoise)), sync(false)) }, tt(`vc.fx.p.${k}`)) as HTMLButtonElement;
+    presets[k] = h(
+      "button",
+      { class: "vc-preset", "aria-pressed": "false", onclick: () => (setFx(presetFx(k, opts.fx.denoise)), sync(false)) },
+      icon(PRESET_ICON[k] ?? "fx", 20),
+      h("span", {}, tt(`vc.fx.p.${k}`)),
+    ) as HTMLButtonElement;
   }
   const e = (el = {
     card: h("section", { class: "vc-card vc-live" }),
@@ -290,20 +320,29 @@ export function buildLive(engineReady: () => boolean): HTMLElement {
     outBar: h("i", {}),
     stats: h("div", { class: "vc-live-stats" }),
     st: h("div", { class: "vc-st", role: "status" }),
-    denoise: h("input", { type: "checkbox", checked: opts.fx.denoise }) as HTMLInputElement,
+    denoise: h("input", { type: "checkbox", class: "vc-toggle", checked: opts.fx.denoise }) as HTMLInputElement,
     presets,
     fxRanges,
     fxVals,
+    aiSec: h("div", { class: "vc-sec" }),
   });
   e.denoise.onchange = () => (setFx({ ...opts.fx, denoise: e.denoise.checked }), sync(false));
   e.sw.append(h("span", { class: "vc-live-knob" }), e.swText);
-  e.sw.onclick = () => void toggle(!isOn());
+  e.sw.onclick = async () => {
+    if (isOn()) return void toggle(false);
+    // no effect on the microphone yet, or this version's one is newer: it is put on (or updated), then the voice starts
+    if (effState() !== "ok") {
+      await putEffect();
+      if (effState() !== "ok") return;
+    }
+    void toggle(true);
+  };
   e.fxBtn.onclick = () => void putEffect();
   e.mic.onchange = () => {
     opts.mic = e.mic.value;
     save();
-    // the effect follows the microphone it was on
-    if (fx?.on.length && fx.on[0] !== opts.mic) void putEffect();
+    // the effect moves to the picked microphone (and off the one it was on)
+    if (fx?.on.length && !fx.on.includes(opts.mic)) void putEffect(opts.mic);
   };
   e.voice.onchange = () => {
     const v = E.byId(e.voice.value);
@@ -327,48 +366,78 @@ export function buildLive(engineReady: () => boolean): HTMLElement {
     if (c) void setCombo(c);
     else if (c === "") toast(tt("vc.live.hkBad"), "error");
   };
+  const field = (label: string, ctl: HTMLElement, hint = "") => h("label", { class: "vc-field", title: hint }, h("span", { class: "vc-l" }, label), ctl);
+  e.aiSec.append(h("div", { class: "vc-sec-head" }, icon("voice", 14), h("h4", {}, tt("vc.live.aiT"))), h("div", { class: "vc-tiles" }, tiles.pitch, tiles.indexRate, tiles.blockMs));
   e.card.append(
     h("div", { class: "vc-head" }, icon("voice", 16), h("h3", {}, tt("vc.live.t")), h("span", { class: "grow" }), e.sw),
     h("div", { class: "vc-hint" }, tt("vc.live.d")),
     e.fx,
     h(
       "div",
-      { class: "vc-grid2" },
-      h("label", { class: "vc-l" }, tt("vc.live.mic")),
-      e.mic,
-      h("label", { class: "vc-l" }, tt("vc.voice")),
-      e.voice,
-      ...rows,
-      h("span", {}),
-      h("label", { class: "vc-check", title: tt("vc.fx.denoiseT") }, e.denoise, h("span", {}, tt("vc.fx.denoise"))),
-      h("span", {}),
-      h("div", { class: "vc-row" }, h("label", { class: "vc-check", title: tt("vc.live.monT") }, e.mon, h("span", {}, tt("vc.live.mon"))), e.monDev, ranges.monitorVolume, vals.monitorVolume),
-      h("label", { class: "vc-l", title: tt("vc.live.hkT") }, tt("vc.live.hk")),
-      h("div", { class: "vc-row" }, e.hk, h("button", { class: "btn btn-sm", onclick: () => void setCombo("") }, tt("vc.live.hkClear"))),
+      { class: "vc-live-top" },
+      // where the sound comes from and what it becomes, with the meters and the state
+      h(
+        "div",
+        { class: "vc-live-main" },
+        field(tt("vc.live.mic"), e.mic),
+        field(tt("vc.voice"), e.voice),
+        h("div", { class: "vc-live-meters" }, h("span", { class: "vc-l" }, tt("vc.live.in")), h("div", { class: "vc-meter" }, e.inBar), h("span", { class: "vc-l" }, tt("vc.live.out")), h("div", { class: "vc-meter" }, e.outBar)),
+        e.st,
+        e.stats,
+      ),
+      // how it sounds and how it is worked
+      h(
+        "div",
+        { class: "vc-live-side" },
+        h("label", { class: "vc-switchrow", title: tt("vc.fx.denoiseT") }, h("span", {}, h("b", {}, tt("vc.fx.denoise")), h("small", {}, tt("vc.fx.denoiseS"))), e.denoise),
+        h("div", { class: "vc-tiles vc-tiles-2" }, tiles.gateDb, tiles.volume),
+        h("div", { class: "vc-mon" }, h("label", { class: "vc-check", title: tt("vc.live.monT") }, e.mon, h("span", {}, tt("vc.live.mon"))), e.monDev, tile(tt("vc.live.monVolume"), tt("vc.live.monVolume"), ranges.monitorVolume, vals.monitorVolume, "vc-tile-flat")),
+        field(tt("vc.live.hk"), h("div", { class: "vc-row" }, e.hk, h("button", { class: "btn btn-sm", onclick: () => void setCombo("") }, tt("vc.live.hkClear"))), tt("vc.live.hkT")),
+      ),
     ),
+    e.aiSec,
     h(
       "div",
-      { class: "vc-fx" },
-      h("div", { class: "vc-head" }, h("h4", {}, tt("vc.fx.t")), h("span", { class: "vc-hint" }, tt("vc.fx.d"))),
-      h("div", { class: "vc-row vc-fx-presets", role: "group", "aria-label": tt("vc.fx.presets") }, ...Object.values(presets)),
-      h("div", { class: "vc-grid2" }, ...fxRows),
+      { class: "vc-sec" },
+      h("div", { class: "vc-sec-head" }, icon("fx", 14), h("h4", {}, tt("vc.fx.t")), h("span", { class: "vc-hint" }, tt("vc.fx.d"))),
+      h("div", { class: "vc-presets", role: "group", "aria-label": tt("vc.fx.presets") }, ...Object.values(presets)),
+      h(
+        "div",
+        { class: "vc-fx-groups" },
+        h("div", { class: "vc-fx-group" }, h("span", { class: "vc-l" }, tt("vc.fx.gTone")), h("div", { class: "vc-tiles" }, fxTiles.shift, fxTiles.low, fxTiles.mid, fxTiles.high)),
+        h("div", { class: "vc-fx-group" }, h("span", { class: "vc-l" }, tt("vc.fx.gColor")), h("div", { class: "vc-tiles" }, fxTiles.robot, fxTiles.radio, fxTiles.drive)),
+        h("div", { class: "vc-fx-group" }, h("span", { class: "vc-l" }, tt("vc.fx.gSpace")), h("div", { class: "vc-tiles" }, fxTiles.chorus, fxTiles.echo, fxTiles.reverb)),
+      ),
     ),
-    h(
-      "div",
-      { class: "vc-live-meters" },
-      h("span", { class: "vc-l" }, tt("vc.live.in")),
-      h("div", { class: "vc-meter" }, e.inBar),
-      h("span", { class: "vc-l" }, tt("vc.live.out")),
-      h("div", { class: "vc-meter" }, e.outBar),
-    ),
-    e.stats,
-    e.st,
   );
   E.onVoices(sync);
-  void onEvent<Meter>("voice-live", (m) => ((meter = m), sync(false)));
+  void onEvent<Meter>("voice-live", (m) => {
+    if (m.state === "starting" && meter.state !== "starting") startedAt = Date.now();
+    meter = m;
+    sync(false);
+  });
   void setHotkey(normCombo(opts.hotkey), false);
   void refresh();
+  // the microphones are looked at again now and then (one may be plugged in, or Windows lists them late)
+  window.setInterval(() => void poll(), 4000);
+  // while it starts, the time it has taken
+  window.setInterval(() => meter.state === "starting" && sync(false), 1000);
   return e.card;
+}
+
+let startedAt = 0;
+let polling = false;
+async function poll() {
+  if (!el || polling || busy || document.hidden || !el.card.offsetParent) return;
+  polling = true;
+  try {
+    const before = JSON.stringify([mics, fx]);
+    mics = await api.micfxMics().catch(() => mics);
+    await effectState();
+    if (JSON.stringify([mics, fx]) !== before) sync(document.activeElement !== el.mic);
+  } finally {
+    polling = false;
+  }
 }
 
 async function setCombo(c: string) {
@@ -405,8 +474,7 @@ export async function refresh() {
 }
 
 /** Puts the effect on the chosen microphone (and off the others, as the Player does): asks for the administrator. */
-async function putEffect() {
-  const id = opts.mic || mics[0]?.id;
+async function putEffect(id = micShown()) {
   if (!id || busy) return;
   busy = true;
   sync();
@@ -425,6 +493,13 @@ async function putEffect() {
   }
 }
 
+type EffState = "unsupported" | "noEffect" | "effectOld" | "ok";
+const effState = (): EffState => (!fx?.supported ? "unsupported" : !fx.on.length ? "noEffect" : fx.outdated || fx.version === 1 ? "effectOld" : "ok");
+
+/** The microphone shown as chosen: the one with the effect on it, else the one picked last, else the first. The picked one is
+ * not forgotten while Windows lists it late (it restarts its sound service after the effect is put on). */
+const micShown = () => fx?.on.find((id) => mics.some((m) => m.id === id)) ?? (mics.some((m) => m.id === opts.mic) ? opts.mic : (mics.find((m) => m.on)?.id ?? mics[0]?.id ?? ""));
+
 const pct = (db: number) => `${Math.max(0, Math.min(100, ((db + 60) / 60) * 100))}%`;
 
 /** `lists`: the pickers too (not on each meter update, so an open list stays open) */
@@ -433,9 +508,12 @@ function sync(lists = true) {
   const e = el;
   const on = isOn();
   // the effect
-  const state = !fx?.supported ? "unsupported" : !fx.on.length ? "noEffect" : fx.outdated || fx.version === 1 ? "effectOld" : "ok";
-  if (!opts.mic || !mics.some((m) => m.id === opts.mic)) opts.mic = fx?.on[0] ?? mics.find((m) => m.on)?.id ?? mics[0]?.id ?? "";
-  if (lists) e.mic.replaceChildren(...(mics.length ? mics.map((m) => h("option", { value: m.id, selected: m.id === opts.mic }, m.name)) : [h("option", { value: "" }, tt("mp.mic.none"))]));
+  const state = effState();
+  const shown = micShown();
+  if (lists)
+    e.mic.replaceChildren(
+      ...(mics.length ? mics.map((m) => h("option", { value: m.id, selected: m.id === shown }, fx?.on.includes(m.id) ? `${m.name} · ${tt("vc.live.micFx")}` : m.name)) : [h("option", { value: "" }, tt("mp.mic.none"))]),
+    );
   e.mic.disabled = busy || !mics.length;
   e.fx.hidden = state === "ok";
   e.fx.replaceChildren(e.fxNote, ...(state === "unsupported" ? [] : [e.fxBtn]));
@@ -452,11 +530,11 @@ function sync(lists = true) {
   }
   // an instant clone speaks at its reference's own pitch: Seed-VC has no semitone shift
   const instant = E.byId(opts.voice)?.kind === "instant";
-  e.ranges.pitch.disabled = instant || !opts.voice;
-  e.ranges.indexRate.disabled = !opts.voice;
-  e.ranges.blockMs.disabled = !opts.voice;
+  // the model's settings only with a voice
+  e.aiSec.hidden = !opts.voice;
+  e.ranges.pitch.disabled = instant;
   e.ranges.pitch.title = instant ? tt("vc.instantPitch") : "";
-  if (instant || !opts.voice) e.vals.pitch.textContent = "—";
+  if (instant) e.vals.pitch.textContent = "—";
   // the effects
   e.denoise.checked = opts.fx.denoise;
   for (const s of FX_SLIDERS) {
@@ -475,21 +553,24 @@ function sync(lists = true) {
   // the switch
   e.sw.classList.toggle("on", on);
   e.sw.setAttribute("aria-checked", String(on));
-  e.sw.disabled = busy || meter.state === "starting" || (!on && state !== "ok");
+  // without the effect (or with an old one) the switch puts it on first: it is never a dead button
+  e.sw.disabled = busy || meter.state === "starting" || (!on && state === "unsupported");
+  e.sw.title = !on && state !== "ok" ? tt(`vc.live.fx.${state}`) : "";
   e.swText.textContent = tt(on ? "vc.live.on" : "vc.live.off");
   // meters
   e.inBar.style.width = on ? pct(meter.inDb) : "0%";
   e.outBar.style.width = on ? pct(meter.outDb) : "0%";
   e.stats.hidden = meter.state !== "on";
+  e.card.classList.toggle("is-on", on);
   e.stats.textContent =
     meter.device === "fx"
       ? tt("vc.live.statsFx", { lat: Math.round(meter.latencyMs) })
       : tt("vc.live.stats", { lat: Math.round(meter.latencyMs), ms: Math.round(meter.ms), load: Math.round(meter.load * 100), dev: meter.device === "cpu" ? tt("vc.live.cpu") : tt("vc.live.gpu") });
   e.stats.classList.toggle("bad", meter.late || meter.load > 0.9);
-  e.st.className = meter.state === "error" || meter.late ? "vc-st bad" : "vc-st";
+  e.st.className = meter.state === "error" || meter.late ? "vc-st bad" : meter.state === "on" ? "vc-st ok" : "vc-st";
   e.st.textContent =
     meter.state === "starting"
-      ? tt("vc.live.st.starting")
+      ? `${tt(opts.voice ? "vc.live.st.starting" : "vc.live.st.startingFx")} · ${Math.max(0, Math.floor((Date.now() - startedAt) / 1000))} ${tt("vc.live.sec")}`
       : meter.state === "waiting"
         ? tt("vc.live.st.waiting")
         : meter.state === "error"
