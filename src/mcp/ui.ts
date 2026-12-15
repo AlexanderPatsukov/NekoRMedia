@@ -106,12 +106,15 @@ export interface Control {
 /** the controls on screen now: an open dialog or menu first (what the user would deal with first) */
 /** what only the person may use: the AI control settings (an AI app giving itself more rights) and the button to them */
 const OWN = ".mcp-own";
-const ownMsg = "that is the person's own setting for AI apps: an AI app cannot open or change it";
+const ownMsg = "that is the person's own setting for AI apps: an AI app cannot open or change it (it may close them: their Close button, or Escape)";
+/** …but it may close them: their close buttons and Escape */
+const CLOSE = ".mcp-close";
+const openOwn = () => (blockedBy(document.body)?.matches(OWN) ? blockedBy(document.body) : null);
+const ownOpenMsg = "the person's settings for AI apps are open over the app: close them first (their Close button in ui_list, or Escape)";
 
 /** keys and typing go where the focus is: never into the AI control settings */
 function notOwn(target: Element) {
-  if (target.closest(OWN)) throw new Error(ownMsg);
-  if (blockedBy(document.body)?.matches(OWN)) throw new Error("the person has the settings for AI apps open: wait until they close them");
+  if (target.closest(OWN) || openOwn()) throw new Error(ownMsg);
 }
 /** the modal dialog that covers `el`/** the modal dialog that covers `el` (a person cannot press, type into or drag it while the dialog is open), or null */
 export function blockedBy(el: Element): HTMLDialogElement | null {
@@ -122,9 +125,9 @@ export function blockedBy(el: Element): HTMLDialogElement | null {
 }
 /** throws when a modal dialog is over the control: the AI answers the dialog first, as a person would have to */
 export function reachable(el: HTMLElement): HTMLElement {
-  if (el.closest(OWN)) throw new Error(ownMsg);
+  if (el.closest(OWN) && !el.matches(CLOSE)) throw new Error(ownMsg);
   const d = blockedBy(el);
-  if (d?.matches(OWN)) throw new Error("the person has the settings for AI apps open: wait until they close them");
+  if (d?.matches(OWN)) throw new Error(ownOpenMsg);
   if (d) {
     const title = d.querySelector("h2, h3")?.textContent?.trim();
     throw new Error(`the dialog${title ? ` "${title}"` : ""} is open over that control: answer or close it first (ui_list shows its buttons)`);
@@ -138,7 +141,7 @@ export function listControls(query = "", limit = 250): { list: Control[]; more: 
   for (const el of document.querySelectorAll<HTMLElement>("div, span, li, label, td, svg, img")) if (pressable.has(el) && !el.closest(CONTROLS)) all.push(el);
   const modal = [...document.querySelectorAll<HTMLElement>("dialog[open], .menu, [role=menu]")].filter(visible);
   // behind a modal dialog nothing can be pressed by a person, so it is not listed either
-  let els = all.filter((el) => visible(el) && !el.closest(`.mcp-ask, ${OWN}`) && !blockedBy(el));
+  let els = all.filter((el) => visible(el) && !el.closest(".mcp-ask") && (!el.closest(OWN) || el.matches(CLOSE)) && !blockedBy(el));
   if (modal.length) {
     const top = modal[modal.length - 1];
     const inTop = els.filter((el) => top.contains(el));
@@ -295,6 +298,12 @@ export function pressKeys(combo: string, el?: HTMLElement) {
   else if (/^Key[A-Z]$|^Digit\d$/.test(k)) [key, code] = [k.slice(-1).toLowerCase(), k];
   else [key, code] = [k, k];
   const target = el ?? (document.activeElement as HTMLElement | null) ?? document.body;
+  // Escape over the AI control settings closes them, as it would for the person
+  const own = openOwn();
+  if (own && !el && k.toLowerCase() === "escape" && !parts.length) {
+    own.querySelector<HTMLElement>(CLOSE)?.click();
+    return;
+  }
   notOwn(target);
   if (el) el.focus({ preventScroll: true });
   const init: KeyboardEventInit = { key, code, bubbles: true, cancelable: true, composed: true, ctrlKey: mods.has("ctrl") || mods.has("control"), shiftKey: mods.has("shift"), altKey: mods.has("alt"), metaKey: mods.has("meta") || mods.has("cmd") };
@@ -309,7 +318,7 @@ export function pressKeys(combo: string, el?: HTMLElement) {
 /** the words on screen: the given control's, or the open dialog's, or the whole window's */
 export function screenText(el?: HTMLElement, max = 20000): string {
   const root = el ?? [...document.querySelectorAll<HTMLElement>("dialog[open]")].pop() ?? document.body;
-  if (root.closest(OWN)) return "(the person has the settings for AI apps open)";
+  if (root.closest(OWN)) return "(the person's settings for AI apps are open: an AI app cannot read or change them, only close them with their Close button from ui_list, or Escape)";
   const out: string[] = [];
   const walk = (n: Node) => {
     if (n.nodeType === Node.TEXT_NODE) {
