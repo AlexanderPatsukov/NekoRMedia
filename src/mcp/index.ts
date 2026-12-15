@@ -209,5 +209,7 @@ export async function mcpDialog() {
     details,
   );
   // the person's own say over AI apps: MCP can neither see nor touch this dialog (see mcp/ui.ts, OWN)
-  const d = dialog(t("mcp.title"), body, [h("button", { class: "btn primary", onclick: () => d.close() }, t("dlg.close"))], undefined, { cls: "mcp-own" });
+  const d = dialog(t("mcp.title"), body, [h("button", { class: "btn primary mcp-close", onclick: () => d.close() }, t("dlg.close"))], undefined, { cls: "mcp-own" });
+  // closing it is harmless: an AI app may do that much (its close buttons are the only part of it MCP sees)
+  d.el.querySelector("header button")?.classList.add("mcp-close");
 }
