@@ -45,6 +45,27 @@ struct Tab {
     /// the address to open when the view is made (a tab restored or opened before its page)
     first_url: Option<String>,
     opener: Option<u32>,
+    /// the page was given the camera or the microphone (it never sleeps then)
+    media: bool,
+    /// put to sleep while out of sight; wakes when shown
+    asleep: bool,
+}
+
+/// What the settings page sets for every page.
+#[derive(Clone)]
+struct Opts {
+    passwords: bool,
+    autofill: bool,
+    /// None: the system's Downloads folder
+    dl_dir: Option<PathBuf>,
+    dl_ask: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        // the browser's own defaults; the settings page sends the person's choice at start
+        Opts { passwords: true, autofill: true, dl_dir: None, dl_ask: false }
+    }
 }
 
 struct Dl {
@@ -64,6 +85,9 @@ struct Ui {
     popups: HashMap<u32, (u32, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral)>,
     downloads: HashMap<u32, Dl>,
     taken: HashSet<PathBuf>,
+    opts: Opts,
+    /// downloads waiting for the person to pick where they go
+    asking: HashMap<u32, (u32, ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Deferral)>,
 }
 
 thread_local! {
@@ -134,7 +158,17 @@ fn host_of_url(url: &str) -> String {
 fn info(id: u32) -> Option<TabInfo> {
     with_ui(|u| {
         let t = u.tabs.get(&id)?;
-        let mut i = TabInfo { id, private: t.private, favicon: t.favicon.clone(), loading: t.loading, opener: t.opener, zoom: 1.0, ..Default::default() };
+        let mut i = TabInfo {
+            id,
+            private: t.private,
+            favicon: t.favicon.clone(),
+            loading: t.loading,
+            opener: t.opener,
+            zoom: 1.0,
+            media: t.media,
+            asleep: t.asleep,
+            ..Default::default()
+        };
         match &t.view {
             Some((c, core)) => unsafe {
                 i.url = pwstr(|p| core.Source(p));
@@ -234,6 +268,8 @@ fn add_tab(app: &AppHandle, private: bool, url: Option<String>, opener: Option<u
         file_ok: url.as_deref().is_some_and(|u| u.to_ascii_lowercase().starts_with("file:")),
         first_url: url,
         opener,
+        media: false,
+        asleep: false,
     };
     with_ui(|u| u.tabs.insert(id, tab)).ok_or("busy")?;
     Ok(id)
@@ -267,6 +303,8 @@ fn make_view(app: &AppHandle, id: u32) -> Result<(ICoreWebView2Controller, ICore
             let _ = s.SetAreDefaultScriptDialogsEnabled(true);
         }
     }
+    let opts = with_ui(|u| u.opts.clone()).unwrap_or_default();
+    apply_opts(&core, &opts);
     hook(app, id, &ctrl, &core, &env).map_err(err)?;
     let gone = with_ui(|u| match u.tabs.get_mut(&id) {
         Some(t) => {
@@ -301,15 +339,41 @@ fn place(only: u32) {
                 } else {
                     let _ = ShowWindow(t.host, SW_HIDE);
                 }
-                if let Some((c, _)) = &t.view {
+                if let Some((c, core)) = &t.view {
                     if on {
                         let _ = c.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
                     }
                     let _ = c.SetIsVisible(on);
+                    if on && t.asleep {
+                        wake(core);
+                    }
                 }
             }
         }
+        if let Some(t) = u.shown.and_then(|id| u.tabs.get_mut(&id)) {
+            t.asleep = false;
+        }
     });
+}
+
+fn wake(core: &ICoreWebView2) {
+    unsafe {
+        if let Ok(c19) = core.cast::<ICoreWebView2_19>() {
+            let _ = c19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+        }
+        if let Ok(c3) = core.cast::<ICoreWebView2_3>() {
+            let _ = c3.Resume();
+        }
+    }
+}
+
+fn apply_opts(core: &ICoreWebView2, o: &Opts) {
+    unsafe {
+        if let Ok(s4) = core.Settings().and_then(|s| s.cast::<ICoreWebView2Settings4>()) {
+            let _ = s4.SetIsPasswordAutosaveEnabled(o.passwords);
+            let _ = s4.SetIsGeneralAutofillEnabled(o.autofill);
+        }
+    }
 }
 
 fn permission_name(k: COREWEBVIEW2_PERMISSION_KIND) -> &'static str {
@@ -327,6 +391,14 @@ fn permission_name(k: COREWEBVIEW2_PERMISSION_KIND) -> &'static str {
         COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES => "midi",
         COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT => "windows",
         _ => "other",
+    }
+}
+
+/// A page got the camera or the microphone: it must not be put to sleep.
+fn granted(app: &AppHandle, id: u32, kind: &str) {
+    if kind == "camera" || kind == "mic" {
+        with_ui(|u| u.tabs.get_mut(&id).map(|t| t.media = true));
+        send_tab(app, id);
     }
 }
 
@@ -378,6 +450,7 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
                         if !t.cert_ok.contains(&host_of_url(&uri)) {
                             t.warned = false;
                         }
+                        t.media = false;
                     }
                 });
                 send_tab(&a, id);
@@ -487,6 +560,9 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
                 }
                 if let Some(allow) = perm_get(&a, &origin, kind) {
                     args.SetState(if allow { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY })?;
+                    if allow {
+                        granted(&a, id, kind);
+                    }
                     return Ok(());
                 }
                 let deferral = args.GetDeferral()?;
@@ -651,17 +727,53 @@ fn open_popup(app: &AppHandle, req: u32) {
 // ------------------------------------------------------------ downloads
 
 fn start_download(app: &AppHandle, tab: u32, args: &ICoreWebView2DownloadStartingEventArgs) -> Result<(), String> {
+    let suggested = pwstr(|p| unsafe { args.ResultFilePath(p) });
+    let name = Path::new(&suggested).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let opts = with_ui(|u| u.opts.clone()).ok_or("busy")?;
+    let dir = match opts.dl_dir.filter(|d| d.is_dir()) {
+        Some(d) => d,
+        None => app.path().download_dir().map_err(err)?,
+    };
+    if !opts.dl_ask {
+        let path = with_ui(|u| unique_path(&dir, &name, &u.taken)).ok_or("busy")?;
+        return begin_download(app, tab, args, path);
+    }
+    // "ask every time": the download waits while the save dialog is open
+    let deferral = unsafe { args.GetDeferral() }.map_err(err)?;
+    let key = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
+    with_ui(|u| u.asking.insert(key, (tab, args.clone(), deferral)));
+    let start = unique_path(&dir, &name, &HashSet::new());
+    let file = start.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(name);
+    let a = app.clone();
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog().file().set_directory(&dir).set_file_name(file).save_file(move |picked| {
+        let path = picked.and_then(|p| p.into_path().ok());
+        let _ = later(&a, move |app| {
+            let Some((tab, args, d)) = with_ui(|u| u.asking.remove(&key)).flatten() else { return };
+            unsafe {
+                match path {
+                    Some(p) => {
+                        if let Err(e) = begin_download(app, tab, &args, p) {
+                            crate::elog!("browser: download not started: {e}");
+                            let _ = args.SetCancel(true);
+                        }
+                    }
+                    None => {
+                        let _ = args.SetCancel(true);
+                    }
+                }
+                let _ = d.Complete();
+            }
+        });
+    });
+    Ok(())
+}
+
+/// The download goes to `path` and shows in our panel.
+fn begin_download(app: &AppHandle, tab: u32, args: &ICoreWebView2DownloadStartingEventArgs, path: PathBuf) -> Result<(), String> {
+    with_ui(|u| u.taken.insert(path.clone()));
     unsafe {
         let op = args.DownloadOperation().map_err(err)?;
-        let suggested = pwstr(|p| args.ResultFilePath(p));
-        let name = Path::new(&suggested).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let dir = app.path().download_dir().map_err(err)?;
-        let path = with_ui(|u| {
-            let p = unique_path(&dir, &name, &u.taken);
-            u.taken.insert(p.clone());
-            p
-        })
-        .ok_or("busy")?;
         args.SetResultFilePath(&HSTRING::from(path.as_os_str())).map_err(err)?;
         // our panel, not WebView2's
         args.SetHandled(true).map_err(err)?;
@@ -823,13 +935,18 @@ pub fn browser_close_tab(app: AppHandle, id: u32) -> Result<(), String> {
 pub fn browser_show(app: AppHandle, id: Option<u32>) -> Result<(), String> {
     later(&app, move |app| {
         with_ui(|u| u.shown = id);
+        let mut woke = false;
         if let Some(id) = id {
             let wants = with_ui(|u| u.tabs.get(&id).is_some_and(|t| t.view.is_none() && t.first_url.is_some())).unwrap_or(false);
             if wants {
                 open_first(app, id);
             }
+            woke = with_ui(|u| u.tabs.get(&id).is_some_and(|t| t.asleep)).unwrap_or(false);
         }
         place(0);
+        if let (true, Some(id)) = (woke, id) {
+            send_tab(app, id);
+        }
     })
 }
 
@@ -1028,13 +1145,16 @@ pub fn browser_find(app: AppHandle, id: u32, text: String, case: bool, step: i32
 #[tauri::command]
 pub fn browser_permission(app: AppHandle, req: u32, allow: bool, remember: bool) -> Result<(), String> {
     later(&app, move |app| {
-        let Some((_, args, d)) = with_ui(|u| u.perms.remove(&req)).flatten() else { return };
+        let Some((tab, args, d)) = with_ui(|u| u.perms.remove(&req)).flatten() else { return };
         unsafe {
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+            let _ = args.PermissionKind(&mut kind);
             if remember {
                 let uri = pwstr(|p| args.Uri(p));
-                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
-                let _ = args.PermissionKind(&mut kind);
                 perm_set(app, &origin_of(&uri), permission_name(kind), Some(allow));
+            }
+            if allow {
+                granted(app, tab, permission_name(kind));
             }
             let _ = args.SetState(if allow { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY });
             let _ = d.Complete();
@@ -1148,6 +1268,247 @@ pub async fn browser_pdf(app: AppHandle, id: u32, path: String) -> Result<(), St
         }
     })
     .await
+}
+
+/// The settings page's choices for every page: saving passwords, filling in forms, where downloads go.
+#[tauri::command]
+pub fn browser_options(app: AppHandle, passwords: bool, autofill: bool, dir: String, ask: bool) -> Result<(), String> {
+    later(&app, move |_| {
+        let dir = Some(PathBuf::from(dir.trim())).filter(|d| !d.as_os_str().is_empty());
+        let opts = Opts { passwords, autofill, dl_dir: dir, dl_ask: ask };
+        let views: Vec<_> = with_ui(|u| {
+            u.opts = opts.clone();
+            u.tabs.values().filter_map(|t| t.view.as_ref().map(|v| v.1.clone())).collect()
+        })
+        .unwrap_or_default();
+        for core in views {
+            apply_opts(&core, &opts);
+        }
+    })
+}
+
+/// Clears what the sites left in the browser's profile since `since` (ms since 1970; 0: all of it).
+/// `kinds`: cookies, cache, site (storage of pages), passwords, autofill, downloads.
+#[tauri::command]
+pub async fn browser_clear_data(app: AppHandle, kinds: Vec<String>, since: i64) -> Result<(), String> {
+    let mut k = COREWEBVIEW2_BROWSING_DATA_KINDS(0);
+    for w in &kinds {
+        k |= match w.as_str() {
+            "cookies" => COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
+            "cache" => COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
+            "site" => COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
+            "passwords" => COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE,
+            "autofill" => COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
+            "downloads" => COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
+            "history" => COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY,
+            _ => COREWEBVIEW2_BROWSING_DATA_KINDS(0),
+        };
+    }
+    if k.0 == 0 {
+        return Ok(());
+    }
+    let start = since.max(0) as f64 / 1000.0;
+    // a little ahead, so what a page writes while this runs goes too
+    let end = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)) + 60.0;
+    on_ui(&app, move |app, tx| {
+        let (core, temp) = match profile_view(app) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        };
+        let tx2 = tx.clone();
+        let r = unsafe {
+            core.cast::<ICoreWebView2_13>().and_then(|c| c.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile2>()).and_then(|p2| {
+                p2.ClearBrowsingDataInTimeRange(
+                    k,
+                    start,
+                    end,
+                    &ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
+                        if let Some((c, host)) = temp {
+                            let _ = c.Close();
+                            let _ = DestroyWindow(host);
+                        }
+                        let _ = tx2.send(hr.map_err(|e| e.to_string()));
+                        Ok(())
+                    })),
+                )
+            })
+        };
+        if let Err(e) = r {
+            let _ = tx.send(Err(e.to_string()));
+        }
+    })
+    .await
+}
+
+/// A page of the browser's own profile (not a private one) to reach the profile through; when no such tab has a
+/// page, a hidden one made for this and closed afterwards.
+#[allow(clippy::type_complexity)]
+fn profile_view(app: &AppHandle) -> Result<(ICoreWebView2, Option<(ICoreWebView2Controller, HWND)>), String> {
+    if let Some(core) = with_ui(|u| u.tabs.values().filter(|t| !t.private).find_map(|t| t.view.as_ref().map(|v| v.1.clone()))).flatten() {
+        return Ok((core, None));
+    }
+    let env = environment(app)?;
+    let parent = main_hwnd(app)?;
+    let host = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_CHILD, 0, 0, 0, 0, Some(parent), None, None, None) }.map_err(err)?;
+    let (tx, rx) = mpsc::channel();
+    let r = unsafe {
+        env.CreateCoreWebView2Controller(
+            host,
+            &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
+                let _ = tx.send(hr.and_then(|_| c.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))));
+                Ok(())
+            })),
+        )
+    };
+    let ctrl = r.map_err(err).and_then(|_| wait_with_pump(rx).map_err(err)?.map_err(err));
+    let ctrl = match ctrl {
+        Ok(c) => c,
+        Err(e) => {
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+            return Err(e);
+        }
+    };
+    let core = unsafe { ctrl.CoreWebView2() }.map_err(err)?;
+    Ok((core, Some((ctrl, host))))
+}
+
+/// "Clear this site's data": cookies and storage of the tab's site.
+#[tauri::command]
+pub fn browser_clear_site(app: AppHandle, id: u32) -> Result<(), String> {
+    act(&app, id, |_, c| unsafe {
+        let url = pwstr(|p| c.Source(p));
+        let origin = origin_of(&url);
+        if !origin.starts_with("http") {
+            return Ok(());
+        }
+        let params = serde_json::json!({ "origin": origin, "storageTypes": "all" }).to_string();
+        c.CallDevToolsProtocolMethod(
+            &HSTRING::from("Storage.clearDataForOrigin"),
+            &HSTRING::from(params),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        )?;
+        // cookies are kept by site, not by origin: those the page's address would be sent
+        let params = serde_json::json!({ "urls": [url] }).to_string();
+        let c2 = c.clone();
+        c.CallDevToolsProtocolMethod(
+            &HSTRING::from("Network.getCookies"),
+            &HSTRING::from(params),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+                if hr.is_err() {
+                    return Ok(());
+                }
+                let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+                for ck in v["cookies"].as_array().cloned().unwrap_or_default() {
+                    let p = serde_json::json!({ "name": ck["name"], "domain": ck["domain"], "path": ck["path"] }).to_string();
+                    let _ = c2.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Network.deleteCookies"),
+                        &HSTRING::from(p),
+                        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                    );
+                }
+                Ok(())
+            })),
+        )
+    })
+}
+
+/// Puts a hidden tab to sleep: its page stops running and gives back memory; it wakes when shown.
+#[tauri::command]
+pub fn browser_sleep(app: AppHandle, id: u32) -> Result<(), String> {
+    later(&app, move |app| {
+        let Some((core, ok)) = with_ui(|u| {
+            let t = u.tabs.get(&id)?;
+            let ok = u.shown != Some(id) && !t.media && !t.asleep;
+            t.view.as_ref().map(|v| (v.1.clone(), ok))
+        })
+        .flatten() else {
+            return;
+        };
+        if !ok || flag(|b| unsafe { core.cast::<ICoreWebView2_8>().and_then(|c8| c8.IsDocumentPlayingAudio(b)) }) {
+            return;
+        }
+        let a = app.clone();
+        unsafe {
+            if let Ok(c19) = core.cast::<ICoreWebView2_19>() {
+                let _ = c19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+            if let Ok(c3) = core.cast::<ICoreWebView2_3>() {
+                let _ = c3.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(move |hr, done| {
+                    if hr.is_ok() && done {
+                        // shown again meanwhile: place() woke it already
+                        let still = with_ui(|u| {
+                            let hidden = u.shown != Some(id);
+                            u.tabs.get_mut(&id).map(|t| {
+                                t.asleep = hidden;
+                                hidden
+                            })
+                        })
+                        .flatten()
+                        .unwrap_or(false);
+                        if still {
+                            send_tab(&a, id);
+                        }
+                    }
+                    Ok(())
+                })));
+            }
+        }
+    })
+}
+
+/// The tab's back and forward list, for a long press on Back: `{ current, entries: [{ id, url, title }] }`.
+#[tauri::command]
+pub async fn browser_nav_history(app: AppHandle, id: u32) -> Result<serde_json::Value, String> {
+    on_ui(&app, move |_, tx| {
+        let Some((_, core)) = view(id) else {
+            let _ = tx.send(Err("no page".into()));
+            return;
+        };
+        let tx2 = tx.clone();
+        let r = unsafe {
+            core.CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.getNavigationHistory"),
+                &HSTRING::from("{}"),
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+                    let _ = tx2.send(match hr {
+                        Ok(()) => serde_json::from_str::<serde_json::Value>(&json).map_err(err).map(|v| {
+                            let entries: Vec<_> = v["entries"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|e| serde_json::json!({ "id": e["id"], "url": e["url"], "title": e["title"] }))
+                                .collect();
+                            serde_json::json!({ "current": v["currentIndex"], "entries": entries })
+                        }),
+                        Err(e) => Err(e.to_string()),
+                    });
+                    Ok(())
+                })),
+            )
+        };
+        if let Err(e) = r {
+            let _ = tx.send(Err(e.to_string()));
+        }
+    })
+    .await
+}
+
+/// Goes to an entry of the tab's back and forward list (its `id` from `browser_nav_history`).
+#[tauri::command]
+pub fn browser_nav_go(app: AppHandle, id: u32, entry: i64) -> Result<(), String> {
+    act(&app, id, move |_, c| unsafe {
+        c.CallDevToolsProtocolMethod(
+            &HSTRING::from("Page.navigateToHistoryEntry"),
+            &HSTRING::from(serde_json::json!({ "entryId": entry }).to_string()),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        )
+    })
 }
 
 /// The main window moved: WebView2 places its own pop-ups (a select's list) from where it thinks the window is.

@@ -8,6 +8,9 @@ import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, isTyping, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { coverBrowser, coverTarget, isCovered, uncoverBrowser } from "./cover";
+import { attachOmni } from "./omni";
+import { bookmarkDialog, clearData, folderName, nodeMenu, newFolder, pageOf, pageTitle, pageUrl, renderPage, type PageCtx, type PageKind } from "./pages";
+import * as B from "./store";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 
@@ -27,6 +30,10 @@ interface TabInfo {
   private: boolean;
   fullscreen: boolean;
   opener: number | null;
+  /** the page was given the camera or the microphone */
+  media: boolean;
+  /** asleep while out of sight */
+  asleep: boolean;
 }
 interface Perm {
   req: number;
@@ -43,6 +50,8 @@ interface Tab extends TabInfo {
   popups: string[];
   /** what was typed in the address bar and not sent yet */
   typed: string | null;
+  /** one of the browser's own pages shows in place of the page (History, Bookmarks, Settings) */
+  page: PageKind | null;
 }
 interface Download {
   id: number;
@@ -59,13 +68,6 @@ interface Download {
   was: number;
 }
 
-const ENGINES: [string, string][] = [
-  ["Google", "https://www.google.com/search?q=%s"],
-  ["Яндекс", "https://yandex.ru/search/?text=%s"],
-  ["DuckDuckGo", "https://duckduckgo.com/?q=%s"],
-  ["Bing", "https://www.bing.com/search?q=%s"],
-];
-const ENGINE_KEY = "nv.browser.engine";
 const ZOOM_KEY = "nv.browser.zoom";
 const MAX_CLOSED = 25;
 
@@ -98,11 +100,15 @@ let pageEl: HTMLElement;
 let ownEl: HTMLElement;
 let picEl: HTMLImageElement;
 let dlPanel: HTMLElement | null = null;
+let starBtn: HTMLButtonElement;
+let barBm: HTMLElement;
+/** when each tab went out of sight (tabs asleep after a while) */
+const hiddenAt = new Map<number, number>();
 
 export const browserActive = () => shown;
 const cur = () => tabs.find((x) => x.id === active) ?? null;
 const byId = (id: number) => tabs.find((x) => x.id === id) ?? null;
-const engine = () => localStorage.getItem(ENGINE_KEY) || ENGINES[0][1];
+const engine = B.engine;
 const hostOf = (url: string) => {
   try {
     return new URL(url).host;
@@ -114,7 +120,7 @@ const hostOf = (url: string) => {
 // ------------------------------------------------------------------ the page's place
 
 /** a tab with something of ours in place of its page (the new-tab page, the certificate warning) */
-const ownPage = (x: Tab | null) => !x || x.home || !!x.cert || !x.url;
+const ownPage = (x: Tab | null) => !x || x.home || !!x.cert || !!x.page || !x.url;
 
 /** which page shows: none while the tab is hidden, covered or on a page of ours */
 function syncShown() {
@@ -159,7 +165,7 @@ coverTarget({
 // ------------------------------------------------------------------ tabs
 
 function fromInfo(i: TabInfo): Tab {
-  return { ...i, pinned: false, home: !i.url, cert: null, perms: [], popups: [], typed: null };
+  return { ...i, pinned: false, home: !i.url, cert: null, perms: [], popups: [], typed: null, page: null };
 }
 
 /** A new tab, after the shown one (or at the end); its page is made when it is first shown. */
@@ -172,7 +178,7 @@ async function newTab(url?: string, priv = false, activate = true, pinned = fals
     toast(tt("br.failed", { e: String(e) }), "error");
     return null;
   }
-  const info = early.get(id) ?? ({ id, url: url ?? "", title: "", favicon: "", loading: false, canBack: false, canForward: false, audible: false, muted: false, zoom: 1, secure: "", private: priv, fullscreen: false, opener: null } as TabInfo);
+  const info = early.get(id) ?? ({ id, url: url ?? "", title: "", favicon: "", loading: false, canBack: false, canForward: false, audible: false, muted: false, zoom: 1, secure: "", private: priv, fullscreen: false, opener: null, media: false, asleep: false } as TabInfo);
   early.delete(id);
   const tab = fromInfo(info);
   tab.pinned = pinned;
@@ -188,6 +194,8 @@ async function newTab(url?: string, priv = false, activate = true, pinned = fals
 function show(id: number) {
   if (!byId(id)) return;
   if (active !== id && full) leaveFull();
+  if (active != null && active !== id) hiddenAt.set(active, Date.now());
+  hiddenAt.delete(id);
   active = id;
   render();
   syncShown();
@@ -200,7 +208,9 @@ function closeTab(id: number) {
   const i = tabs.findIndex((x) => x.id === id);
   if (i < 0) return;
   const x = tabs[i];
-  if (!x.private && x.url) {
+  hiddenAt.delete(id);
+  recorded.delete(id);
+  if (!x.private && x.url && !x.page) {
     closed.push({ url: x.url, title: x.title, pinned: x.pinned, at: i });
     if (closed.length > MAX_CLOSED) closed.shift();
   }
@@ -246,6 +256,8 @@ function mute(x: Tab) {
 async function go(input: string, inNew = false) {
   const text = input.trim();
   if (!text) return;
+  const kind = pageOf(text);
+  if (kind) return void openPage(kind, inNew ? "new" : "here");
   let url: string;
   try {
     url = await invoke<string>("browser_resolve", { input: text, engine: engine() });
@@ -258,6 +270,7 @@ async function go(input: string, inNew = false) {
 }
 function navigate(x: Tab, url: string) {
   x.home = false;
+  x.page = null;
   x.cert = null;
   x.typed = null;
   x.url = url;
@@ -336,9 +349,10 @@ function onTab(i: TabInfo) {
   const wasUrl = x.url;
   const wasZoom = x.zoom;
   const wasOwn = ownPage(x);
-  const { pinned, home, cert, perms, popups, typed } = x;
+  const { pinned, home, cert, perms, popups, typed, page } = x;
   // the new-tab page stays until the tab goes somewhere
-  Object.assign(x, i, { pinned, home: home && (i.url === "" || i.url === wasUrl), cert, perms, popups, typed });
+  Object.assign(x, i, { pinned, home: home && (i.url === "" || i.url === wasUrl), cert, perms, popups, typed, page: page && (i.url === "" || i.url === wasUrl) ? page : null });
+  record(x);
   // the zoom is kept by site: a new site gets its own; a change on the same site is remembered
   const host = hostOf(i.url);
   if (host && host !== was) {
@@ -358,6 +372,15 @@ function onTab(i: TabInfo) {
   if (ownPage(x) !== wasOwn) syncShown();
   if (!i.loading) saveSession();
 }
+/** a page that finished loading goes into the history (not a private tab's) */
+const recorded = new Map<number, string>();
+function record(x: Tab) {
+  if (x.loading || x.private || !x.url || x.page || x.cert) return;
+  const key = `${x.url}\n${x.title}`;
+  if (recorded.get(x.id) === key) return;
+  recorded.set(x.id, key);
+  void invoke("browser_history_add", { url: x.url, title: x.title }).catch(() => {});
+}
 function zooms(): Record<string, number> {
   try {
     return JSON.parse(localStorage.getItem(ZOOM_KEY) ?? "{}");
@@ -374,8 +397,8 @@ function saveSession() {
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
     // private tabs are never written down
-    const kept = tabs.filter((x) => !x.private && x.url && !x.home);
-    const json = JSON.stringify({ v: 1, active: kept.findIndex((x) => x.id === active), tabs: kept.map((x) => ({ url: x.url, title: x.title, pinned: x.pinned })) });
+    const kept = tabs.filter((x) => !x.private && (x.page || (x.url && !x.home)));
+    const json = JSON.stringify({ v: 1, active: kept.findIndex((x) => x.id === active), tabs: kept.map((x) => (x.page ? { url: pageUrl(x.page), title: "", pinned: x.pinned } : { url: x.url, title: x.title, pinned: x.pinned })) });
     void invoke("browser_session_save", { json }).catch(() => {});
   }, 600);
 }
@@ -387,18 +410,24 @@ async function restore() {
   } catch {
     s = {};
   }
-  const list = Array.isArray(s.tabs) ? s.tabs.filter((x) => x && typeof x.url === "string" && x.url) : [];
+  const p = B.prefs();
+  // the settings say what opens at start: the tabs as they were (pinned ones always), a new tab, or the home page
+  const list = (Array.isArray(s.tabs) ? s.tabs.filter((x) => x && typeof x.url === "string" && x.url) : []).filter((x) => p.startup === "restore" || x.pinned);
+  if (p.startup !== "restore") s.active = -1;
   let first: number | null = null;
   for (const [i, x] of list.entries()) {
-    const tab = await newTab(x.url, false, false, !!x.pinned);
+    const kind = pageOf(x.url);
+    const tab = await newTab(kind ? undefined : x.url, false, false, !!x.pinned);
     if (tab) {
       tab.title = x.title ?? "";
       tab.home = false;
+      tab.page = kind;
       // only the shown tab loads now; the others when first shown
       if (i === (s.active ?? 0)) first = tab.id;
     }
   }
-  if (!tabs.length) await newTab();
+  if (p.startup === "home" && p.home) await newTab(p.home);
+  else if (p.startup !== "restore" || !tabs.length) await newTab();
   else show(first ?? tabs[0].id);
 }
 
@@ -437,7 +466,7 @@ export function browserKey(e: KeyboardEvent) {
       return;
     }
   } else if (c && e.shiftKey && !e.altKey) {
-    const m: Record<string, string> = { n: "newPrivate", t: "reopen", Tab: "prevTab", b: "bookmarksBar", i: "devtools", r: "hardReload", "+": "zoomIn", "_": "zoomOut" };
+    const m: Record<string, string> = { n: "newPrivate", t: "reopen", Tab: "prevTab", b: "bookmarksBar", o: "bookmarks", i: "devtools", r: "hardReload", Delete: "clearData", "+": "zoomIn", "_": "zoomOut" };
     name = m[k.length === 1 ? k.toLowerCase() : k] ?? null;
   } else if (e.altKey && !c) {
     name = k === "ArrowLeft" && !typing ? "back" : k === "ArrowRight" && !typing ? "forward" : k.toLowerCase() === "d" ? "address" : null;
@@ -500,11 +529,16 @@ function doKey(name: string) {
       return full ? leaveFull() : enterFull("page");
     case "devtools":
       return x && !ownPage(x) && void invoke("browser_devtools", { id: x.id }).catch(() => {});
-    // the history, bookmarks and their bar come with the browser's data
     case "bookmark":
+      return x && !ownPage(x) && !x.private && bookmarkDialog(x.url, x.title);
     case "history":
+      return openPage("history", "new");
+    case "bookmarks":
+      return openPage("bookmarks", "new");
     case "bookmarksBar":
-      return;
+      return toggleBar();
+    case "clearData":
+      return clearData(pageCtx);
   }
   if (/^tab[1-8]$/.test(name)) tabAt(Number(name.slice(3)) - 1);
 }
@@ -738,10 +772,25 @@ function mainMenu(e: MouseEvent) {
     { label: tt("br.find"), shortcut: "Ctrl+F", disabled: !page, run: openFind },
     { label: tt("br.print"), shortcut: "Ctrl+P", disabled: !page, run: () => x && void invoke("browser_print", { id: x.id }).catch(() => {}) },
     { label: tt("br.pdf"), disabled: !page, run: () => x && void savePdf(x) },
-    { label: tt("br.dl.title"), shortcut: "Ctrl+J", run: openDownloads },
     { sep: true },
-    { label: tt("br.engine"), sub: () => ENGINES.map(([name, url]) => ({ label: name, checked: engine() === url, run: () => localStorage.setItem(ENGINE_KEY, url) })) },
+    { label: tt("br.page.history"), shortcut: "Ctrl+H", run: () => openPage("history", "new") },
+    { label: tt("br.dl.title"), shortcut: "Ctrl+J", run: openDownloads },
+    {
+      label: tt("br.page.bookmarks"),
+      sub: () => [
+        { label: B.byUrl(x?.url ?? "") ? tt("br.bm.edit") : tt("br.bm.add"), shortcut: "Ctrl+D", disabled: !page || !!x?.private, run: () => x && bookmarkDialog(x.url, x.title) },
+        { label: tt("br.bm.showBar"), shortcut: "Ctrl+Shift+B", checked: B.prefs().bar, run: toggleBar },
+        { label: tt("br.bm.manager"), shortcut: "Ctrl+Shift+O", run: () => openPage("bookmarks", "new") },
+        { sep: true },
+        ...bmMenu(B.barItems()),
+        ...(B.roots()[1].children!.length ? [{ label: tt("br.bm.other"), sub: () => bmMenu(B.roots()[1].children!) }] : []),
+      ],
+    },
+    { label: tt("br.clear.open"), shortcut: "Ctrl+Shift+Del", run: () => clearData(pageCtx) },
+    { sep: true },
+    { label: tt("br.engine"), sub: () => B.ENGINES.map(([name, url]) => ({ label: name, checked: engine() === url, run: () => B.setEngine(url) })) },
     { label: tt("br.devtools"), shortcut: "F12", disabled: !page, run: () => x && void invoke("browser_devtools", { id: x.id }).catch(() => {}) },
+    { label: tt("br.page.settings"), run: () => openPage("settings", "new") },
   ]);
 }
 
@@ -767,6 +816,11 @@ function siteMenu(e: MouseEvent) {
     { label: what, hint: host, disabled: true },
     { sep: true },
     {
+      label: tt("br.clearSite"),
+      disabled: x.secure === "file",
+      run: () => void invoke("browser_clear_site", { id: x.id }).then(() => toast(tt("br.siteCleared", { site: host })), (err) => toast(String(err), "error")),
+    },
+    {
       label: tt("br.forgetPerms"),
       disabled: x.secure === "file",
       run: () =>
@@ -787,6 +841,179 @@ function popupMenu(e: MouseEvent) {
     { sep: true },
     ...x.popups.map((u) => ({ label: u.length > 70 ? `${u.slice(0, 67)}…` : u, hint: u, run: () => void newTab(u, x.private) })),
   ]);
+}
+
+// ------------------------------------------------------------------ the browser's own pages, bookmarks
+
+const PAGE_ICON: Record<PageKind, IconName> = { history: "history", bookmarks: "star", settings: "settings" };
+
+/** what the own pages may do with the tabs */
+const pageCtx: PageCtx = {
+  open: (url, how) => {
+    const x = cur();
+    if (how === "here" && x) navigate(x, url);
+    else void newTab(url, x?.private ?? false, how === "new");
+  },
+  clearDownloads: () => {
+    clearDownloads();
+    renderDownloads();
+  },
+};
+
+/** History, Bookmarks or Settings: the tab that already shows it, or one of its own */
+function openPage(kind: PageKind, how: "here" | "new") {
+  const there = tabs.find((y) => y.page === kind && !y.private);
+  if (there) return show(there.id);
+  const x = cur();
+  const put = (t: Tab) => {
+    t.page = kind;
+    t.home = false;
+    t.cert = null;
+    t.typed = null;
+    show(t.id);
+  };
+  if (how === "here" && x && !x.private) put(x);
+  else void newTab(undefined, false, false).then((t) => t && put(t));
+}
+
+function toggleBar() {
+  B.setPrefs({ bar: !B.prefs().bar });
+  renderBar();
+}
+
+/** bookmarks as a menu: a folder opens beside its line */
+function bmMenu(list: B.BNode[]): MenuItem[] {
+  if (!list.length) return [{ label: tt("br.bm.emptyFolder"), disabled: true }];
+  return list.slice(0, 60).map((n) =>
+    n.url !== undefined
+      ? { label: (n.title || n.url).slice(0, 60), hint: hostOf(n.url), run: () => pageCtx.open(n.url!, "here") }
+      : { label: folderName(n), sub: () => [...bmMenu(n.children ?? []), ...(n.children?.length ? [{ sep: true }, { label: tt("br.bm.openAll"), run: () => B.all(n.children ?? []).slice(0, 30).forEach((b) => pageCtx.open(b.url!, "back")) }] : [])] },
+  );
+}
+
+/** the bookmarks bar: its bookmarks and folders, moved by dragging; those that do not fit under » */
+function renderBar() {
+  if (!barBm) return;
+  const on = B.prefs().bar;
+  barBm.hidden = !on;
+  sendBounds();
+  if (!on) return barBm.replaceChildren();
+  const items = B.barItems();
+  let drag: string | null = null;
+  const els = items.map((n, i) => {
+    const el = h(
+      "button",
+      {
+        class: `br-bm${n.url === undefined ? " folder" : ""}`,
+        title: n.url ? `${n.title}\n${n.url}` : folderName(n),
+        draggable: "true",
+        onclick: (e: MouseEvent) => {
+          if (n.url !== undefined) return pageCtx.open(n.url, e.ctrlKey || e.metaKey ? "back" : e.shiftKey ? "new" : "here");
+          const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+          showMenu(r.left, r.bottom + 2, bmMenu(n.children ?? []));
+        },
+        onauxclick: (e: MouseEvent) => e.button === 1 && n.url !== undefined && pageCtx.open(n.url, "back"),
+        oncontextmenu: (e: MouseEvent) => (e.preventDefault(), e.stopPropagation(), nodeMenu(n, e.clientX, e.clientY, pageCtx)),
+        ondragstart: (e: DragEvent) => {
+          drag = n.id;
+          e.dataTransfer?.setData("text/plain", n.url ?? n.title);
+        },
+        ondragover: (e: DragEvent) => {
+          if (!drag || drag === n.id) return;
+          e.preventDefault();
+          el.classList.add("drop");
+        },
+        ondragleave: () => el.classList.remove("drop"),
+        ondrop: (e: DragEvent) => {
+          e.preventDefault();
+          el.classList.remove("drop");
+          if (!drag) return;
+          // onto a folder: into it; onto a bookmark: before it
+          if (n.url === undefined && drag !== n.id) B.move(drag, n.id, Number.MAX_SAFE_INTEGER);
+          else B.move(drag, B.BAR, i);
+          drag = null;
+        },
+      },
+      n.url === undefined ? icon("folder", 13) : h("span", { class: "br-bm-l" }, (hostOf(n.url).replace(/^www\./, "")[0] ?? "?").toUpperCase()),
+      h("span", {}, n.url === undefined ? folderName(n) : n.title || hostOf(n.url)),
+    );
+    return el;
+  });
+  const more = h("button", { class: "br-bm more", title: tt("br.bm.more"), hidden: true }, "»") as HTMLButtonElement;
+  barBm.replaceChildren(...(els.length ? els : [h("span", { class: "br-bm-empty" }, tt("br.bm.barEmpty"))]), more);
+  // the ones past the edge go to the » menu (once the bar is on screen)
+  requestAnimationFrame(() => {
+    if (!barBm.offsetWidth) return;
+    const edge = barBm.getBoundingClientRect().right - 32;
+    const over = els.map((e, i) => [e, i] as const).filter(([e]) => e.getBoundingClientRect().right > edge);
+    for (const [e] of over) e.hidden = true;
+    more.hidden = !over.length;
+    more.onclick = () => {
+      const r = more.getBoundingClientRect();
+      showMenu(r.right - 240, r.bottom + 2, bmMenu(over.map(([, i]) => items[i])));
+    };
+  });
+}
+
+/** a long press or right click on Back or Forward: where it goes */
+async function navMenu(btn: HTMLElement, dir: -1 | 1) {
+  const x = cur();
+  if (!x || ownPage(x)) return;
+  let hist: { current: number; entries: { id: number; url: string; title: string }[] };
+  try {
+    hist = await invoke("browser_nav_history", { id: x.id });
+  } catch {
+    return;
+  }
+  const list = dir < 0 ? hist.entries.slice(0, hist.current).reverse() : hist.entries.slice(hist.current + 1);
+  if (!list.length) return;
+  const r = btn.getBoundingClientRect();
+  showMenu(r.left, r.bottom + 2, [
+    ...list.slice(0, 15).map((e) => ({ label: (e.title || e.url).slice(0, 70), hint: hostOf(e.url), run: () => void invoke("browser_nav_go", { id: x.id, entry: e.id }).catch(() => {}) })),
+    { sep: true },
+    { label: tt("br.page.history"), shortcut: "Ctrl+H", run: () => openPage("history", "new") },
+  ]);
+}
+/** a button that also opens `menu` when held or right-clicked; `click` only for a plain press */
+function holdMenu(btn: HTMLButtonElement, menu: () => void) {
+  let timer = 0;
+  let held = false;
+  btn.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    held = false;
+    timer = window.setTimeout(() => ((held = true), menu()), 450);
+  });
+  const stop = () => clearTimeout(timer);
+  btn.addEventListener("pointerup", stop);
+  btn.addEventListener("pointerleave", stop);
+  btn.addEventListener("contextmenu", (e) => (e.preventDefault(), stop(), menu()));
+  // the click after a hold is not a press
+  btn.addEventListener(
+    "click",
+    (e) => {
+      if (held) {
+        held = false;
+        e.stopImmediatePropagation();
+      }
+    },
+    true,
+  );
+}
+
+// hidden tabs fall asleep after five minutes (not pinned ones, ones playing sound or using the camera or microphone)
+const SLEEP_AFTER = 5 * 60e3;
+function sleepTick() {
+  if (!B.prefs().sleep) return;
+  const now = Date.now();
+  for (const x of tabs) {
+    if (shown && x.id === active) {
+      hiddenAt.delete(x.id);
+      continue;
+    }
+    const since = hiddenAt.get(x.id);
+    if (since === undefined) hiddenAt.set(x.id, now);
+    else if (now - since > SLEEP_AFTER && !x.pinned && !x.audible && !x.media && !x.asleep && x.url && !x.page) void invoke("browser_sleep", { id: x.id }).catch(() => {});
+  }
 }
 
 // ------------------------------------------------------------------ drawing
@@ -827,15 +1054,21 @@ function startDrag(id: number, x0: number) {
   window.addEventListener("pointercancel", up);
 }
 function tabEl(x: Tab): HTMLElement {
-  const fav = x.loading ? h("span", { class: "br-spin" }) : x.favicon ? h("img", { class: "br-fav", src: x.favicon, alt: "", draggable: false }) : icon(x.private ? "eyeOff" : "globe", 14);
-  const title = x.home || !x.url ? (x.private ? tt("br.private") : tt("br.newTab")) : x.title || x.url;
+  const fav = x.page
+    ? icon(PAGE_ICON[x.page], 14)
+    : x.loading
+      ? h("span", { class: "br-spin" })
+      : x.favicon
+        ? h("img", { class: "br-fav", src: x.favicon, alt: "", draggable: false })
+        : icon(x.private ? "eyeOff" : "globe", 14);
+  const title = x.page ? pageTitle(x.page) : x.home || !x.url ? (x.private ? tt("br.private") : tt("br.newTab")) : x.title || x.url;
   const el = h(
     "div",
     {
-      class: `br-tab${x.id === active ? " on" : ""}${x.pinned ? " pinned" : ""}${x.private ? " private" : ""}`,
+      class: `br-tab${x.id === active ? " on" : ""}${x.pinned ? " pinned" : ""}${x.private ? " private" : ""}${x.asleep ? " asleep" : ""}`,
       role: "tab",
       "aria-selected": x.id === active,
-      title: x.url ? `${title}\n${x.url}` : title,
+      title: x.asleep ? `${title}\n${tt("br.asleep")}` : x.url && !x.page ? `${title}\n${x.url}` : title,
       onauxclick: (e: MouseEvent) => {
         if (e.button === 1) closeTab(x.id);
       },
@@ -877,7 +1110,11 @@ function render() {
   siteBtn.className = `br-site s-${sec}`;
   siteBtn.replaceChildren(icon(sec === "secure" ? "lock" : sec === "file" ? "fileText" : sec === "warned" ? "warn" : "unlock", 13));
   siteBtn.title = sec === "secure" ? tt("br.secure") : sec === "warned" ? tt("br.warned") : sec === "file" ? tt("br.file") : tt("br.insecure");
-  if (document.activeElement !== addrEl) addrEl.value = x ? (x.typed ?? (ownPage(x) && !x.cert ? "" : x.cert ? x.cert.url : x.url)) : "";
+  if (document.activeElement !== addrEl) addrEl.value = x ? (x.typed ?? (x.page ? pageUrl(x.page) : ownPage(x) && !x.cert ? "" : x.cert ? x.cert.url : x.url)) : "";
+  const marked = !!x && !ownPage(x) && !!B.byUrl(x.url);
+  starBtn.hidden = !x || ownPage(x) || x.private;
+  starBtn.classList.toggle("on", marked);
+  starBtn.title = `${marked ? tt("br.bm.edit") : tt("br.bm.add")} (Ctrl+D)`;
   const z = Math.round((x?.zoom ?? 1) * 100);
   zoomBtn.hidden = !x || ownPage(x) || z === 100;
   zoomBtn.textContent = `${z}%`;
@@ -918,11 +1155,19 @@ function renderOwn(x: Tab | null) {
   const own = ownPage(x);
   ownEl.hidden = !own;
   pageEl.classList.toggle("own", own);
+  ownEl.classList.toggle("doc", !!x?.page && !x.cert);
   if (!own) return ownEl.replaceChildren();
+  if (x?.page && !x.cert) {
+    if (ownEl.getAttribute("data-page") === `${x.id}:${x.page}`) return;
+    ownEl.setAttribute("data-page", `${x.id}:${x.page}`);
+    return renderPage(x.page, ownEl, pageCtx);
+  }
+  ownEl.removeAttribute("data-page");
   if (x?.cert) {
     const c = x.cert;
     const more = h("div", { class: "br-cert-more", hidden: true }, h("p", {}, tt("br.certCode", { code: `0x${(c.error >>> 0).toString(16)} (${c.error})` })), h("button", { class: "btn btn-sm br-cert-go", onclick: () => ((x.cert = null), void invoke("browser_cert", { id: x.id, proceed: true }).catch(() => {}), render(), syncShown()) }, tt("br.certAnyway", { host: c.host })));
     const back = h("button", { class: "btn primary", onclick: () => ((x.cert = null), void invoke("browser_cert", { id: x.id, proceed: false }).catch(() => {}), (x.home = !x.url || x.url === c.url), render(), syncShown()) }, tt("br.certBack"));
+    ownEl.removeAttribute("data-page");
     ownEl.replaceChildren(
       h(
         "div",
@@ -943,13 +1188,67 @@ function renderOwn(x: Tab | null) {
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") void go(input.value, e.altKey);
   });
+  const tilesEl = h("div", { class: "br-tiles" });
   ownEl.replaceChildren(
     h(
       "div",
       { class: "br-nt", "data-private": String(!!x?.private) },
       icon(x?.private ? "eyeOff" : "globe", 44),
       h("div", { class: "br-nt-box" }, icon("search", 16), input),
+      x?.private ? null : tilesEl,
       h("div", { class: "br-nt-hint" }, x?.private ? tt("br.ntPrivate") : tt("br.ntHint")),
+    ),
+  );
+  if (!x?.private) void fillTiles(tilesEl);
+}
+
+/** the new-tab page's sites: the ones kept there first, then the most visited (one page each) */
+async function fillTiles(el: HTMLElement) {
+  if (!isTauri()) return;
+  let top: { url: string; title: string }[] = [];
+  try {
+    top = await invoke("browser_top_sites", { limit: 16 });
+  } catch {}
+  const t = B.tiles();
+  const hidden = new Set(t.hidden);
+  const pinned = new Set(t.pinned.map((p) => hostOf(p.url)));
+  const list = [...t.pinned.map((p) => ({ ...p, pin: true })), ...top.filter((s) => !hidden.has(hostOf(s.url)) && !pinned.has(hostOf(s.url))).map((s) => ({ ...s, pin: false }))].slice(0, 8);
+  el.replaceChildren(
+    ...list.map((s) =>
+      h(
+        "div",
+        {
+          class: `br-tile${s.pin ? " pin" : ""}`,
+          title: s.url,
+          onclick: (e: MouseEvent) => {
+            if ((e.target as HTMLElement).closest("button")) return;
+            const x = cur();
+            if (e.ctrlKey || e.button === 1) void newTab(s.url, false, false);
+            else if (x) navigate(x, s.url);
+          },
+          onauxclick: (e: MouseEvent) => e.button === 1 && void newTab(s.url, false, false),
+        },
+        h("span", { class: "br-tile-l" }, (hostOf(s.url).replace(/^www\./, "")[0] ?? "?").toUpperCase()),
+        h("span", { class: "br-tile-t" }, s.title || hostOf(s.url)),
+        h(
+          "span",
+          { class: "br-tile-b" },
+          iconButton(s.pin ? "pinOff" : "pin", s.pin ? tt("br.tile.unpin") : tt("br.tile.pin"), () => {
+            const now = B.tiles();
+            if (s.pin) now.pinned = now.pinned.filter((p) => hostOf(p.url) !== hostOf(s.url));
+            else now.pinned = [...now.pinned, { url: s.url, title: s.title }].slice(0, 8);
+            B.setTiles(now);
+            void fillTiles(el);
+          }),
+          iconButton("x", tt("br.tile.remove"), () => {
+            const now = B.tiles();
+            now.pinned = now.pinned.filter((p) => hostOf(p.url) !== hostOf(s.url));
+            now.hidden = [...new Set([...now.hidden, hostOf(s.url)])].slice(-200);
+            B.setTiles(now);
+            void fillTiles(el);
+          }),
+        ),
+      ),
     ),
   );
 }
@@ -963,6 +1262,8 @@ export function buildBrowser(): HTMLElement {
   });
   backBtn = iconButton("left", tt("br.back"), goBack);
   fwdBtn = iconButton("right", tt("br.forward"), () => doKey("forward"));
+  holdMenu(backBtn, () => void navMenu(backBtn, -1));
+  holdMenu(fwdBtn, () => void navMenu(fwdBtn, 1));
   reloadBtn = iconButton("refresh", tt("br.reload"), (e) => {
     const x = cur();
     if (!x) return;
@@ -972,7 +1273,10 @@ export function buildBrowser(): HTMLElement {
   const homeBtn = iconButton("home", tt("br.home"), () => {
     const x = cur();
     if (!x) return;
+    const home = B.prefs().home;
+    if (home && !x.private) return navigate(x, home);
     x.home = true;
+    x.page = null;
     x.cert = null;
     render();
     syncShown();
@@ -1000,7 +1304,8 @@ export function buildBrowser(): HTMLElement {
   addrEl.addEventListener("blur", () => render());
   zoomBtn = h("button", { class: "br-zoom", hidden: true, onclick: () => cur() && zoom(cur()!, 0) }) as HTMLButtonElement;
   popupBtn = h("button", { class: "br-popup", hidden: true, onclick: popupMenu }, icon("ban", 14)) as HTMLButtonElement;
-  const addr = h("div", { class: "br-addrbox" }, siteBtn, addrEl, zoomBtn, popupBtn);
+  starBtn = h("button", { class: "br-star", hidden: true, onclick: () => doKey("bookmark") }, icon("star", 14)) as HTMLButtonElement;
+  const addr = h("div", { class: "br-addrbox" }, siteBtn, addrEl, zoomBtn, popupBtn, starBtn);
   dlBtn = iconButton("download", tt("br.downloads"), toggleDownloads, "br-dlbtn");
   dlBtn.hidden = true;
   barEl = h("div", { class: "br-bar" }, backBtn, fwdBtn, reloadBtn, homeBtn, addr, dlBtn, iconButton("more", tt("br.menu"), mainMenu));
@@ -1025,11 +1330,50 @@ export function buildBrowser(): HTMLElement {
   ownEl = h("div", { class: "br-own", hidden: true });
   picEl = h("img", { class: "br-pic", alt: "", hidden: true, draggable: false }) as HTMLImageElement;
   pageEl = h("div", { class: "br-page" }, picEl, ownEl);
-  root = h("section", { class: "br", hidden: true, "aria-label": tt("ws.browser") }, stripEl, barEl, permEl, findEl, pageEl);
+  barBm = h("div", { class: "br-bmbar", hidden: true });
+  barBm.addEventListener("contextmenu", (e) => {
+    if (e.target !== barBm && !(e.target as HTMLElement).classList.contains("br-bm-empty")) return;
+    e.preventDefault();
+    const x = cur();
+    showMenu(e.clientX, e.clientY, [
+      { label: tt("br.bm.addPage"), disabled: !x || ownPage(x) || x.private, run: () => x && bookmarkDialog(x.url, x.title) },
+      { label: tt("br.bm.newFolder"), run: () => void newFolder(B.BAR) },
+      { sep: true },
+      { label: tt("br.bm.showBar"), shortcut: "Ctrl+Shift+B", checked: true, run: toggleBar },
+      { label: tt("br.bm.manager"), shortcut: "Ctrl+Shift+O", run: () => openPage("bookmarks", "new") },
+    ]);
+  });
+  root = h("section", { class: "br", hidden: true, "aria-label": tt("ws.browser") }, stripEl, barEl, barBm, permEl, findEl, pageEl);
+  attachOmni({
+    input: addrEl,
+    anchor: addr,
+    host: root,
+    tabs: () => tabs.filter((y) => !y.page && !y.home),
+    current: () => cur(),
+    go: (text, inNew) => void go(text, inNew),
+    open: (url, inNew) => pageCtx.open(url, inNew ? "new" : "here"),
+    switchTo: (id) => show(id),
+  });
+  B.onBookmarks(() => {
+    renderBar();
+    render();
+  });
+  window.addEventListener("nv-browser-bar", renderBar);
+  let barW = 0;
+  new ResizeObserver(() => {
+    // the bar is laid out again when its width changes (not when it is drawn)
+    if (Math.abs(barBm.offsetWidth - barW) < 1) return;
+    barW = barBm.offsetWidth;
+    if (barW) renderBar();
+  }).observe(barBm);
   new ResizeObserver(sendBounds).observe(pageEl);
   window.addEventListener("resize", sendBounds);
   matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener?.("change", sendBounds);
   if (isTauri()) {
+    B.sendOptions();
+    void B.loadBookmarks();
+    renderBar();
+    setInterval(sleepTick, 30e3);
     void listenAll().then(restore);
   } else {
     pageEl.append(h("div", { class: "br-nt" }, h("div", { class: "br-nt-hint" }, tt("br.desktopOnly"))));
