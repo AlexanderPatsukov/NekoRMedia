@@ -70,6 +70,11 @@ const music = async () => {
   await m.ready();
   return m;
 };
+/** the Converter's queue; its tab is made (not shown) so that the person sees the rows if they look */
+const convert = async () => {
+  document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "convert" }));
+  return import("../convert/jobs");
+};
 const strs = (a: Json, k: string) => (Array.isArray(a[k]) ? (a[k] as unknown[]).filter((x): x is string => typeof x === "string") : undefined);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** after a click, a key or a typed word: a frame for the page to answer */
@@ -835,11 +840,76 @@ export const TOOLS: Tool[] = [
       return (await music()).web({ action: need(optStr(a, "action"), "action"), query: optStr(a, "query"), site: optStr(a, "site") as "youtube" | "soundcloud" | undefined, n: optNum(a, "n"), playlist: optStr(a, "playlist") });
     },
   },
+  // ---------------------------------------------------------------- the Converter (works without coming to the front)
+  {
+    name: "convert_formats",
+    title: "What files can become",
+    description:
+      "For files and folders (every supported file inside): what each is (video, audio, image, anim, doc, book, csv, deck), its length, size and picture size, the formats it can be converted to, and whether it can be compressed to a size. Files already in the Converter's list also show how their conversion went (state, outputs, error).",
+    inputSchema: obj({ paths: { type: "array", items: { type: "string" }, description: "full paths of files or folders" } }, ["paths"]),
+    read: true,
+    async run(a) {
+      const paths = need(strs(a, "paths"), "paths");
+      const J = await convert();
+      const listed = new Map((await J.rowsFor(paths)).map((r) => [r.path.toLowerCase(), r]));
+      return (await J.inspect(paths)).map((r) => {
+        const job = listed.get(r.path.toLowerCase());
+        return {
+          path: r.path,
+          kind: r.facts?.kind ?? null,
+          error: r.facts ? undefined : r.error,
+          durationSec: r.dur > 0 ? r3(r.dur) : undefined,
+          sizeBytes: r.size || undefined,
+          picture: r.w && r.h ? `${r.w}x${r.h}` : undefined,
+          to: J.targets(r),
+          compress: J.canCompress(r),
+          inConverter: job ? J.report(job) : undefined,
+        };
+      });
+    },
+  },
+  {
+    name: "convert_run",
+    title: "Convert files",
+    description:
+      "Converts files (or every supported file in folders) with the Converter and waits for the result (up to wait seconds, 240 by default; longer ones go on in the app). Either format (one of what convert_formats lists: mp4, webm, mkv, mov, gif, webp, mp3, m4a, ogg, opus, flac, wav, png, jpg, avif, heic, bmp, tiff, ico, pdf, html, txt, csv, xlsx), or action: compress (a video to an MP4 of at most mb megabytes), audio (the sound as format, mp3 by default), gif (a part of a video from start to end seconds; fps 15 and width 480 by default; format webp for an animated WebP). Files are written next to the originals (or into folder) as new files: name (compressed).mp4, name.mp3; nothing is ever overwritten.",
+    inputSchema: obj(
+      {
+        paths: { type: "array", items: { type: "string" }, description: "full paths of files or folders" },
+        format: str("the format to make"),
+        action: str("compress, audio or gif", { enum: ["compress", "audio", "gif"] }),
+        mb: num("for compress: the most megabytes the file may have"),
+        start: num("for gif: where the part starts, in seconds"),
+        end: num("for gif: where it ends, in seconds"),
+        fps: num("for gif: frames a second (15)"),
+        width: int("for gif: width in pixels (480)"),
+        folder: str("a folder to write into instead of next to the originals"),
+        wait: num("seconds to wait for the result (240; at most 600)"),
+      },
+      ["paths"],
+    ),
+    async run(a) {
+      const paths = need(strs(a, "paths"), "paths");
+      if (!optStr(a, "format") && !optStr(a, "action")) throw new Error("give a format or an action");
+      const J = await convert();
+      return J.runPaths(paths, {
+        format: optStr(a, "format"),
+        action: optStr(a, "action") as "compress" | "audio" | "gif" | undefined,
+        mb: optNum(a, "mb"),
+        start: optNum(a, "start"),
+        end: optNum(a, "end"),
+        fps: optNum(a, "fps"),
+        width: optNum(a, "width"),
+        dir: optStr(a, "folder"),
+        wait: optNum(a, "wait"),
+      });
+    },
+  },
 ];
 
 /** what the server tells the client the app is and how to work it */
-export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, and office programs for documents, spreadsheets and presentations.
-Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
+export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, a file converter, and office programs for documents, spreadsheets and presentations.
+Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen; convert_formats and convert_run turn files into other formats (video, sound, GIF, pictures, PDF) without bringing the window forward. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
 The person is working in the app too: keep to what they asked. Some steps (overwriting a file, deleting, quitting, going live) ask them in the app first; if they say no, do not try another way.`;
 
 /** the list the server hands to clients */

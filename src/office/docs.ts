@@ -3,7 +3,7 @@
 // a whole document in one click. The page is an editable A4 sheet; what the browser's editing does is kept to plain
 // HTML that docx.ts turns into WordprocessingML.
 import { closeMenu, dialog, h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
-import { A4, LINE, mm, readDocx, textToHtml, toMm, toPt, writeDocx, type HNode, type PageSetup } from "./docx";
+import { A4, LINE, mm, readDocx, textToHtml, toMm, toPt, writeDocx, type DocxDoc, type HNode, type PageSetup } from "./docx";
 import { isCfb } from "./cfb";
 import { readDoc } from "./doc";
 import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, savePdf, type Opened } from "./files";
@@ -1060,16 +1060,21 @@ async function saveAs(): Promise<boolean> {
 }
 /** the printout and the PDF: the page's own margins, numbers from page 2 */
 function printout() {
-  const p = doc.page;
-  const body = pageEl.innerHTML;
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${(fileName || tt("dx.untitled")).replace(/</g, "&lt;")}</title><style>
+  return pagesHtml(pageEl.innerHTML, doc, fileName || tt("dx.untitled"));
+}
+/** a document's body as pages to print or to save as PDF, with its page size, margins, font and page numbers */
+function pagesHtml(body: string, d: Pick<DocxDoc, "page" | "font" | "size" | "pageNumbers">, title: string) {
+  const p = d.page;
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title.replace(/</g, "&lt;")}</title><style>
 @page { size: ${toMm(p.w).toFixed(1)}mm ${toMm(p.h).toFixed(1)}mm; margin: ${pt(p.top)} ${pt(p.right)} ${pt(p.bottom)} ${pt(p.left)};
-  ${doc.pageNumbers ? `@top-center { content: counter(page); font: 12pt '${doc.font}', 'Times New Roman', serif; }` : ""} }
+  ${d.pageNumbers ? `@top-center { content: counter(page); font: 12pt '${d.font}', 'Times New Roman', serif; }` : ""} }
 @page :first { @top-center { content: none; } }
-body { margin: 0; font: ${pt(doc.size)} '${doc.font}', 'Times New Roman', serif; }
+body { margin: 0; font: ${pt(d.size)} '${d.font}', 'Times New Roman', serif; }
 ${PAGE_CSS}
 </style></head><body>${body}</body></html>`;
 }
+/** For the Converter: an opened .docx or .doc as the same pages the editor prints, without opening it in the editor. */
+export const docPrintout = (d: DocxDoc, title: string) => pagesHtml(d.html, d, title);
 const print = () => printHtml(printout());
 async function pdf() {
   try {

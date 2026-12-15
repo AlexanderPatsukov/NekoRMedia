@@ -2410,7 +2410,6 @@ async function saveAs(): Promise<boolean> {
   }
 }
 
-/** the used part of the sheet as a page to print (or to save as PDF from the print dialog) */
 /** the printout and the PDF: the selection if it is more than one cell, else the whole sheet; null if empty */
 function printout(): string | null {
   if (editing) commitEdit(null);
@@ -2425,7 +2424,11 @@ function printout(): string | null {
     toast(tt("sh.nothingToPrint"));
     return null;
   }
-  const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  return sheetsHtml([sheetPage(si, part, whole, !!s.landscape)], !!s.landscape, fileName || tt("sh.untitled"));
+}
+/** one sheet's cells (and its charts when it prints whole) as a table that fits the page's width */
+function sheetPage(si: number, part: { r0: number; c0: number; r1: number; c1: number }, whole: boolean, landscape: boolean): string {
+  const s = book.sheets[si];
   cfAt = cfPrepare(book, si);
   const bcss = (b?: Border) => (b ? `${b.style === "medium" ? 2 : b.style === "thick" ? 3 : b.style === "double" ? 3 : 1}px ${b.style === "double" ? "double" : b.style === "dashed" ? "dashed" : b.style === "dotted" || b.style === "hair" ? "dotted" : "solid"} ${b.color ?? "#000"}` : "");
   let width = 0;
@@ -2471,18 +2474,49 @@ function printout(): string | null {
     }
     rows += "</tr>";
   }
-  const pageW = s.landscape ? 277 : 190; // mm inside the margins
+  const pageW = landscape ? 277 : 190; // mm inside the margins
   const pagePx = (pageW / 25.4) * 96;
   const scale = width > pagePx ? pagePx / width : 1;
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(fileName || tt("sh.untitled"))}</title><style>
-@page { size: A4 ${s.landscape ? "landscape" : "portrait"}; margin: 10mm; }
+  return `<table style="width:${width}px;zoom:${scale}">${cols.join("")}${rows}</table>${whole && s.charts?.length ? `<div class="charts" style="zoom:${scale}">${s.charts.map((ch) => chartSvg(ch, chartData(book, si, ch, cellText), ch.w, ch.h)).join("")}</div>` : ""}`;
+}
+const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+/** pages of sheets, each starting on a page of its own */
+function sheetsHtml(pages: string[], landscape: boolean, title: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>
+@page { size: A4 ${landscape ? "landscape" : "portrait"}; margin: 10mm; }
 body { margin: 0; font: ${book.defaultSize}pt '${book.defaultFont}', Calibri, Arial, sans-serif; }
-table { border-collapse: collapse; table-layout: fixed; width: ${width}px; zoom: ${scale}; }
+table { border-collapse: collapse; table-layout: fixed; }
 td { padding: 1px 3px; overflow: hidden; }
-.charts { margin-top: 12px; zoom: ${scale}; }
+section + section { break-before: page; }
+.charts { margin-top: 12px; }
 .charts svg { display: block; margin: 0 0 12px; break-inside: avoid; border: 1px solid #d0d3d8; }
 * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-</style></head><body><table>${cols.join("")}${rows}</table>${whole && s.charts?.length ? `<div class="charts">${s.charts.map((ch) => chartSvg(ch, chartData(book, si, ch, cellText), ch.w, ch.h)).join("")}</div>` : ""}</body></html>`;
+</style></head><body>${pages.map((p) => `<section>${p}</section>`).join("")}</body></html>`;
+}
+/**
+ * For the Converter: every sheet of a workbook that has something in it, as one printout in the first one's page
+ * orientation (null: all empty). The open workbook is put aside for the moment it takes and put back.
+ */
+export function bookPrintout(b: Book, title: string): { html: string; landscape: boolean } | null {
+  const keep = { book, editing, active: b.active, cfAt };
+  book = b;
+  editing = null;
+  b.lang = "uk";
+  try {
+    const used = b.sheets.map((_, si) => si).filter((si) => b.extent(si).rows > 0 && b.extent(si).cols > 0);
+    if (!used.length) return null;
+    const landscape = !!b.sheets[used[0]].landscape;
+    const pages = used.map((si) => {
+      const e = b.extent(si);
+      return sheetPage(si, { r0: 0, c0: 0, r1: e.rows - 1, c1: e.cols - 1 }, true, landscape);
+    });
+    return { html: sheetsHtml(pages, landscape, title), landscape };
+  } finally {
+    b.active = keep.active;
+    book = keep.book;
+    editing = keep.editing;
+    cfAt = keep.cfAt;
+  }
 }
 function print() {
   const html = printout();
