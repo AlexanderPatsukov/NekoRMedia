@@ -4,7 +4,8 @@
 //! Everything the tab downloads lives in one folder, `<exe folder>\voice` (or the app's data folder when the exe's
 //! folder can't be written, or a folder the user chose): `engine\` (uv, Python, the venv, Applio, base models and
 //! every cache the tools would otherwise put on C:), `voices\<name>\` and `tmp\`. The engine listens on 127.0.0.1 at a
-//! random port with a random token and ends with the app (its stdin is our pipe, and Exit stops it too).
+//! random port with a random token and ends with the app (it watches our process on Windows, its stdin pipe
+//! elsewhere, and Exit stops it too).
 use crate::{ffmpeg, files, media};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -905,6 +906,8 @@ pub(crate) fn spawn_script(py: &Path, script: &Path, cwd: &Path, log: &Path, env
     let tok = token();
     let mut c = Command::new(py);
     c.arg("-u").arg(script).args(["--port", "0", "--token", &tok]).current_dir(cwd);
+    // on Windows the engine watches our process rather than its stdin (see watch_parent in nv_voice.py)
+    c.env("NV_PARENT_PID", std::process::id().to_string());
     env(&mut c);
     hidden(&mut c);
     let lf = std::fs::File::create(log).map_err(err)?;
