@@ -25,6 +25,8 @@ use tauri::Manager;
 #[cfg(windows)]
 #[path = "win.rs"]
 pub mod cmd;
+/// History and bookmarks on disk.
+pub mod data;
 
 // ------------------------------------------------------------ where the browser keeps its things
 
@@ -198,6 +200,8 @@ pub fn key_action(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(&'stat
         (0x48, true, false, false) => "history",
         (0x4A, true, false, false) => "downloads",
         (0x42, true, true, false) => "bookmarksBar",
+        (0x4F, true, true, false) => "bookmarks",        // Ctrl+Shift+O
+        (0x2E, true, true, false) => "clearData",        // Ctrl+Shift+Delete
         (0x50, true, false, false) => "print",
         (0xBB | 0x6B, true, _, false) => "zoomIn",
         (0xBD | 0x6D, true, _, false) => "zoomOut",
@@ -276,6 +280,10 @@ pub struct TabInfo {
     pub fullscreen: bool,
     /// made by a page (window.open), so the page adds it after its opener
     pub opener: Option<u32>,
+    /// the page was given the camera or the microphone
+    pub media: bool,
+    /// asleep while out of sight
+    pub asleep: bool,
 }
 
 /// One download (`browser://download`).
@@ -329,6 +337,31 @@ pub fn browser_permission_forget(app: AppHandle, url: String, kind: String) {
     perm_set(&app, &origin_of(&url), &kind, None);
 }
 
+/// One remembered answer, for the settings page.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct PermEntry {
+    pub origin: String,
+    pub kind: String,
+    pub allow: bool,
+}
+
+/// Everything answered "remember", by site.
+#[tauri::command]
+pub fn browser_permissions_list(app: AppHandle) -> Vec<PermEntry> {
+    let mut g = PERMS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(|| std::fs::read(perms_file(&app)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    perm_entries(m)
+}
+
+fn perm_entries(m: &HashMap<String, bool>) -> Vec<PermEntry> {
+    let mut out: Vec<PermEntry> = m
+        .iter()
+        .filter_map(|(k, &allow)| k.rsplit_once('|').map(|(o, kind)| PermEntry { origin: o.to_string(), kind: kind.to_string(), allow }))
+        .collect();
+    out.sort_by(|a, b| a.origin.cmp(&b.origin).then(a.kind.cmp(&b.kind)));
+    out
+}
+
 #[cfg(not(windows))]
 pub mod cmd {
     use super::*;
@@ -362,6 +395,18 @@ pub mod cmd {
         browser_permission(req: u32, allow: bool, remember: bool);
         browser_cert(id: u32, proceed: bool);
         browser_download(id: u32, act: String);
+        browser_options(passwords: bool, autofill: bool, dir: String, ask: bool);
+        browser_clear_site(id: u32);
+        browser_sleep(id: u32);
+        browser_nav_go(id: u32, entry: i64);
+    }
+    #[tauri::command]
+    pub async fn browser_clear_data(_kinds: Vec<String>, _since: i64) -> Result<(), String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn browser_nav_history(_id: u32) -> Result<serde_json::Value, String> {
+        Err(NO.into())
     }
     #[tauri::command]
     pub async fn browser_capture(_id: u32) -> Result<String, String> {
@@ -459,10 +504,22 @@ mod tests {
         assert_eq!(key_action(0x1B, false, false, false), Some(("escape", false)));
         assert_eq!(key_action(0xBB, true, true, false), Some(("zoomIn", true)));
         assert_eq!(key_action(0x49, true, true, false), Some(("devtools", true)));
+        assert_eq!(key_action(0x4F, true, true, false), Some(("bookmarks", true)));
+        assert_eq!(key_action(0x48, true, false, false), Some(("history", true)));
         // typing stays with the page
         assert_eq!(key_action(0x54, false, false, false), None);
         assert_eq!(key_action(0x43, true, false, false), None);
         assert_eq!(key_action(0x56, true, false, false), None);
+    }
+
+    #[test]
+    fn remembered_answers_are_listed_by_site() {
+        let m: HashMap<String, bool> = [("https://b.com|camera".into(), true), ("https://a.com|mic".into(), false), ("https://a.com|camera".into(), true)].into();
+        let l = perm_entries(&m);
+        assert_eq!(
+            l.iter().map(|e| (e.origin.as_str(), e.kind.as_str(), e.allow)).collect::<Vec<_>>(),
+            vec![("https://a.com", "camera", true), ("https://a.com", "mic", false), ("https://b.com", "camera", true)]
+        );
     }
 
     #[test]

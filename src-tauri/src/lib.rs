@@ -1064,6 +1064,24 @@ pub fn run() {
             browser::browser_session_load,
             browser::browser_session_save,
             browser::browser_permission_forget,
+            browser::browser_permissions_list,
+            browser::data::browser_history_add,
+            browser::data::browser_history_list,
+            browser::data::browser_history_suggest,
+            browser::data::browser_top_sites,
+            browser::data::browser_history_delete,
+            browser::data::browser_history_clear,
+            browser::data::browser_bookmarks_load,
+            browser::data::browser_bookmarks_save,
+            browser::data::browser_bookmarks_sources,
+            browser::data::browser_bookmarks_import,
+            browser::data::browser_bookmarks_export,
+            browser::cmd::browser_options,
+            browser::cmd::browser_clear_data,
+            browser::cmd::browser_clear_site,
+            browser::cmd::browser_sleep,
+            browser::cmd::browser_nav_history,
+            browser::cmd::browser_nav_go,
             browser::cmd::browser_new_tab,
             browser::cmd::browser_close_tab,
             browser::cmd::browser_show,
@@ -1106,6 +1124,7 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 browser::shutdown();
+                browser::data::save_history(app);
                 grab::cancel_all();
                 convert::cancel_all();
                 voice_live::halt();

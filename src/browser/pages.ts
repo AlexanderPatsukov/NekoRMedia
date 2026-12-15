@@ -1,0 +1,589 @@
+// The browser's own pages, drawn here in a tab's place: History, Bookmarks and Settings; and the dialogs that go with
+// them (clear browsing data, add or edit a bookmark, bring bookmarks in).
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { invoke } from "../applog";
+import { t, type I18nKey } from "../i18n";
+import { dialog, h, icon, iconButton, showMenu, toast } from "../ui";
+import * as B from "./store";
+
+const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
+
+export type PageKind = "history" | "bookmarks" | "settings";
+export const PAGES: PageKind[] = ["history", "bookmarks", "settings"];
+export const pageUrl = (k: PageKind) => `nekor://${k}`;
+export function pageOf(url: string): PageKind | null {
+  const m = /^nekor:\/\/([a-z]+)\/?$/i.exec(url.trim());
+  const k = m?.[1].toLowerCase() as PageKind | undefined;
+  return k && PAGES.includes(k) ? k : null;
+}
+export const pageTitle = (k: PageKind) => tt(`br.page.${k}`);
+
+export interface PageCtx {
+  /** opens an address: in this tab, a new shown one, or a new one behind */
+  open: (url: string, how: "here" | "new" | "back") => void;
+  /** the downloads list the browser keeps (cleared with the history) */
+  clearDownloads: () => void;
+}
+
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+};
+/** how a click opens a link: Ctrl or the middle button behind, Shift in front */
+const how = (e: MouseEvent): "here" | "new" | "back" => (e.button === 1 || e.ctrlKey || e.metaKey ? "back" : e.shiftKey ? "new" : "here");
+function linkRow(url: string, title: string, ctx: PageCtx, ...extra: (HTMLElement | null)[]) {
+  return h(
+    "div",
+    {
+      class: "brp-row",
+      title: url,
+      onclick: (e: MouseEvent) => {
+        if ((e.target as HTMLElement).closest("button, input")) return;
+        ctx.open(url, how(e));
+      },
+      onauxclick: (e: MouseEvent) => {
+        if (e.button === 1 && !(e.target as HTMLElement).closest("button")) ctx.open(url, "back");
+      },
+    },
+    h("span", { class: "brp-letter" }, (hostOf(url).replace(/^www\./, "")[0] ?? "?").toUpperCase()),
+    h("span", { class: "brp-title" }, title || url),
+    h("span", { class: "brp-host" }, hostOf(url)),
+    ...extra,
+  );
+}
+
+export function renderPage(kind: PageKind, el: HTMLElement, ctx: PageCtx) {
+  if (kind === "history") return historyPage(el, ctx);
+  if (kind === "bookmarks") return bookmarksPage(el, ctx);
+  return settingsPage(el, ctx);
+}
+
+// ------------------------------------------------------------------ History
+
+interface Visit {
+  url: string;
+  title: string;
+  at: number;
+}
+const PAGE_SIZE = 300;
+
+function dayName(at: number) {
+  const d = new Date(at);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const day = new Date(d);
+  day.setHours(0, 0, 0, 0);
+  const diff = Math.round((today.getTime() - day.getTime()) / 86400000);
+  const date = d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long", year: d.getFullYear() === today.getFullYear() ? undefined : "numeric" });
+  return diff === 0 ? `${tt("br.h.today")} · ${date}` : diff === 1 ? `${tt("br.h.yesterday")} · ${date}` : date;
+}
+
+function historyPage(el: HTMLElement, ctx: PageCtx) {
+  const search = h("input", { class: "brp-search", type: "search", placeholder: tt("br.h.search"), spellcheck: false }) as HTMLInputElement;
+  const list = h("div", { class: "brp-list" });
+  const more = h("button", { class: "btn", hidden: true }, tt("br.h.more")) as HTMLButtonElement;
+  let shown: Visit[] = [];
+  let timer = 0;
+
+  async function load(reset: boolean) {
+    const before = reset || !shown.length ? 0 : shown[shown.length - 1].at;
+    let got: Visit[] = [];
+    try {
+      got = await invoke<Visit[]>("browser_history_list", { query: search.value, before, limit: PAGE_SIZE });
+    } catch (e) {
+      toast(String(e), "error");
+    }
+    shown = reset ? got : [...shown, ...got];
+    more.hidden = got.length < PAGE_SIZE;
+    draw();
+  }
+  function draw() {
+    const days = new Map<string, Visit[]>();
+    for (const v of shown) {
+      const k = new Date(v.at).toDateString();
+      if (!days.has(k)) days.set(k, []);
+      days.get(k)!.push(v);
+    }
+    if (!shown.length) return void list.replaceChildren(h("div", { class: "brp-empty" }, search.value ? tt("br.h.none") : tt("br.h.empty")));
+    list.replaceChildren(
+      ...[...days.values()].map((vs) =>
+        h(
+          "section",
+          { class: "brp-day" },
+          h(
+            "div",
+            { class: "brp-dayhead" },
+            h("b", {}, dayName(vs[0].at)),
+            h("span", { class: "grow" }),
+            h(
+              "button",
+              {
+                class: "btn btn-sm",
+                onclick: () => {
+                  void invoke("browser_history_delete", { visits: vs.map((v) => [v.url, v.at]) }).then(() => {
+                    const gone = new Set(vs);
+                    shown = shown.filter((v) => !gone.has(v));
+                    draw();
+                  });
+                },
+              },
+              tt("br.h.delDay"),
+            ),
+          ),
+          ...vs.map((v) => {
+            const row = linkRow(
+              v.url,
+              v.title,
+              ctx,
+              iconButton("x", tt("br.h.del"), () => {
+                void invoke("browser_history_delete", { visits: [[v.url, v.at]] }).then(() => {
+                  shown = shown.filter((x) => x !== v);
+                  row.remove();
+                });
+              }),
+            );
+            row.prepend(h("span", { class: "brp-time" }, new Date(v.at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })));
+            return row;
+          }),
+        ),
+      ),
+    );
+  }
+  search.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = window.setTimeout(() => void load(true), 200);
+  });
+  more.addEventListener("click", () => void load(false));
+  el.replaceChildren(
+    h(
+      "div",
+      { class: "brp" },
+      h("div", { class: "brp-head" }, icon("history", 22), h("h1", {}, tt("br.page.history")), h("span", { class: "grow" }), h("button", { class: "btn", onclick: () => clearData(ctx, () => void load(true)) }, tt("br.clear.open"))),
+      h("div", { class: "brp-tools" }, icon("search", 15), search),
+      list,
+      h("div", { class: "brp-more" }, more),
+    ),
+  );
+  void load(true);
+  requestAnimationFrame(() => search.focus());
+}
+
+// ------------------------------------------------------------------ clearing browsing data
+
+const PERIODS: [string, number][] = [
+  ["hour", 3600e3],
+  ["day", 86400e3],
+  ["week", 7 * 86400e3],
+  ["month", 28 * 86400e3],
+  ["all", 0],
+];
+
+/** "Clear browsing data": what to clear, and since when. */
+export function clearData(ctx: PageCtx, after?: () => void) {
+  const kinds: [string, boolean][] = [
+    ["history", true],
+    ["cookies", true],
+    ["cache", true],
+    ["downloads", false],
+    ["passwords", false],
+    ["autofill", false],
+  ];
+  const boxes = new Map<string, HTMLInputElement>();
+  const period = h("select", { class: "sel" }, ...PERIODS.map(([k]) => h("option", { value: k }, tt(`br.clear.p.${k}`)))) as HTMLSelectElement;
+  period.value = "day";
+  const body = h(
+    "div",
+    { class: "form brp-clear" },
+    h("label", { class: "field" }, h("span", {}, tt("br.clear.period")), period),
+    ...kinds.map(([k, on]) => {
+      const b = h("input", { type: "checkbox", class: "chk", checked: on }) as HTMLInputElement;
+      boxes.set(k, b);
+      return h("label", { class: "brp-chk" }, b, h("span", {}, h("b", {}, tt(`br.clear.${k}`)), h("small", {}, tt(`br.clear.${k}.d`))));
+    }),
+  );
+  const run = async () => {
+    const ms = PERIODS.find(([k]) => k === period.value)?.[1] ?? 0;
+    const since = ms ? Date.now() - ms : 0;
+    const on = (k: string) => !!boxes.get(k)?.checked;
+    const wv: string[] = [];
+    if (on("history")) wv.push("history");
+    if (on("cookies")) wv.push("cookies", "site");
+    if (on("cache")) wv.push("cache");
+    if (on("downloads")) wv.push("downloads");
+    if (on("passwords")) wv.push("passwords");
+    if (on("autofill")) wv.push("autofill");
+    d.close();
+    try {
+      if (on("history")) await invoke("browser_history_clear", { from: since, to: 0 });
+      if (on("downloads")) ctx.clearDownloads();
+      await invoke("browser_clear_data", { kinds: wv, since });
+      toast(tt("br.clear.done"));
+    } catch (e) {
+      toast(tt("br.failed", { e: String(e) }), "error");
+    }
+    after?.();
+  };
+  const d = dialog(tt("br.clear.title"), body, [h("button", { class: "btn", onclick: () => d.close() }, tt("br.cancel")), h("button", { class: "btn primary", onclick: () => void run() }, tt("br.clear.run"))]);
+}
+
+// ------------------------------------------------------------------ bookmarks: the dialog of the star
+
+/** Ctrl+D or the star: the page as a bookmark, its name and folder; removed from here too. */
+export function bookmarkDialog(url: string, title: string) {
+  const had = B.byUrl(url);
+  const node = had ?? B.add(url, title || hostOf(url));
+  const name = h("input", { class: "inp", value: node.title, spellcheck: false }) as HTMLInputElement;
+  const addr = h("input", { class: "inp", value: node.url ?? "", spellcheck: false }) as HTMLInputElement;
+  const folder = folderSelect(B.find(node.id)?.parent?.id ?? B.BAR);
+  const done = () => {
+    const u = addr.value.trim();
+    B.edit(node.id, name.value.trim() || u, u || node.url);
+    const r = B.find(node.id);
+    if (r?.parent && r.parent.id !== folder.value) B.move(node.id, folder.value, Number.MAX_SAFE_INTEGER);
+    d.close();
+  };
+  name.addEventListener("keydown", (e) => e.key === "Enter" && done());
+  const d = dialog(
+    had ? tt("br.bm.edit") : tt("br.bm.added"),
+    h("div", { class: "form" }, h("label", { class: "field" }, h("span", {}, tt("br.bm.name")), name), h("label", { class: "field" }, h("span", {}, tt("br.bm.url")), addr), h("label", { class: "field" }, h("span", {}, tt("br.bm.folder")), folder)),
+    [h("button", { class: "btn", onclick: () => (B.remove(node.id), d.close()) }, tt("br.bm.remove")), h("span", { class: "grow" }), h("button", { class: "btn primary", onclick: done }, tt("br.bm.done"))],
+  );
+  setTimeout(() => (name.focus(), name.select()), 0);
+}
+
+function folderSelect(current: string): HTMLSelectElement {
+  const s = h(
+    "select",
+    { class: "sel" },
+    ...B.folders().map(({ node, depth }) => h("option", { value: node.id }, `${"  ".repeat(depth)}${folderName(node)}`)),
+  ) as HTMLSelectElement;
+  s.value = current;
+  return s;
+}
+export const folderName = (n: B.BNode) => (n.id === B.BAR ? tt("br.bm.bar") : n.id === B.OTHER ? tt("br.bm.other") : n.title || tt("br.bm.untitled"));
+
+/** a bookmark's or folder's name (and address) changed */
+export function editNode(n: B.BNode) {
+  const name = h("input", { class: "inp", value: n.title, spellcheck: false }) as HTMLInputElement;
+  const addr = n.url !== undefined ? (h("input", { class: "inp", value: n.url, spellcheck: false }) as HTMLInputElement) : null;
+  const ok = () => {
+    B.edit(n.id, name.value.trim() || n.title, addr ? addr.value.trim() || n.url : undefined);
+    d.close();
+  };
+  name.addEventListener("keydown", (e) => e.key === "Enter" && ok());
+  const d = dialog(
+    n.url !== undefined ? tt("br.bm.edit") : tt("br.bm.rename"),
+    h("div", { class: "form" }, h("label", { class: "field" }, h("span", {}, tt("br.bm.name")), name), addr ? h("label", { class: "field" }, h("span", {}, tt("br.bm.url")), addr) : null),
+    [h("button", { class: "btn", onclick: () => d.close() }, tt("br.cancel")), h("button", { class: "btn primary", onclick: ok }, tt("br.bm.done"))],
+  );
+  setTimeout(() => (name.focus(), name.select()), 0);
+}
+
+export async function newFolder(parent: string) {
+  const name = h("input", { class: "inp", value: tt("br.bm.newFolderName"), spellcheck: false }) as HTMLInputElement;
+  const ok = () => {
+    B.addFolder(name.value.trim() || tt("br.bm.newFolderName"), parent);
+    d.close();
+  };
+  name.addEventListener("keydown", (e) => e.key === "Enter" && ok());
+  const d = dialog(tt("br.bm.newFolder"), h("div", { class: "form" }, name), [h("button", { class: "btn", onclick: () => d.close() }, tt("br.cancel")), h("button", { class: "btn primary", onclick: ok }, tt("br.bm.done"))]);
+  setTimeout(() => (name.focus(), name.select()), 0);
+}
+
+/** "Import bookmarks": from Chrome, Edge or Yandex Browser found on this computer, or from a file. */
+export async function importDialog() {
+  let sources: { name: string; path: string }[] = [];
+  try {
+    sources = await invoke("browser_bookmarks_sources");
+  } catch {}
+  const bring = async (path: string, name: string) => {
+    d.close();
+    try {
+      const nodes = await invoke<B.BNode[]>("browser_bookmarks_import", { path });
+      const n = B.bringIn(nodes, tt("br.bm.importedFrom", { name }));
+      toast(n ? tt("br.bm.imported", { n }) : tt("br.bm.importedNone"));
+    } catch (e) {
+      toast(tt("br.bm.importFailed", { e: String(e) }), "error");
+    }
+  };
+  const fromFile = async () => {
+    const p = (await open({ multiple: false, filters: [{ name: tt("br.bm.files"), extensions: ["html", "htm", "json", "*"] }] })) as string | null;
+    if (p) void bring(p, p.split(/[\\/]/).pop() ?? p);
+  };
+  const d = dialog(
+    tt("br.bm.import"),
+    h(
+      "div",
+      { class: "form" },
+      sources.length ? h("p", {}, tt("br.bm.importFrom")) : h("p", {}, tt("br.bm.importNone")),
+      ...sources.map((s) => h("button", { class: "btn brp-src", title: s.path, onclick: () => void bring(s.path, s.name) }, icon("globe", 15), s.name)),
+      h("button", { class: "btn brp-src", onclick: () => void fromFile() }, icon("open", 15), tt("br.bm.importFile")),
+    ),
+    [h("button", { class: "btn", onclick: () => d.close() }, tt("br.cancel"))],
+  );
+}
+
+export async function exportBookmarks() {
+  const path = await save({ defaultPath: "bookmarks.html", filters: [{ name: "HTML", extensions: ["html"] }] });
+  if (!path) return;
+  try {
+    await invoke("browser_bookmarks_export", { path, nodes: B.forExport(tt("br.bm.bar")) });
+    toast(tt("br.bm.exported", { name: path.split(/[\\/]/).pop() ?? path }));
+  } catch (e) {
+    toast(String(e), "error");
+  }
+}
+
+/** right click on a bookmark or folder, here or on the bar */
+export function nodeMenu(n: B.BNode, x: number, y: number, ctx: PageCtx) {
+  showMenu(x, y, [
+    ...(n.url !== undefined
+      ? [
+          { label: tt("br.bm.open"), run: () => ctx.open(n.url!, "here") },
+          { label: tt("br.bm.openNew"), run: () => ctx.open(n.url!, "new") },
+          { sep: true },
+        ]
+      : [
+          { label: tt("br.bm.openAll"), disabled: !B.all(n.children ?? []).length, run: () => B.all(n.children ?? []).slice(0, 30).forEach((b) => ctx.open(b.url!, "back")) },
+          { label: tt("br.bm.newFolder"), run: () => void newFolder(n.id) },
+          { sep: true },
+        ]),
+    { label: n.url !== undefined ? tt("br.bm.edit") : tt("br.bm.rename"), run: () => editNode(n) },
+    { label: tt("br.bm.remove"), run: () => B.remove(n.id) },
+  ]);
+}
+
+// ------------------------------------------------------------------ Bookmarks page
+
+let openFolder = B.BAR;
+/** the Bookmarks page on screen, redrawn when the bookmarks change */
+let redrawBookmarks: (() => void) | null = null;
+B.onBookmarks(() => redrawBookmarks?.());
+
+function bookmarksPage(el: HTMLElement, ctx: PageCtx) {
+  const search = h("input", { class: "brp-search", type: "search", placeholder: tt("br.bm.search"), spellcheck: false }) as HTMLInputElement;
+  const tree = h("div", { class: "brp-tree" });
+  const list = h("div", { class: "brp-list" });
+  let dragId: string | null = null;
+
+  const dropOn = (target: HTMLElement, folder: () => string, index: () => number) => {
+    target.addEventListener("dragover", (e) => {
+      if (!dragId) return;
+      e.preventDefault();
+      target.classList.add("drop");
+    });
+    target.addEventListener("dragleave", () => target.classList.remove("drop"));
+    target.addEventListener("drop", (e) => {
+      e.preventDefault();
+      target.classList.remove("drop");
+      if (dragId) B.move(dragId, folder(), index());
+      dragId = null;
+    });
+  };
+  const draggable = (row: HTMLElement, id: string) => {
+    row.draggable = true;
+    row.addEventListener("dragstart", (e) => {
+      dragId = id;
+      e.dataTransfer?.setData("text/plain", id);
+    });
+    row.addEventListener("dragend", () => (dragId = null));
+  };
+
+  function draw() {
+    if (!B.find(openFolder)) openFolder = B.BAR;
+    tree.replaceChildren(
+      ...B.folders().map(({ node, depth }) => {
+        const row = h(
+          "div",
+          {
+            class: `brp-folder${node.id === openFolder && !search.value ? " on" : ""}`,
+            style: `padding-left:${10 + depth * 16}px`,
+            onclick: () => {
+              openFolder = node.id;
+              search.value = "";
+              draw();
+            },
+            oncontextmenu: (e: MouseEvent) => (e.preventDefault(), nodeMenu(node, e.clientX, e.clientY, ctx)),
+          },
+          icon("folder", 15),
+          h("span", {}, folderName(node)),
+        );
+        if (depth) draggable(row, node.id);
+        dropOn(row, () => node.id, () => Number.MAX_SAFE_INTEGER);
+        return row;
+      }),
+    );
+    const q = search.value.trim().toLowerCase();
+    const items = q ? B.all().filter((n) => `${n.title} ${n.url}`.toLowerCase().includes(q)) : (B.find(openFolder)?.node.children ?? []);
+    if (!items.length) return void list.replaceChildren(h("div", { class: "brp-empty" }, q ? tt("br.h.none") : tt("br.bm.emptyFolder")));
+    list.replaceChildren(
+      ...items.map((n, i) => {
+        const menu = iconButton("more", tt("br.menu"), (e) => nodeMenu(n, e.clientX, e.clientY, ctx));
+        const row =
+          n.url !== undefined
+            ? linkRow(n.url, n.title, ctx, menu)
+            : h(
+                "div",
+                {
+                  class: "brp-row",
+                  onclick: (e: MouseEvent) => {
+                    if ((e.target as HTMLElement).closest("button")) return;
+                    openFolder = n.id;
+                    draw();
+                  },
+                },
+                h("span", { class: "brp-letter folder" }, icon("folder", 14)),
+                h("span", { class: "brp-title" }, folderName(n)),
+                h("span", { class: "brp-host" }, tt("br.bm.count", { n: B.all(n.children ?? []).length })),
+                menu,
+              );
+        row.addEventListener("contextmenu", (e) => (e.preventDefault(), nodeMenu(n, e.clientX, e.clientY, ctx)));
+        if (!q) {
+          draggable(row, n.id);
+          dropOn(row, () => openFolder, () => i);
+        }
+        return row;
+      }),
+    );
+  }
+  search.addEventListener("input", draw);
+  redrawBookmarks = () => {
+    if (el.isConnected && el.querySelector(".brp-bm")) draw();
+    else redrawBookmarks = null;
+  };
+  el.replaceChildren(
+    h(
+      "div",
+      { class: "brp brp-bm" },
+      h(
+        "div",
+        { class: "brp-head" },
+        icon("star", 22),
+        h("h1", {}, tt("br.page.bookmarks")),
+        h("span", { class: "grow" }),
+        h("button", { class: "btn", onclick: () => void newFolder(openFolder) }, icon("folderPlus", 15), tt("br.bm.newFolder")),
+        h("button", { class: "btn", onclick: () => void importDialog() }, tt("br.bm.import")),
+        h("button", { class: "btn", onclick: () => void exportBookmarks() }, tt("br.bm.export")),
+      ),
+      h("div", { class: "brp-tools" }, icon("search", 15), search),
+      h("div", { class: "brp-split" }, tree, list),
+    ),
+  );
+  draw();
+}
+
+// ------------------------------------------------------------------ Settings page
+
+const PERM_KINDS = ["camera", "mic", "location", "notifications", "clipboard", "midi", "sensors", "downloads", "files", "autoplay", "fonts", "windows"];
+
+function settingsPage(el: HTMLElement, ctx: PageCtx) {
+  const p = B.prefs();
+  const section = (title: string, ...rows: (HTMLElement | null)[]) => h("section", { class: "brp-sec" }, h("h2", {}, title), ...rows);
+  const check = (label: string, on: boolean, set: (v: boolean) => void, note?: string) => {
+    const b = h("input", { type: "checkbox", class: "chk", checked: on, onchange: () => set(b.checked) }) as HTMLInputElement;
+    return h("label", { class: "brp-chk" }, b, h("span", {}, h("b", {}, label), note ? h("small", {}, note) : null));
+  };
+  const radio = <T extends string>(name: string, value: T, cur: T, label: string, set: (v: T) => void, extra?: HTMLElement) =>
+    h("label", { class: "brp-chk" }, h("input", { type: "radio", name, checked: value === cur, onchange: () => set(value) }), h("span", {}, h("b", {}, label)), extra ?? null);
+
+  // search engine: one of the list, or one's own address with %s
+  const eng = B.engine();
+  const known = B.ENGINES.some(([, u]) => u === eng);
+  const custom = h("input", { class: "inp grow", value: known ? "" : eng, placeholder: "https://example.com/search?q=%s", spellcheck: false, hidden: known }) as HTMLInputElement;
+  const engSel = h("select", { class: "sel" }, ...B.ENGINES.map(([n, u]) => h("option", { value: u }, n)), h("option", { value: "custom" }, tt("br.set.custom"))) as HTMLSelectElement;
+  engSel.value = known ? eng : "custom";
+  engSel.addEventListener("change", () => {
+    custom.hidden = engSel.value !== "custom";
+    if (engSel.value !== "custom") B.setEngine(engSel.value);
+    else custom.focus();
+  });
+  custom.addEventListener("change", () => {
+    const v = custom.value.trim();
+    if (B.validEngine(v)) B.setEngine(v);
+    else toast(tt("br.set.customBad"), "error");
+  });
+
+  const homeInp = h("input", { class: "inp grow", value: p.home, placeholder: "https://…", spellcheck: false, hidden: !p.home }) as HTMLInputElement;
+  homeInp.addEventListener("change", () => {
+    const v = homeInp.value.trim();
+    if (!v || /^https?:\/\//i.test(v)) B.setPrefs({ home: v });
+    else B.setPrefs({ home: (homeInp.value = `https://${v}`) });
+  });
+  const setHome = (k: "newtab" | "page") => {
+    homeInp.hidden = k === "newtab";
+    if (k === "newtab") B.setPrefs({ home: "" });
+    else homeInp.focus();
+  };
+
+  const dirInp = h("input", { class: "inp grow", value: p.dlDir, placeholder: tt("br.set.dlDefault"), readonly: true }) as HTMLInputElement;
+  const pickDir = async () => {
+    const d = (await open({ directory: true, defaultPath: dirInp.value || undefined })) as string | null;
+    if (d) B.setPrefs({ dlDir: (dirInp.value = d) });
+  };
+
+  const perms = h("div", { class: "brp-perms" });
+  const loadPerms = async () => {
+    let list: { origin: string; kind: string; allow: boolean }[] = [];
+    try {
+      list = await invoke("browser_permissions_list");
+    } catch {}
+    if (!list.length) return void perms.replaceChildren(h("div", { class: "brp-empty sm" }, tt("br.set.permsNone")));
+    perms.replaceChildren(
+      ...list.map((x) =>
+        h(
+          "div",
+          { class: "brp-perm" },
+          h("span", { class: "brp-title" }, hostOf(x.origin)),
+          h("span", { class: "brp-host" }, `${tt(`br.permName.${PERM_KINDS.includes(x.kind) ? x.kind : "other"}`)}: ${x.allow ? tt("br.set.allowed") : tt("br.set.blocked")}`),
+          iconButton("x", tt("br.set.forget"), () => void invoke("browser_permission_forget", { url: x.origin, kind: x.kind }).then(loadPerms)),
+        ),
+      ),
+    );
+  };
+
+  el.replaceChildren(
+    h(
+      "div",
+      { class: "brp brp-set" },
+      h("div", { class: "brp-head" }, icon("settings", 22), h("h1", {}, tt("br.page.settings"))),
+      section(tt("br.set.search"), h("div", { class: "form-row" }, engSel, custom), check(tt("br.set.suggest"), p.suggest, (v) => B.setPrefs({ suggest: v }), tt("br.set.suggestD"))),
+      section(
+        tt("br.set.home"),
+        radio("br-home", "newtab", p.home ? "page" : "newtab", tt("br.set.homeNew"), setHome),
+        radio("br-home", "page", p.home ? "page" : "newtab", tt("br.set.homePage"), setHome, homeInp),
+      ),
+      section(
+        tt("br.set.startup"),
+        ...(["restore", "newtab", "home"] as const).map((k) => radio("br-start", k, p.startup, tt(`br.set.start.${k}`), (v) => B.setPrefs({ startup: v }))),
+      ),
+      section(
+        tt("br.dl.title"),
+        h("div", { class: "form-row" }, dirInp, h("button", { class: "btn", onclick: () => void pickDir() }, tt("br.set.change")), h("button", { class: "btn", disabled: !p.dlDir, onclick: () => B.setPrefs({ dlDir: (dirInp.value = "") }) }, tt("br.set.reset"))),
+        check(tt("br.set.dlAsk"), p.dlAsk, (v) => B.setPrefs({ dlAsk: v })),
+      ),
+      section(
+        tt("br.set.fill"),
+        check(tt("br.set.passwords"), p.passwords, (v) => B.setPrefs({ passwords: v }), tt("br.set.passwordsD")),
+        check(tt("br.set.autofill"), p.autofill, (v) => B.setPrefs({ autofill: v })),
+      ),
+      section(tt("br.set.perms"), perms),
+      section(
+        tt("br.set.privacy"),
+        h("div", { class: "form-row" }, h("button", { class: "btn", onclick: () => clearData(ctx) }, tt("br.clear.open"))),
+      ),
+      section(
+        tt("br.page.bookmarks"),
+        check(tt("br.set.bar"), p.bar, (v) => {
+          B.setPrefs({ bar: v });
+          window.dispatchEvent(new Event("nv-browser-bar"));
+        }),
+        h("div", { class: "form-row" }, h("button", { class: "btn", onclick: () => void importDialog() }, tt("br.bm.import")), h("button", { class: "btn", onclick: () => void exportBookmarks() }, tt("br.bm.export"))),
+      ),
+      section(tt("br.set.tabs"), check(tt("br.set.sleep"), p.sleep, (v) => B.setPrefs({ sleep: v }), tt("br.set.sleepD"))),
+    ),
+  );
+  void loadPerms();
+}
