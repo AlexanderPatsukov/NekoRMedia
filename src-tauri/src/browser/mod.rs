@@ -25,6 +25,8 @@ use tauri::Manager;
 #[cfg(windows)]
 #[path = "win.rs"]
 pub mod cmd;
+/// The ad and tracker blocker.
+pub mod adblock;
 /// History and bookmarks on disk.
 pub mod data;
 
@@ -284,6 +286,8 @@ pub struct TabInfo {
     pub media: bool,
     /// asleep while out of sight
     pub asleep: bool,
+    /// requests the blocker cut on this page
+    pub blocked: u32,
 }
 
 /// One download (`browser://download`).
