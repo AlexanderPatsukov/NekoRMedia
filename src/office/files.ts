@@ -1,7 +1,7 @@
 // Opening, saving and printing for the office programs: the system dialogs in the app, a file picker and a
 // download in a plain browser.
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../applog";
 import { api, fileUrl, isTauri } from "../backend";
 import { dialog, h } from "../ui";
 import { tt } from "./l10n";

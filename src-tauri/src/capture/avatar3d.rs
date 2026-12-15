@@ -558,7 +558,7 @@ impl Avatar3d {
                 Ok(m) => {
                     self.meshes.insert(g.id, m);
                 }
-                Err(e) => eprintln!("avatar: a mesh not put on the card: {e}"),
+                Err(e) => crate::elog!("avatar: a mesh not put on the card: {e}"),
             }
         }
         for p in pics {
@@ -566,7 +566,7 @@ impl Avatar3d {
                 Ok(t) => {
                     self.pics.insert(p.id, t);
                 }
-                Err(e) => eprintln!("avatar: a picture not put on the card: {e}"),
+                Err(e) => crate::elog!("avatar: a picture not put on the card: {e}"),
             }
         }
         match self.draw(dev, ctx, &frame) {
@@ -576,7 +576,7 @@ impl Avatar3d {
             }
             Ok(None) => Poll::Same,
             Err(e) => {
-                eprintln!("avatar: not drawn: {e}");
+                crate::elog!("avatar: not drawn: {e}");
                 Poll::Same
             }
         }

@@ -1,6 +1,6 @@
 // The MCP server's switch, its settings and the person's say: the server itself runs in Rust (src-tauri/src/mcp.rs)
 // and hands every tool call here as an "mcp-call" event; the answer goes back with the mcp_result command.
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../applog";
 import { listen } from "@tauri-apps/api/event";
 import { isTauri } from "../backend";
 import { t, type I18nKey } from "../i18n";

@@ -14,6 +14,7 @@ import { nativeDecode, setNativeDecode } from "./player";
 import { rasterRatio, renderText } from "./text";
 import { dialog, field, h, icon, iconButton, select, shortDuration, toast } from "./ui";
 import { mcpDialog } from "./mcp";
+import { logDialog } from "./logview";
 
 export let status: AppStatus | null = null;
 export async function loadStatus() {
@@ -165,6 +166,7 @@ export function settingsDialog() {
     h("label", { class: "check-line" }, autoFile, h("span", {}, t("auto.file"))),
     h("p", { class: "keys-note", style: "margin:0" }, t("auto.explain")),
     field(t("mcp.setting"), h("div", { class: "form-row" }, h("button", { class: "btn btn-sm mcp-own", onclick: () => void mcpDialog() }, icon("sparkle", 13), t("mcp.open")))),
+    field(t("log.title"), h("div", { class: "form-row" }, h("button", { class: "btn btn-sm", onclick: () => logDialog() }, t("log.open")))),
   );
   const d = dialog(t("settings.title"), body, [h("button", { class: "btn primary", onclick: () => d.close() }, t("dlg.close"))]);
 }

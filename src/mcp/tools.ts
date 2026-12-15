@@ -8,6 +8,7 @@ import { importPaths } from "../media";
 import { clipEnd, sequenceDuration } from "../model";
 import { S, edit, emit, linkedOf, setTime } from "../store";
 import { mcpHost } from "./host";
+import { readLog } from "../logview";
 import { click, controlsText, drag, elementOf, labelOf, listControls, pressKeys, reachable, screenText, setValue, typeText } from "./ui";
 
 export type Mode = "read" | "ask" | "free";
@@ -130,6 +131,17 @@ export const TOOLS: Tool[] = [
     inputSchema: obj({}),
     read: true,
     run: () => ({ ...mcpHost().current(), apps: mcpHost().apps() }),
+  },
+  {
+    name: "app_log",
+    title: "The error log",
+    description: "The end of the app's error log: errors and warnings of the program and its commands, crashes, and landmarks (start, which tab was opened), oldest first. Use it when something did not work or behaves oddly.",
+    inputSchema: obj({ lines: int("how many entries (40)"), errors_only: { type: "boolean", description: "only errors and warnings" } }),
+    read: true,
+    async run(a) {
+      const r = await readLog(Math.max(1, Math.min(500, optNum(a, "lines") ?? 40)), a.errors_only === true);
+      return { path: r.path, entries: r.lines.map((l) => `${l.time} ${l.level} [${l.from}] ${l.text}`) };
+    },
   },
   {
     name: "open_app",

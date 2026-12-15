@@ -1848,7 +1848,7 @@ impl Control {
                     if !r.starts_with("0 ") {
                         let mut st = self.stats.lock().unwrap();
                         if std::env::var_os("NV_CAPTURE_DEBUG").is_some() {
-                            eprintln!("zmq: {c}: {r}");
+                            crate::elog!("zmq: {c}: {r}");
                         }
                         st.messages.push(format!("zmq: {c}: {r}"));
                         if st.messages.len() > 40 {
@@ -2145,7 +2145,7 @@ fn start_canvas(cfg: &mut CaptureConfig, fps: u32, store: &Arc<HudStore>, stop: 
                     Some(Ok(name)) => {
                         cfg.canvas_encoded = Some(hevc);
                         if std::env::var_os("NV_CAPTURE_DEBUG").is_some() {
-                            eprintln!("capture: encoded on the graphics card by {name}");
+                            crate::elog!("capture: encoded on the graphics card by {name}");
                         }
                     }
                     Some(Err(e)) => notes.push(format!("graphics card encoder: {e}; ffmpeg encodes")),
@@ -3203,7 +3203,7 @@ fn relay(l: std::net::TcpListener, bin: std::path::PathBuf, f: Feed, stop: Arc<A
                     let _ = c.wait();
                 }
                 if debug && !stop.load(Ordering::Relaxed) {
-                    eprintln!("relay {port}: its ffmpeg ended after {n} frames, starting it again");
+                    crate::elog!("relay {port}: its ffmpeg ended after {n} frames, starting it again");
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }

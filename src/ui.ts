@@ -1,4 +1,5 @@
 // Small DOM toolkit: element builder, icons, toasts, context menus, dialogs, scrubbable numbers.
+import { log } from "./applog";
 import {
   createElement,
   type IconNode,
@@ -155,6 +156,7 @@ export function shortDuration(t: number): string {
 
 let toastHost: HTMLElement | null = null;
 export function toast(msg: string, kind: "info" | "error" = "info", action?: { label: string; run: () => void }) {
+  if (kind === "error") log("error", "shown", msg);
   if (!toastHost) {
     toastHost = h("div", { class: "toasts", role: "status", "aria-live": "polite" });
     document.body.append(toastHost);

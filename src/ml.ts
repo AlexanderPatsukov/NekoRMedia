@@ -1,7 +1,7 @@
 // The neural networks run natively (src-tauri/src/ml.rs: ONNX Runtime with DirectML on Windows, Core ML on Apple
 // silicon, all CPU cores otherwise). Each feature keeps its own preparation of the picture here; only the network
 // runs in the app. Tensors go both ways as raw bytes.
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./applog";
 
 export interface Tensor {
   dims: number[];

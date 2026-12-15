@@ -1,4 +1,5 @@
 // first: the settings shared by every build (settings.json) are in the page's storage before anything reads it
+import { log } from "./applog";
 import "./settingsfile";
 import { buildPaint, editImageInPaint, paintActive, paintAutosave, paintDirty, paintDrop, paintKey, restorePaint, showPaint } from "./paint/editor";
 import { active3D, autosave3D, build3D, dirty3D, drop3D, key3D, show3D } from "./scene3d/shell";
@@ -39,6 +40,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { queueDialog, queueSize } from "./exportqueue";
 import { relinkDialog } from "./relink";
 import { parityCheck } from "./parity";
+import { logDialog } from "./logview";
 import { S, canRedo, canUndo, commit, edit, emit, on, redo, selectedClips, setTime, snapshot, trackById, undo, type Tool } from "./store";
 import { buildTimeline, externalDrop, externalLeave, timelineRect, zoomBy, zoomToFit } from "./timeline";
 import { nestSelection } from "./nest";
@@ -319,7 +321,9 @@ function setWorkspace(id: WsId) {
   editWs = id;
   applyWorkspace(id);
 }
+let loggedTab = "";
 function applyWorkspace(id: WsId) {
+  if (id !== loggedTab) log("info", "app", `tab ${(loggedTab = id)}`);
   const a = appOf(id);
   if (a) {
     openApp(a);
@@ -601,6 +605,8 @@ const MENUS: MenuDef[] = [
     items: () => [
       { label: t("help.shortcuts"), shortcut: keyLabel("help"), run: shortcutsDialog },
       { label: t("par.menu"), run: () => parityCheck() },
+      { sep: true },
+      { label: t("log.menu"), run: logDialog },
     ],
   },
 ];
