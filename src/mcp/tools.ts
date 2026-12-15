@@ -75,6 +75,11 @@ const convert = async () => {
   document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "convert" }));
   return import("../convert/jobs");
 };
+/** the Voice tab's calls; its tab is made (not shown) so that the person sees the voices if they look */
+const voice = async () => {
+  document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "voice" }));
+  return import("../voice/engine");
+};
 const strs = (a: Json, k: string) => (Array.isArray(a[k]) ? (a[k] as unknown[]).filter((x): x is string => typeof x === "string") : undefined);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** after a click, a key or a typed word: a frame for the page to answer */
@@ -151,7 +156,7 @@ export const TOOLS: Tool[] = [
   {
     name: "open_app",
     title: "Show a program",
-    description: "Opens a program and brings it to the front. app is one of the ids that app_state lists (video, paint, model3d, motion, capture, vtuber, music, grab, docs, sheets, slides) or home. For the video editor, tab can be edit, effects or audio.",
+    description: "Opens a program and brings it to the front. app is one of the ids that app_state lists (video, paint, model3d, motion, capture, vtuber, music, grab, convert, voice, docs, sheets, slides) or home. For the video editor, tab can be edit, effects or audio.",
     inputSchema: obj({ app: str("program id, or home"), tab: str("video editor only: edit, effects or audio") }, ["app"]),
     async run(a) {
       mcpHost().show(need(optStr(a, "app"), "app"), optStr(a, "tab"));
@@ -905,11 +910,74 @@ export const TOOLS: Tool[] = [
       });
     },
   },
+  // ---------------------------------------------------------------- the Voice tab (works without coming to the front)
+  {
+    name: "voice_list",
+    title: "Voices",
+    description:
+      "The voices in the Voice tab (RVC models the person added) and whether the voice engine is downloaded. Each voice has an id for voice_convert, a name, a kind (rvc, instant, trained), its usual pitch in semitones and whether it has an index (without one it sounds less like the original).",
+    inputSchema: obj({}),
+    read: true,
+    async run() {
+      const E = await voice();
+      const i = await E.info();
+      const vs = i.installed ? await E.refresh() : [];
+      return {
+        engine: { installed: i.installed, installing: i.installing, folder: i.root, gpu: i.health?.cuda ? (i.health.gpu ?? i.gpu) : i.installed ? "none (processor)" : i.gpu || "none" },
+        voices: vs.map((v) => ({ id: v.id, name: v.name, kind: v.kind, pitch: v.pitch, index: v.index })),
+      };
+    },
+  },
+  {
+    name: "voice_convert",
+    title: "Re-voice a file",
+    description:
+      "Replaces the voice in a sound or video file with one of the voices (an id from voice_list) and waits for the result (up to wait seconds, 300 by default; longer ones go on in the app). pitch moves it in semitones (-12..12; about +12 for a man's voice into a woman's), similarity is 0..1 (0.75), separate takes the voice out of the music first and mixes the music back (for songs). A video stays a video with the new sound. The result is a new file next to the original (or in folder): name (voice Name).mp4; nothing is overwritten. Needs the voice engine (voice_list says whether it is downloaded; the person downloads it in the Voice tab).",
+    inputSchema: obj(
+      {
+        path: str("full path of the sound or video file"),
+        voice: str("voice id from voice_list"),
+        pitch: int("semitones, -12..12 (the voice's own pitch by default)"),
+        similarity: num("0..1, how much like the voice (0.75)"),
+        separate: { type: "boolean", description: "take the voice out of the music first (for songs)" },
+        folder: str("a folder to write into instead of next to the original"),
+        wait: num("seconds to wait for the result (300; at most 900)"),
+      },
+      ["path", "voice"],
+    ),
+    async run(a) {
+      const E = await voice();
+      if (!(await E.info()).installed) throw new Error("the voice engine is not downloaded: the person downloads it in the Voice tab");
+      await E.refresh();
+      const id = need(optStr(a, "voice"), "voice");
+      const v = E.byId(id) ?? E.list().find((x) => x.name.toLowerCase() === id.toLowerCase());
+      if (!v) throw new Error(`no voice ${id}: voice_list lists them`);
+      const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
+      const { tagFor } = await import("../voice/file");
+      const r = await E.fileRun(
+        {
+          input: need(optStr(a, "path"), "path"),
+          voice: v.id,
+          pitch: Math.round(clamp(optNum(a, "pitch") ?? v.pitch, -24, 24)),
+          indexRate: clamp(optNum(a, "similarity") ?? 0.75, 0, 1),
+          protect: 0.33,
+          separate: a.separate === true,
+          folder: optStr(a, "folder") ?? "",
+          tag: tagFor(v.name),
+        },
+        clamp(optNum(a, "wait") ?? 300, 1, 900),
+      );
+      if ("stillRunning" in r) return { output: r.output, stillRunning: true, note: "it goes on in the app; the file appears when it is done" };
+      if (r.cancelled) throw new Error("cancelled");
+      if (!r.ok) throw new Error(`${r.code}: ${r.error}`);
+      return { output: r.output, sizeBytes: r.size };
+    },
+  },
 ];
 
 /** what the server tells the client the app is and how to work it */
-export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, a file converter, and office programs for documents, spreadsheets and presentations.
-Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen; convert_formats and convert_run turn files into other formats (video, sound, GIF, pictures, PDF) without bringing the window forward. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
+export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, a file converter, a voice changer, and office programs for documents, spreadsheets and presentations.
+Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen; convert_formats and convert_run turn files into other formats (video, sound, GIF, pictures, PDF) without bringing the window forward; voice_list and voice_convert replace the voice in a song, a recording or a video with one of the person's voices. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
 The person is working in the app too: keep to what they asked. Some steps (overwriting a file, deleting, quitting, going live) ask them in the app first; if they say no, do not try another way.`;
 
 /** the list the server hands to clients */

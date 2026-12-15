@@ -32,7 +32,7 @@ pub fn free_path(path: &Path) -> PathBuf {
 }
 
 /// A free name for `path`, kept for the caller by an empty file there (two jobs never pick the same one).
-fn reserve(path: &str) -> Result<PathBuf, String> {
+pub fn reserve(path: &str) -> Result<PathBuf, String> {
     let want = Path::new(path);
     if let Some(dir) = want.parent() {
         if !dir.as_os_str().is_empty() && !dir.is_dir() {

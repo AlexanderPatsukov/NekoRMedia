@@ -1,0 +1,9 @@
+# Beside Applio's own requirements-engine.txt: what audio-separator's Roformer models need. audio-separator itself is
+# installed with --no-deps, because its full list pulls onnx-weekly and onnx2torch, which clash with Applio's onnx.
+beartype==0.18.5
+ml_collections==1.1.0
+pydub==0.25.1
+pyyaml==6.0.5
+rotary-embedding-torch==0.6.5
+six==1.17.0
+julius==0.2.8
