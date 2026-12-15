@@ -5209,6 +5209,30 @@ function pathsFrom(o: { paths?: string[]; query?: string; playlist?: string }, m
   return found.slice(0, max).map((t) => t.path);
 }
 
+/** A view of the Player by an everyday name, or a playlist's name. */
+function viewOf(where: string): string {
+  const w = where.trim().toLowerCase();
+  const named: Record<string, string> = { home: "home", library: "all", all: "all", "медиатека": "all", queue: "queue", "очередь": "queue", recent: "recent", "недавние": "recent", albums: "albums", "альбомы": "albums", web: "web" };
+  if (named[w]) return named[w];
+  return `pl:${playlistBy(where).id}`;
+}
+/** Row `i` of the list selected and brought into sight (in the middle). */
+function revealRow(i: number) {
+  if (i < 0 || i >= rows.length) return;
+  selected = i;
+  if (listEl && !listEl.hidden) listEl.scrollTop = Math.max(0, i * rowH() - (listEl.clientHeight - rowH()) / 2);
+  drawRows();
+}
+/** The Player on screen showing the list that plays now: that list, with the playing track in sight. */
+function followPlaying(v: string) {
+  if (!shown) return;
+  if (view !== v) go(v);
+  const cur = queue.current();
+  revealRow(rows.findIndex((t) => t.path === cur));
+}
+const numbered = (paths: string[], from: number, cur: string | null, curN = -1) =>
+  paths.map((p, i) => ({ n: from + i + 1, ...trackInfo(trackOf(p)), playing: (curN >= 0 ? from + i === curN : p === cur) || undefined }));
+
 export const musicMcp = {
   /** the library read once (it is read when the Player is first opened) */
   async ready() {
@@ -5230,7 +5254,8 @@ export const musicMcp = {
       shuffle: S.shuffle,
       repeat: S.repeat,
       speed: S.rate,
-      queue: { from: queueSrc || undefined, tracks: queue.items.length, next: queue.upcoming(10).map((p) => trackInfo(trackOf(p)).title) },
+      queue: { from: queueSrc || undefined, position: queue.pos >= 0 ? queue.pos + 1 : undefined, tracks: queue.order.length, next: queue.upcoming(5).map((p) => trackInfo(trackOf(p)).title) },
+      shown: shown ? (view === "all" ? "library" : view.startsWith("pl:") ? `playlist ${playlist(view.slice(3))?.name ?? ""}` : view) : undefined,
       library: tracks.size,
       folders: S.folders,
       playlists: S.playlists.map((p) => ({ name: p.name, tracks: p.paths.length })),
@@ -5252,7 +5277,7 @@ export const musicMcp = {
     };
   },
   /** plays a playlist or the library (from a track, or shuffled), or puts tracks next / at the end of what plays */
-  play(o: { path?: string; query?: string; playlist?: string; shuffle?: boolean; when?: "now" | "next" | "end" }) {
+  play(o: { path?: string; n?: number; query?: string; playlist?: string; shuffle?: boolean; when?: "now" | "next" | "end" }) {
     const when = o.when ?? "now";
     if (when !== "now") {
       const paths = o.path ? pathsFrom({ paths: [o.path] }) : pathsFrom(o, 200);
@@ -5275,9 +5300,13 @@ export const musicMcp = {
         list = [trackOf(o.path), ...list];
         i = 0;
       }
+    } else if (o.n !== undefined) {
+      if (o.n < 1 || o.n > list.length) throw new Error(`n is 1 to ${list.length}`);
+      i = Math.round(o.n) - 1;
     } else if (S.shuffle) i = Math.floor(Math.random() * list.length);
     playList(list, i, pl ? pl.name : o.query?.trim() ? `«${o.query.trim()}»` : tt("mp.library"));
-    return { playing: trackInfo(list[i]), queue: list.length, shuffle: S.shuffle };
+    if (pl) followPlaying(`pl:${pl.id}`);
+    return { playing: { n: i + 1, ...trackInfo(list[i]) }, of: list.length, list: pl ? pl.name : o.query?.trim() ? `found by "${o.query.trim()}"` : "library", shuffle: S.shuffle };
   },
   async control(o: { action: string; value?: number; on?: boolean }) {
     const v = o.value;
@@ -5341,13 +5370,21 @@ export const musicMcp = {
     await new Promise((r) => setTimeout(r, 200));
     return musicMcp.state();
   },
-  playlist(o: { action: string; playlist?: string; name?: string; paths?: string[]; query?: string; from?: string }) {
+  playlist(o: { action: string; playlist?: string; name?: string; paths?: string[]; query?: string; from?: string; from_n?: number; limit?: number }) {
     switch (o.action) {
       case "list":
         return S.playlists.map((p) => ({ name: p.name, tracks: p.paths.length, from: p.src }));
       case "show": {
         const p = playlistBy(o.playlist ?? "");
-        return { name: p.name, tracks: p.paths.map((x) => trackInfo(trackOf(x))) };
+        const from = Math.max(0, (o.from_n ?? 1) - 1);
+        const lim = Math.max(1, Math.min(500, o.limit ?? 50));
+        const playingHere = queueSrc === p.name;
+        return {
+          name: p.name,
+          count: p.paths.length,
+          tracks: numbered(p.paths.slice(from, from + lim), from, playingHere ? queue.current() : null),
+          more: p.paths.length > from + lim ? `${p.paths.length - from - lim} more: from_n ${from + lim + 1}` : undefined,
+        };
       }
       case "create": {
         const name = (o.name ?? o.playlist ?? "").trim();
@@ -5393,6 +5430,58 @@ export const musicMcp = {
         renderSide();
         renderList();
         return { deleted: p.name, note: "only the list: its files stay where they are" };
+      }
+      default:
+        throw new Error(`no action "${o.action}"`);
+    }
+  },
+  /** a view of the Player on screen (a playlist, the library, the queue…), with track n selected and in sight */
+  show(where: string, n?: number) {
+    const v = viewOf(where);
+    go(v);
+    if (n !== undefined) {
+      if (n < 1 || n > rows.length) throw new Error(`n is 1 to ${rows.length}`);
+      revealRow(Math.round(n) - 1);
+    } else {
+      const cur = queue.current();
+      revealRow(rows.findIndex((t) => t.path === cur));
+    }
+    return { shown: v === "all" ? "library" : v.startsWith("pl:") ? playlist(v.slice(3))!.name : v, tracks: rows.length, selected: selected >= 0 ? selected + 1 : undefined };
+  },
+  /** the queue in play order: what played, what plays (playing: true), what comes */
+  queue(o: { action: string; n?: number; from_n?: number; limit?: number }) {
+    const paths = queue.order.map((i) => queue.items[i]);
+    const at = (n?: number) => {
+      if (n === undefined || n < 1 || n > paths.length) throw new Error(paths.length ? `n is 1 to ${paths.length}` : "the queue is empty");
+      return Math.round(n) - 1;
+    };
+    switch (o.action) {
+      case "list": {
+        const from = o.from_n !== undefined ? Math.max(0, o.from_n - 1) : Math.max(0, queue.pos - 2);
+        const lim = Math.max(1, Math.min(500, o.limit ?? 30));
+        return {
+          from: queueSrc || undefined,
+          position: queue.pos >= 0 ? queue.pos + 1 : undefined,
+          count: paths.length,
+          shuffle: S.shuffle,
+          tracks: numbered(paths.slice(from, from + lim), from, null, queue.pos),
+          more: paths.length > from + lim ? `${paths.length - from - lim} more: from_n ${from + lim + 1}` : undefined,
+        };
+      }
+      case "jump": {
+        queue.pos = at(o.n);
+        void playPath(queue.current());
+        if (shown && view === "queue") renderList();
+        return { playing: { n: queue.pos + 1, ...trackInfo(trackOf(queue.current()!)) }, of: paths.length };
+      }
+      case "remove": {
+        const i = at(o.n);
+        if (i === queue.pos) throw new Error("that one plays now: jump or next first");
+        const path = paths[i];
+        queue.remove(path);
+        renderSide();
+        if (view === "queue") renderList();
+        return { removed: trackInfo(trackOf(path)).title, count: queue.order.length };
       }
       default:
         throw new Error(`no action "${o.action}"`);
