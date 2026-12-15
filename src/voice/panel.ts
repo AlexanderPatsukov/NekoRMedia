@@ -1,6 +1,7 @@
 // The VOICE tab: on first use it offers to download the engine (Python, PyTorch, the RVC code; ~3.8 GB, all inside
 // the voice\ folder next to the app), then shows the library of voices and re-voicing a file. Where the folder is and
-// how big it got sits under "Settings". Live voice, the instant clone and training come in later parts.
+// how big it got sits under "Settings". The live voice (the microphone changed while a call listens) is in live.ts;
+// the instant clone and training come in later parts.
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, onEvent } from "../backend";
 import { getLang, t, type I18nKey } from "../i18n";
@@ -8,6 +9,7 @@ import { dialog, h, icon, toast } from "../ui";
 import * as E from "./engine";
 import { buildFile, fileBusy, isMedia, setInput } from "./file";
 import { addFromPaths, buildLibrary } from "./library";
+import { buildLive, refresh as refreshLive } from "./live";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 
@@ -33,7 +35,7 @@ const size = (n: number) => (n >= 1e9 ? tt("vc.gb", { n: gb(n) }) : tt("vc.mb", 
 export function buildVoice(): HTMLElement {
   setupEl = h("section", { class: "vc-card vc-setup" });
   fileSec = buildFile(ready);
-  mainEl = h("div", { class: "vc-main", hidden: true }, buildLibrary(ready), fileSec);
+  mainEl = h("div", { class: "vc-main", hidden: true }, buildLibrary(ready), buildLive(ready), fileSec);
   setEl = h("details", { class: "vc-card vc-set" }) as HTMLDetailsElement;
   setEl.ontoggle = () => setEl.open && void refreshInfo();
   root = h("section", { class: "vc", hidden: true, "aria-label": tt("ws.voice") }, h("div", { class: "vc-body" }, setupEl, mainEl, setEl));
@@ -49,6 +51,7 @@ export function showVoice(v: boolean) {
   if (v)
     void refreshInfo().then(async () => {
       if (ready()) await E.refresh().catch((e) => toast(E.errMsg(e), "error"));
+      void refreshLive();
     });
 }
 

@@ -75,7 +75,7 @@ pub fn list_devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
     (list(ins, &def_in), list(outs, &def_out))
 }
 
-fn find_device(output: bool, id: &Option<String>) -> anyhow::Result<cpal::Device> {
+pub(crate) fn find_device(output: bool, id: &Option<String>) -> anyhow::Result<cpal::Device> {
     let host = cpal::default_host();
     if let Some(id) = id {
         let all: Vec<cpal::Device> = if output { host.output_devices()?.collect() } else { host.input_devices()?.collect() };

@@ -9,6 +9,7 @@ import { buildMusic, musicActive, musicDrop, musicKey, showMusic } from "./music
 import { buildGrab, grabActive, grabDrop, showGrab } from "./grab/panel";
 import { buildConvert, convertActive, convertConfirmClose, convertDrop, convertPaste, showConvert } from "./convert/panel";
 import { buildVoice, showVoice, voiceActive, voiceDrop } from "./voice/panel";
+import { voiceHasHotkey } from "./voice/live";
 import { buildDocs, docsActive, docsConfirmClose, docsDirty, docsDrop, showDocs } from "./office/docs";
 import { buildSheets, sheetsActive, sheetsConfirmClose, sheetsDirty, sheetsDrop, showSheets } from "./office/sheets";
 import { buildSlides, showSlides, slidesActive, slidesConfirmClose, slidesDirty, slidesDrop } from "./office/slides";
@@ -1001,6 +1002,8 @@ emit("project", "selection", "time", "status", "media", "tool");
   if (built.has("paint")) await restorePaint();
   // hotkeys of the Record tab are heard while another program is in front: it is made for them
   if (captureHasHotkeys()) ensureBuilt("capture");
+  // and so is the Voice tab for the live voice's hotkey
+  if (voiceHasHotkey()) ensureBuilt("voice");
   // pictures follow the project's autosave rhythm (a Paint never made has none, and must not clear the saved ones)
   setInterval(() => {
     if (autosaveOpts().every > 0 && built.has("paint")) void paintAutosave();

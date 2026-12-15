@@ -18,6 +18,7 @@ mod lut;
 mod mcp;
 mod convert;
 mod voice;
+mod voice_live;
 mod files;
 mod fonts;
 mod media;
@@ -1064,6 +1065,10 @@ pub fn run() {
             voice::voice_sample,
             voice::voice_file_start,
             voice::voice_file_cancel,
+            voice_live::voice_live_start,
+            voice_live::voice_live_set,
+            voice_live::voice_live_stop,
+            voice_live::voice_live_state,
             convert::convert_free_path,
             convert::convert_expand,
             convert::convert_temp_dir,

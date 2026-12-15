@@ -973,11 +973,77 @@ export const TOOLS: Tool[] = [
       return { output: r.output, sizeBytes: r.size };
     },
   },
+  {
+    name: "voice_live",
+    title: "Live voice",
+    description:
+      "The live voice changer: the person's microphone changed into one of the voices while Discord, a game or a call listens to it. on true starts it (with voice, an id from voice_list, or the last one), on false stops it and the microphone sounds as before; without on it only changes the given settings and reports the state. pitch is in semitones (-12..12), similarity 0..1, volume 0..2. The state says off, starting, waiting (no program listens to the microphone yet), on or error, with the latency in ms. Needs the voice engine and the microphone effect, which the person puts on in the Voice tab (it asks for the administrator).",
+    inputSchema: obj(
+      {
+        on: { type: "boolean", description: "start (true) or stop (false); leave out to only change settings or read the state" },
+        voice: str("voice id from voice_list"),
+        pitch: int("semitones, -12..12"),
+        similarity: num("0..1, how much like the voice"),
+        volume: num("0..2, the changed voice's loudness"),
+      },
+      [],
+    ),
+    async run(a) {
+      const E = await voice();
+      const L = await import("../voice/live");
+      const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
+      const change: Partial<import("../voice/live").LiveOpts> = {};
+      const p = optNum(a, "pitch");
+      if (p !== undefined) change.pitch = Math.round(clamp(p, -24, 24));
+      const sim = optNum(a, "similarity");
+      if (sim !== undefined) change.indexRate = clamp(sim, 0, 1);
+      const vol = optNum(a, "volume");
+      if (vol !== undefined) change.volume = clamp(vol, 0, 2);
+      const id = optStr(a, "voice");
+      if (id) {
+        await E.refresh();
+        const v = E.byId(id) ?? E.list().find((x) => x.name.toLowerCase() === id.toLowerCase());
+        if (!v) throw new Error(`no voice ${id}: voice_list lists them`);
+        change.voice = v.id;
+        if (p === undefined && v.pitch) change.pitch = v.pitch;
+      }
+      const why = { unsupported: "the live voice works on Windows only", noEffect: "the microphone effect is not on: the person puts it on in the Voice tab (Live voice)", effectOld: "the microphone effect is an old version: the person updates it in the Voice tab (Live voice)" };
+      try {
+        if (a.on === true) {
+          if (!(await E.info()).installed) throw new Error("the voice engine is not downloaded: the person downloads it in the Voice tab");
+          await E.ensure();
+          const fx = await L.effectState();
+          if (fx !== "ok") throw new Error(why[fx]);
+          await L.liveStart(change);
+        } else if (a.on === false) {
+          await L.liveStop();
+        } else if (Object.keys(change).length) {
+          if (change.voice && change.voice !== L.opts.voice && (await L.liveState()).meter.state !== "off") await L.liveStart(change);
+          else await L.liveSet(change);
+        }
+      } catch (e) {
+        const s = e instanceof Error ? e.message : String(e);
+        if (s.startsWith("the ")) throw e;
+        throw new Error(`${L.liveErr(e)} (${s})`);
+      }
+      const { meter, opts } = await L.liveState();
+      return {
+        state: meter.state,
+        voice: E.byId(opts.voice)?.name ?? opts.voice,
+        pitch: opts.pitch,
+        similarity: opts.indexRate,
+        volume: opts.volume,
+        latencyMs: meter.state === "on" ? Math.round(meter.latencyMs) : undefined,
+        fallingBehind: meter.late || undefined,
+        error: meter.error || undefined,
+      };
+    },
+  },
 ];
 
 /** what the server tells the client the app is and how to work it */
 export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, a file converter, a voice changer, and office programs for documents, spreadsheets and presentations.
-Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen; convert_formats and convert_run turn files into other formats (video, sound, GIF, pictures, PDF) without bringing the window forward; voice_list and voice_convert replace the voice in a song, a recording or a video with one of the person's voices. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
+Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen; convert_formats and convert_run turn files into other formats (video, sound, GIF, pictures, PDF) without bringing the window forward; voice_list and voice_convert replace the voice in a song, a recording or a video with one of the person's voices, and voice_live changes the person's microphone into one of them live (for calls and games). Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
 The person is working in the app too: keep to what they asked. Some steps (overwriting a file, deleting, quitting, going live) ask them in the app first; if they say no, do not try another way.`;
 
 /** the list the server hands to clients */

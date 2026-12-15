@@ -130,7 +130,7 @@ export const extOf = (p: string) => (/\.([^.\\/]+)$/.exec(p)?.[1] ?? "").toLower
 export function errMsg(e: unknown, from = "voice"): string {
   const s = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
   const code = /^([a-zA-Z]+)(?::|$)/.exec(s)?.[1] ?? "";
-  const known = ["noModel", "badLink", "badArchive", "offline", "disk", "hash", "noEngine", "noVoice", "noAudio", "engineDied", "badPicture", "notEmpty", "busy", "noSpeech", "download", "cancelled"];
+  const known = ["noModel", "badLink", "badArchive", "offline", "disk", "hash", "noEngine", "noVoice", "noAudio", "engineDied", "badPicture", "notEmpty", "busy", "noSpeech", "download", "cancelled", "liveOn"];
   if (code !== "cancelled") log("warn", from, s);
   return known.includes(code) ? t(`vc.err.${code}` as I18nKey) : t("vc.err.failed");
 }

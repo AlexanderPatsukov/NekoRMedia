@@ -1,12 +1,12 @@
-//! NekoRMedia's music-to-microphone effect (nv_micfx.dll).
+//! NekoRMedia's microphone effect (nv_micfx.dll): the Player's music mixed in, and the live voice changer.
 //!
 //! Windows runs it as an endpoint effect (EFX) on a microphone the user picked in the Player, inside the audio
 //! engine (audiodg.exe), so every program that listens to that microphone (Discord, games, OBS…) hears the voice
-//! with the Player's music mixed in, like a soundboard. The app installs it, with the user's administrator yes, from
-//! `micfx.rs`; the music comes from the app through shared memory ("Global\NekoRMediaMicFx", made here, since only a
-//! service may make a Global name): a ring of stereo float frames at the app's rate, which this side reads at the
-//! microphone's rate (linear resampling) a little behind the writer. No app, or an app quiet for a second, leaves the
-//! microphone exactly as it was.
+//! with the Player's music mixed in, like a soundboard, or with the voice changed (the Voice tab). The app installs it,
+//! with the user's administrator yes, from `micfx.rs`; the sound goes both ways through shared memory
+//! ("Global\NekoRMediaMicFx2", made here, since only a service may make a Global name; layout and logic in ring.rs):
+//! the music is added, the raw microphone goes to the app, and the app's changed voice replaces it. No app, or an app
+//! quiet for 300 ms, leaves the microphone exactly as it was.
 //!
 //! The object is written by hand (its own vtables) because the audio engine makes every effect as a part of its own
 //! object (COM aggregation: CreateInstance with an outer IUnknown), which windows-rs' `#[implement]` cannot do. An
@@ -14,6 +14,7 @@
 #![cfg(windows)]
 #![allow(non_snake_case)]
 
+mod ring;
 mod shm;
 
 use std::cell::UnsafeCell;
@@ -49,8 +50,8 @@ struct State {
   shm: Option<shm::Shm>,
   /// when making the memory last failed (tried again a second later)
   shm_tried: u64,
-  /// the next source frame to read (fractional, for the resampling); None until the first read
-  pos: Option<f64>,
+  /// where the reading of the music and the voice stands
+  fx: ring::Fx,
 }
 
 // ---------------------------------------------------------------- the COM object
@@ -190,7 +191,7 @@ static SYS_VTBL: IAudioSystemEffects_Vtbl = IAudioSystemEffects_Vtbl { base__: d
 // ---------------------------------------------------------------- IAudioProcessingObject
 
 unsafe extern "system" fn apo_reset(this: *mut c_void) -> HRESULT {
-  unsafe { fx(this, offset_of!(Fx, apo)) }.st().pos = None;
+  unsafe { fx(this, offset_of!(Fx, apo)) }.st().fx = ring::Fx::default();
   S_OK
 }
 
@@ -264,7 +265,7 @@ unsafe extern "system" fn cfg_lock(this: *mut c_void, nin: u32, inputs: *const *
   };
   let st = unsafe { fx(this, offset_of!(Fx, cfg)) }.st();
   (st.channels, st.rate) = fmt;
-  st.pos = None;
+  st.fx = ring::Fx::default();
   st.shm = shm::Shm::open_or_create();
   st.shm_tried = shm::tick();
   log(&format!("LockForProcess: {} ch, {} Hz, shared memory {}", st.channels, st.rate, if st.shm.is_some() { "ok" } else { "missing" }));
@@ -274,7 +275,7 @@ unsafe extern "system" fn cfg_lock(this: *mut c_void, nin: u32, inputs: *const *
 unsafe extern "system" fn cfg_unlock(this: *mut c_void) -> HRESULT {
   let st = unsafe { fx(this, offset_of!(Fx, cfg)) }.st();
   st.shm = None;
-  st.pos = None;
+  st.fx = ring::Fx::default();
   S_OK
 }
 
@@ -299,7 +300,7 @@ unsafe extern "system" fn rt_process(this: *mut c_void, nin: u32, inputs: *const
       std::ptr::copy_nonoverlapping(src, dst, n);
     }
   }
-  let added = mix(st, unsafe { std::slice::from_raw_parts_mut(dst, n) }, frames);
+  let added = run(st, unsafe { std::slice::from_raw_parts_mut(dst, n) });
   out.u32ValidFrameCount = inp.u32ValidFrameCount;
   out.u32BufferFlags = if silent && !added { BUFFER_SILENT } else { BUFFER_VALID };
 }
@@ -308,57 +309,14 @@ unsafe extern "system" fn rt_frames(_this: *mut c_void, n: u32) -> u32 {
   n
 }
 
-/// Adds the app's music into `buf` (interleaved, st.channels); true when something was added.
-fn mix(st: &mut State, buf: &mut [f32], frames: usize) -> bool {
+/// The music added, the voice swapped in (ring.rs); true when the buffer was changed.
+fn run(st: &mut State, buf: &mut [f32]) -> bool {
   if st.shm.is_none() && shm::tick().saturating_sub(st.shm_tried) > 1000 {
     st.shm = shm::Shm::open_or_create();
     st.shm_tried = shm::tick();
   }
   let Some(m) = st.shm.as_ref() else { return false };
-  let h = m.header();
-  let now = shm::tick();
-  h.apo_tick.store(now, Ordering::Relaxed);
-  let app = h.app_tick.load(Ordering::Relaxed);
-  let rate = h.rate.load(Ordering::Relaxed) as f64;
-  if now.saturating_sub(app) > 1000 || rate < 8000.0 {
-    st.pos = None;
-    return false;
-  }
-  let w = h.write.load(Ordering::Acquire) as f64;
-  let cap = shm::CAP as f64;
-  // a little behind the writer, so the app's uneven chunks never run dry; caught up again when far behind
-  let lat = rate * 0.08;
-  let mut pos = match st.pos {
-    Some(p) if p <= w && w - p < lat * 3.0 => p,
-    _ => (w - lat).max(0.0),
-  };
-  let step = rate / st.rate;
-  let gain = f32::from_bits(h.gain.load(Ordering::Relaxed));
-  let ch = st.channels.max(1);
-  let data = m.data();
-  let mut added = false;
-  for f in 0..frames {
-    if pos + 1.0 >= w || w - pos >= cap - 1.0 {
-      break;
-    }
-    let i0 = pos.floor();
-    let t = (pos - i0) as f32;
-    let a = (i0 as u64 % shm::CAP as u64) as usize;
-    let b = (a + 1) % shm::CAP;
-    let l = (data[a * 2] + (data[b * 2] - data[a * 2]) * t) * gain;
-    let r = (data[a * 2 + 1] + (data[b * 2 + 1] - data[a * 2 + 1]) * t) * gain;
-    let o = f * ch;
-    if ch == 1 {
-      buf[o] = (buf[o] + (l + r) * 0.5).clamp(-1.0, 1.0);
-    } else {
-      buf[o] = (buf[o] + l).clamp(-1.0, 1.0);
-      buf[o + 1] = (buf[o + 1] + r).clamp(-1.0, 1.0);
-    }
-    pos += step;
-    added = true;
-  }
-  st.pos = Some(pos);
-  added
+  st.fx.process(&m.view(), buf, st.channels, st.rate, shm::tick())
 }
 
 fn reg_properties() -> APO_REG_PROPERTIES {
@@ -410,7 +368,7 @@ impl IClassFactory_Impl for Factory_Impl {
       sys: &SYS_VTBL,
       refs: AtomicU32::new(1),
       outer: std::ptr::null_mut(),
-      st: UnsafeCell::new(State { channels: 0, rate: 48000.0, shm: None, shm_tried: 0, pos: None }),
+      st: UnsafeCell::new(State { channels: 0, rate: 48000.0, shm: None, shm_tried: 0, fx: ring::Fx::default() }),
     }));
     let nd = unsafe { std::ptr::addr_of_mut!((*o).nd) } as *mut c_void;
     unsafe { (*o).outer = outer.unwrap_or(nd) };

@@ -838,6 +838,7 @@ pub fn stop() {
 }
 
 pub fn cancel_all() {
+    crate::voice_live::halt();
     voice_install_cancel();
     for j in file_jobs().lock().unwrap().values() {
         j.cancel.store(true, Ordering::SeqCst);
@@ -849,7 +850,7 @@ pub fn cancel_all() {
 }
 
 /// One request to the engine over plain HTTP/1.0 (it answers and closes), so no HTTP crate is needed.
-fn post(port: u16, token: &str, cmd: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
+pub(crate) fn post(port: u16, token: &str, cmd: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| format!("connect: {e}"))?;
     s.set_read_timeout(Some(timeout)).map_err(err)?;
@@ -899,6 +900,46 @@ fn call(app: &AppHandle, cmd: &str, args: Value, timeout: Duration) -> Result<Va
         }
     }
     Err("engineDied".into())
+}
+
+/// A call into the engine for the rest of the app (the live voice), starting it if needed.
+pub(crate) fn engine_call(app: &AppHandle, cmd: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+    call(app, cmd, args, timeout)
+}
+
+/// Where the running engine listens, if it runs.
+pub(crate) fn engine_addr() -> Option<(u16, String)> {
+    ENGINE.lock().unwrap().as_ref().map(|e| (e.port, e.token.clone()))
+}
+
+/// One binary request (raw bytes both ways, for blocks of sound); the answer's body and its headers (names lower-case).
+pub(crate) fn post_raw(port: u16, token: &str, cmd: &str, body: &[u8], timeout: Duration) -> Result<(Vec<u8>, HashMap<String, String>), String> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| format!("connect: {e}"))?;
+    // the block is written in one go and waited on: no Nagle delay
+    let _ = s.set_nodelay(true);
+    s.set_read_timeout(Some(timeout)).map_err(err)?;
+    let head = format!("POST /{cmd} HTTP/1.0\r\nHost: 127.0.0.1\r\nX-Token: {token}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).and_then(|_| s.write_all(body)).map_err(|e| format!("connect: {e}"))?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).map_err(|e| format!("read: {e}"))?;
+    split_raw(&buf)
+}
+
+/// An HTTP answer split into its body and headers; an error answer's JSON message as the error.
+pub fn split_raw(buf: &[u8]) -> Result<(Vec<u8>, HashMap<String, String>), String> {
+    let at = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or("connect: no answer")?;
+    let head = String::from_utf8_lossy(&buf[..at]);
+    let body = buf[at + 4..].to_vec();
+    let mut lines = head.lines();
+    let code: u16 = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let headers = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    if code == 200 {
+        Ok((body, headers))
+    } else {
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        Err(v["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("engine answered {code}")))
+    }
 }
 
 /// The page's calls into the engine (only those that don't touch files the page names).
@@ -957,7 +998,7 @@ fn item(dir: &Path) -> Option<VoiceItem> {
     })
 }
 
-fn voice_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+pub(crate) fn voice_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
     // an id is one folder name under voices\, never a path
     if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
         return Err("bad voice".into());
