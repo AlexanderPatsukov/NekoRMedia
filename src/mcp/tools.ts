@@ -75,11 +75,6 @@ const convert = async () => {
   document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "convert" }));
   return import("../convert/jobs");
 };
-/** the Voice tab's calls; its tab is made (not shown) so that the person sees the voices if they look */
-const voice = async () => {
-  document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "voice" }));
-  return import("../voice/engine");
-};
 const strs = (a: Json, k: string) => (Array.isArray(a[k]) ? (a[k] as unknown[]).filter((x): x is string => typeof x === "string") : undefined);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** after a click, a key or a typed word: a frame for the page to answer */
@@ -912,126 +907,40 @@ export const TOOLS: Tool[] = [
   },
   // ---------------------------------------------------------------- the Voice tab (works without coming to the front)
   {
-    name: "voice_list",
-    title: "Voices",
-    description:
-      "The voices in the Voice tab (RVC models the person added, and instant clones made from a recording) and whether the voice engine is downloaded. Each voice has an id for voice_convert, a name, a kind (rvc, instant, trained), its usual pitch in semitones and whether it has an index (without one an RVC voice sounds less like the original). An instant voice runs on Seed-VC, a separate download (instantEngine says whether it is there; the person downloads it in the Voice tab), and has no pitch shift. A trained voice is an RVC model the person trained here; training says what is training now (re-voicing and the live voice wait for it).",
-    inputSchema: obj({}),
-    read: true,
-    async run() {
-      const E = await voice();
-      const i = await E.info();
-      const vs = i.installed ? await E.refresh() : [];
-      const seed = i.installed ? await E.seedInfo().catch(() => null) : null;
-      const tr = await E.trainState().catch(() => null);
-      return {
-        training: tr?.running ? { name: tr.name, stage: tr.stage, epoch: tr.epoch, epochs: tr.epochs, minutesLeft: tr.eta != null ? Math.round(tr.eta / 60) : undefined } : null,
-        instantEngine: { installed: !!seed?.installed, installing: !!seed?.installing, source: seed?.source, license: seed?.license },
-        engine: { installed: i.installed, installing: i.installing, folder: i.root, gpu: i.health?.cuda ? (i.health.gpu ?? i.gpu) : i.installed ? "none (processor)" : i.gpu || "none" },
-        voices: vs.map((v) => ({ id: v.id, name: v.name, kind: v.kind, pitch: v.pitch, index: v.index })),
-      };
-    },
-  },
-  {
-    name: "voice_convert",
-    title: "Re-voice a file",
-    description:
-      "Replaces the voice in a sound or video file with one of the voices (an id from voice_list) and waits for the result (up to wait seconds, 300 by default; longer ones go on in the app). pitch moves it in semitones (-12..12; about +12 for a man's voice into a woman's), similarity is 0..1 (0.75), separate takes the voice out of the music first and mixes the music back (for songs). A video stays a video with the new sound. The result is a new file next to the original (or in folder): name (voice Name).mp4; nothing is overwritten. Needs the voice engine (voice_list says whether it is downloaded; the person downloads it in the Voice tab).",
-    inputSchema: obj(
-      {
-        path: str("full path of the sound or video file"),
-        voice: str("voice id from voice_list"),
-        pitch: int("semitones, -12..12 (the voice's own pitch by default)"),
-        similarity: num("0..1, how much like the voice (0.75)"),
-        separate: { type: "boolean", description: "take the voice out of the music first (for songs)" },
-        folder: str("a folder to write into instead of next to the original"),
-        wait: num("seconds to wait for the result (300; at most 900)"),
-      },
-      ["path", "voice"],
-    ),
-    async run(a) {
-      const E = await voice();
-      if (!(await E.info()).installed) throw new Error("the voice engine is not downloaded: the person downloads it in the Voice tab");
-      await E.refresh();
-      const id = need(optStr(a, "voice"), "voice");
-      const v = E.byId(id) ?? E.list().find((x) => x.name.toLowerCase() === id.toLowerCase());
-      if (!v) throw new Error(`no voice ${id}: voice_list lists them`);
-      const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
-      const { tagFor } = await import("../voice/file");
-      const r = await E.fileRun(
-        {
-          input: need(optStr(a, "path"), "path"),
-          voice: v.id,
-          pitch: Math.round(clamp(optNum(a, "pitch") ?? v.pitch, -24, 24)),
-          indexRate: clamp(optNum(a, "similarity") ?? 0.75, 0, 1),
-          protect: 0.33,
-          separate: a.separate === true,
-          folder: optStr(a, "folder") ?? "",
-          tag: tagFor(v.name),
-        },
-        clamp(optNum(a, "wait") ?? 300, 1, 900),
-      );
-      if ("stillRunning" in r) return { output: r.output, stillRunning: true, note: "it goes on in the app; the file appears when it is done" };
-      if (r.cancelled) throw new Error("cancelled");
-      if (!r.ok) throw new Error(`${r.code}: ${r.error}`);
-      return { output: r.output, sizeBytes: r.size };
-    },
-  },
-  {
     name: "voice_live",
     title: "Live voice",
     description:
-      "The live voice changer: the person's microphone changed into one of the voices while Discord, a game or a call listens to it. on true starts it (with voice, an id from voice_list, or the last one; voice \"none\" uses no voice model, only the effects), on false stops it and the microphone sounds as before; without on it only changes the given settings and reports the state. pitch is in semitones (-12..12), similarity 0..1, volume 0..2. effect is a ready mix with no model, on top of the voice or alone: none, robot, demon, chipmunk, giant, alien, radio, megaphone, cave, hall. The state says off, starting, waiting (no program listens to the microphone yet), on or error, with the latency in ms. Needs the voice engine and the microphone effect, which the person puts on in the Voice tab (it asks for the administrator).",
+      "The live voice changer: the person's microphone through effects while Discord, a game or a call listens to it. on true starts it, on false stops it and the microphone sounds as before; without on it only changes the given settings and reports the state. effect is a ready mix: none, robot, demon, chipmunk, giant, alien, radio, megaphone, cave, hall. volume is 0..2. The state says off, waiting (no program listens to the microphone yet), on or error, with the latency in ms. Needs the microphone effect, which the person puts on in the Voice tab (it asks for the administrator).",
     inputSchema: obj(
       {
         on: { type: "boolean", description: "start (true) or stop (false); leave out to only change settings or read the state" },
-        voice: str("voice id from voice_list"),
-        pitch: int("semitones, -12..12"),
-        similarity: num("0..1, how much like the voice"),
         volume: num("0..2, the changed voice's loudness"),
-        effect: { type: "string", enum: ["none", "robot", "demon", "chipmunk", "giant", "alien", "radio", "megaphone", "cave", "hall"], description: "a ready effect mix (no model)" },
+        effect: { type: "string", enum: ["none", "robot", "demon", "chipmunk", "giant", "alien", "radio", "megaphone", "cave", "hall"], description: "a ready effect mix" },
       },
       [],
     ),
     async run(a) {
-      const E = await voice();
+      // the tab is made (not shown) so that the person sees the state if they look
+      document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "voice" }));
       const L = await import("../voice/live");
-      const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
       const change: Partial<import("../voice/live").LiveOpts> = {};
-      const p = optNum(a, "pitch");
-      if (p !== undefined) change.pitch = Math.round(clamp(p, -24, 24));
-      const sim = optNum(a, "similarity");
-      if (sim !== undefined) change.indexRate = clamp(sim, 0, 1);
       const vol = optNum(a, "volume");
-      if (vol !== undefined) change.volume = clamp(vol, 0, 2);
+      if (vol !== undefined) change.volume = Math.min(2, Math.max(0, vol));
       const fxName = optStr(a, "effect");
       if (fxName) {
         if (!(fxName in L.PRESETS)) throw new Error(`no effect ${fxName}`);
         change.fx = L.presetFx(fxName, L.opts.fx.denoise);
       }
-      const id = optStr(a, "voice");
-      if (id === "none") change.voice = "";
-      else if (id) {
-        await E.refresh();
-        const v = E.byId(id) ?? E.list().find((x) => x.name.toLowerCase() === id.toLowerCase());
-        if (!v) throw new Error(`no voice ${id}: voice_list lists them`);
-        change.voice = v.id;
-        if (p === undefined && v.pitch) change.pitch = v.pitch;
-      }
-      const why = { unsupported: "the live voice works on Windows only", noEffect: "the microphone effect is not on: the person puts it on in the Voice tab (Live voice)", effectOld: "the microphone effect is an old version: the person updates it in the Voice tab (Live voice)" };
+      const why = { unsupported: "the live voice works on Windows only", noEffect: "the microphone effect is not on: the person puts it on in the Voice tab", effectOld: "the microphone effect is an old version: the person updates it in the Voice tab" };
       try {
         if (a.on === true) {
-          const model = (change.voice ?? L.opts.voice) !== "";
-          if (model && !(await E.info()).installed) throw new Error("the voice engine is not downloaded: the person downloads it in the Voice tab");
-          if (model) await E.ensure();
           const fx = await L.effectState();
           if (fx !== "ok") throw new Error(why[fx]);
           await L.liveStart(change);
         } else if (a.on === false) {
           await L.liveStop();
         } else if (Object.keys(change).length) {
-          if (change.voice !== undefined && change.voice !== L.opts.voice && (await L.liveState()).meter.state !== "off") await L.liveStart(change);
-          else await L.liveSet(change);
+          await L.liveSet(change);
         }
       } catch (e) {
         const s = e instanceof Error ? e.message : String(e);
@@ -1041,13 +950,9 @@ export const TOOLS: Tool[] = [
       const { meter, opts } = await L.liveState();
       return {
         state: meter.state,
-        voice: opts.voice ? (E.byId(opts.voice)?.name ?? opts.voice) : "none",
         effect: Object.keys(L.PRESETS).find((k) => JSON.stringify(L.presetFx(k, opts.fx.denoise)) === JSON.stringify(opts.fx)) ?? "custom",
-        pitch: opts.pitch,
-        similarity: opts.indexRate,
         volume: opts.volume,
         latencyMs: meter.state === "on" ? Math.round(meter.latencyMs) : undefined,
-        fallingBehind: meter.late || undefined,
         error: meter.error || undefined,
       };
     },
@@ -1056,7 +961,7 @@ export const TOOLS: Tool[] = [
 
 /** what the server tells the client the app is and how to work it */
 export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, a file converter, a voice changer, and office programs for documents, spreadsheets and presentations.
-Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen; convert_formats and convert_run turn files into other formats (video, sound, GIF, pictures, PDF) without bringing the window forward; voice_list and voice_convert replace the voice in a song, a recording or a video with one of the person's voices, and voice_live changes the person's microphone into one of them live (for calls and games). Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
+Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen; convert_formats and convert_run turn files into other formats (video, sound, GIF, pictures, PDF) without bringing the window forward; voice_live puts effects on the person's microphone live (for calls and games). Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
 The person is working in the app too: keep to what they asked. Some steps (overwriting a file, deleting, quitting, going live) ask them in the app first; if they say no, do not try another way.`;
 
 /** the list the server hands to clients */

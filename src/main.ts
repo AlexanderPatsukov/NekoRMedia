@@ -8,7 +8,7 @@ import { buildVtuber, showVtuber, vtuberActive, vtuberDrop, vtuberKey } from "./
 import { buildMusic, musicActive, musicDrop, musicKey, showMusic } from "./music/panel";
 import { buildGrab, grabActive, grabDrop, showGrab } from "./grab/panel";
 import { buildConvert, convertActive, convertConfirmClose, convertDrop, convertPaste, showConvert } from "./convert/panel";
-import { buildVoice, showVoice, voiceActive, voiceDrop } from "./voice/panel";
+import { buildVoice, showVoice, voiceActive } from "./voice/panel";
 import { voiceHasHotkey } from "./voice/live";
 import { buildDocs, docsActive, docsConfirmClose, docsDirty, docsDrop, showDocs } from "./office/docs";
 import { buildSheets, sheetsActive, sheetsConfirmClose, sheetsDirty, sheetsDrop, showSheets } from "./office/sheets";
@@ -165,7 +165,7 @@ const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: num
   grab: { key: "ws.grab", bin: 290, fx: 460, row: 0.56 },
   // any file to another format: video, sound, pictures, documents (convert/)
   convert: { key: "ws.convert", bin: 290, fx: 460, row: 0.56 },
-  // voice changing: RVC voices, re-voicing files (voice/)
+  // the live voice changer: the microphone through effects (voice/)
   voice: { key: "ws.voice", bin: 290, fx: 460, row: 0.56 },
   // office: documents, spreadsheets with formulas and slides (office/)
   docs: { key: "ws.docs", bin: 290, fx: 460, row: 0.56 },
@@ -922,7 +922,6 @@ async function setupDragDrop() {
     if (p.type === "drop" && musicActive()) return void musicDrop(p.paths);
     if (p.type === "drop" && grabActive()) return;
     if (p.type === "drop" && convertActive()) return void convertDrop(p.paths);
-    if (p.type === "drop" && voiceActive()) return void voiceDrop(p.paths);
     if (p.type === "drop" && docsActive()) return void docsDrop(p.paths);
     if (p.type === "drop" && sheetsActive()) return void sheetsDrop(p.paths);
     if (p.type === "drop" && slidesActive()) return void slidesDrop(p.paths);
