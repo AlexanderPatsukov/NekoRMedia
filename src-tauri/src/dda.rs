@@ -345,7 +345,7 @@ mod win {
                     Ok(d) => dup = Some(d),
                     Err(e) => {
                         if debug {
-                            eprintln!("own capture of display {index}: {e}, trying again");
+                            crate::elog!("own capture of display {index}: {e}, trying again");
                         }
                         retry = Instant::now() + Duration::from_millis(500);
                     }
@@ -357,7 +357,7 @@ mod win {
                     Ok(false) => {}
                     Err(e) => {
                         if debug {
-                            eprintln!("own capture of display {index} lost: {e}");
+                            crate::elog!("own capture of display {index} lost: {e}");
                         }
                         dup = None;
                         retry = Instant::now() + Duration::from_millis(500);

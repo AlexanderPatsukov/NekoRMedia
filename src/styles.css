@@ -2902,3 +2902,23 @@ button.gb-check { padding: 0; cursor: default; }
 .mcp-askwhat { font-weight: 600; color: var(--text); word-break: break-all; }
 .mcp-badge { position: fixed; right: 14px; bottom: 14px; z-index: 9000; display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; background: rgba(30, 30, 34, 0.92); border: 1px solid var(--line-2); color: var(--text); font-size: 12px; pointer-events: none; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35); }
 .mcp-badge[hidden] { display: none; }
+
+/* ---- Help → Error log ---- */
+.dlg-log { width: min(980px, 94vw); }
+.log-view { display: grid; gap: 10px; }
+.log-bar { justify-content: space-between; align-items: center; }
+.log-sum { margin: 0; color: var(--text-2); font-size: 12px; }
+.log-box {
+  height: min(56vh, 520px); overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2);
+  font: 12px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; padding: 6px 0; user-select: text;
+}
+.log-l { display: grid; grid-template-columns: 9.5em 6.5em 1fr; gap: 10px; padding: 1px 12px; border-left: 3px solid transparent; }
+.log-l .log-t, .log-l .log-k { color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.log-l .log-m { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-l.info .log-m { color: var(--text-2); }
+.log-l.warn { border-left-color: #d6a03b; background: color-mix(in srgb, #d6a03b 8%, transparent); }
+.log-l.error, .log-l.panic { border-left-color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.log-l.panic .log-m { font-weight: 600; }
+.log-none { margin: 0; padding: 16px; color: var(--text-3); }
+.log-path { font-size: 11px; }
+.log-view .keys-note { max-width: none; }

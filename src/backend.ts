@@ -1,5 +1,6 @@
 // Thin typed wrappers over the Rust commands.
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "./applog";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface MediaInfo {

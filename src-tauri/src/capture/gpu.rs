@@ -1065,7 +1065,7 @@ float4 ps(V i) : SV_Target {
                             Ok((d, at)) => (x.dup, x.display, x.retry) = (Some(d), Some(at), None),
                             Err(e) => {
                                 if debug {
-                                    eprintln!("gpu: display {index}: {e}, trying again");
+                                    crate::elog!("gpu: display {index}: {e}, trying again");
                                 }
                                 x.retry = Some(Instant::now() + Duration::from_millis(500));
                             }
@@ -1074,7 +1074,7 @@ float4 ps(V i) : SV_Target {
                     if let Some(d) = &mut x.dup {
                         if let Err(e) = d.take(&g, &mut x.pic) {
                             if debug {
-                                eprintln!("gpu: display {index} lost: {e}");
+                                crate::elog!("gpu: display {index} lost: {e}");
                             }
                             x.dup = None;
                             x.retry = Some(Instant::now() + Duration::from_millis(500));
@@ -1096,7 +1096,7 @@ float4 ps(V i) : SV_Target {
                                 Ok(c) => x.cap = Some(c),
                                 Err(e) => {
                                     if debug {
-                                        eprintln!("gpu: window capture: {e}");
+                                        crate::elog!("gpu: window capture: {e}");
                                     }
                                     // tried again when the finder looks again
                                     hw.store(0, Ordering::Relaxed);
@@ -1116,7 +1116,7 @@ float4 ps(V i) : SV_Target {
                     if a3d.is_none() {
                         match Avatar3d::new(&g.device) {
                             Ok(r) => a3d = Some(r),
-                            Err(e) => eprintln!("avatar: no 3D drawing on the card: {e}"),
+                            Err(e) => crate::elog!("avatar: no 3D drawing on the card: {e}"),
                         }
                     }
                     if let Some(r) = a3d.as_mut() {
@@ -1255,7 +1255,7 @@ float4 ps(V i) : SV_Target {
                                 Ok(v) => view = Some(v),
                                 Err(e) => {
                                     if debug {
-                                        eprintln!("gpu: preview in the window: {e}");
+                                        crate::elog!("gpu: preview in the window: {e}");
                                     }
                                     view_retry = Instant::now() + Duration::from_secs(1);
                                 }
@@ -1267,13 +1267,13 @@ float4 ps(V i) : SV_Target {
                                     g.preview(fade, &rtv, r[2] as u32, r[3] as u32);
                                     if let Err(e) = v.present() {
                                         if debug {
-                                            eprintln!("gpu: preview in the window: {e}");
+                                            crate::elog!("gpu: preview in the window: {e}");
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     if debug {
-                                        eprintln!("gpu: preview in the window: {e}");
+                                        crate::elog!("gpu: preview in the window: {e}");
                                     }
                                     view = None;
                                     view_retry = Instant::now() + Duration::from_secs(1);
@@ -1306,18 +1306,18 @@ float4 ps(V i) : SV_Target {
                                 *prev = Some(t);
                                 if let Err(e) = enc.push(slot, t, &mut out) {
                                     if debug {
-                                        eprintln!("gpu: encoder: {e}");
+                                        crate::elog!("gpu: encoder: {e}");
                                     }
                                 }
                             }
                             Ok(None) => {
                                 if debug {
-                                    eprintln!("gpu: the encoder took no frame");
+                                    crate::elog!("gpu: the encoder took no frame");
                                 }
                             }
                             Err(e) => {
                                 if debug {
-                                    eprintln!("gpu: encoder: {e}");
+                                    crate::elog!("gpu: encoder: {e}");
                                 }
                             }
                         }

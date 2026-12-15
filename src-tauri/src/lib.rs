@@ -1,3 +1,4 @@
+mod applog;
 mod audio;
 mod pdf;
 mod audiodsp;
@@ -950,9 +951,13 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState::default())
         .setup(|app| {
+            if let Ok(d) = app.path().app_local_data_dir() {
+                applog::init(&d.join("logs"));
+            }
             #[cfg(windows)]
             if let Some(w) = app.get_webview_window("main") {
                 page_clear(&w);
+                applog::watch_page(&w);
             }
             let _ = app;
             Ok(())
@@ -1039,7 +1044,11 @@ pub fn run() {
             mcp::mcp_start,
             mcp::mcp_stop,
             mcp::mcp_info,
-            mcp::mcp_result
+            mcp::mcp_result,
+            applog::log_write,
+            applog::log_read,
+            applog::log_info,
+            applog::log_clear
         ])
         .build(tauri::generate_context!())
         .expect("error while running NekoVideo")
