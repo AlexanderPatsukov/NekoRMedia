@@ -717,8 +717,9 @@ export const TOOLS: Tool[] = [
   {
     name: "music_play",
     title: "Play music",
-    description: "Plays local tracks. when now (default): the queue becomes the playlist named (or the whole library, or the tracks the query finds there) and plays from path, or from the start, or from a random track with shuffle: true. when next or end: path (or the tracks query finds) go right after what plays, or at the end of the queue. A web video playing stops.",
+    description: "Plays local tracks. when now (default): the queue becomes the playlist named (or the whole library, or the tracks the query finds there) and plays track n of it (its number in music_playlist show), or path, or the first, or a random one with shuffle: true; with the Player on screen it shows that playlist with the track in sight. when next or end: path (or the tracks query finds) go right after what plays, or at the end of the queue. A web video playing stops. To move within what plays use music_queue.",
     inputSchema: obj({
+      n: int("a track's number in the playlist (1 is the first)"),
       path: str("a track's path from music_find"),
       query: str("words: the tracks that have them"),
       playlist: str("a playlist's name"),
@@ -726,7 +727,7 @@ export const TOOLS: Tool[] = [
       when: str("now, next or end", { enum: ["now", "next", "end"] }),
     }),
     async run(a) {
-      return (await music()).play({ path: optStr(a, "path"), query: optStr(a, "query"), playlist: optStr(a, "playlist"), shuffle: typeof a.shuffle === "boolean" ? a.shuffle : undefined, when: optStr(a, "when") as "now" | "next" | "end" | undefined });
+      return (await music()).play({ n: optNum(a, "n"), path: optStr(a, "path"), query: optStr(a, "query"), playlist: optStr(a, "playlist"), shuffle: typeof a.shuffle === "boolean" ? a.shuffle : undefined, when: optStr(a, "when") as "now" | "next" | "end" | undefined });
     },
   },
   {
@@ -748,7 +749,7 @@ export const TOOLS: Tool[] = [
   {
     name: "music_playlist",
     title: "Playlists",
-    description: "list (every playlist), show (a playlist's tracks), create (name; tracks optional), add (tracks to playlist), remove (tracks from playlist), rename (playlist to name), delete (the list only; its files stay). Tracks are paths (from music_find) or a query (in the library, or in the playlist from).",
+    description: "list (every playlist), show (a playlist's tracks, numbered, 50 at a time from from_n; the playing one marked), create (name; tracks optional), add (tracks to playlist), remove (tracks from playlist), rename (playlist to name), delete (the list only; its files stay). Tracks are paths (from music_find) or a query (in the library, or in the playlist from).",
     inputSchema: obj(
       {
         action: str("what to do", { enum: ["list", "show", "create", "add", "remove", "rename", "delete"] }),
@@ -757,6 +758,8 @@ export const TOOLS: Tool[] = [
         paths: { type: "array", items: { type: "string" }, description: "tracks' paths" },
         query: str("words: the tracks that have them"),
         from: str("a playlist to take the query's tracks from (else the library)"),
+        from_n: int("for show: the number to start from (1)"),
+        limit: int("for show: how many (50)"),
       },
       ["action"],
     ),
@@ -767,7 +770,37 @@ export const TOOLS: Tool[] = [
         const p = m.find("", optStr(a, "playlist"), 1);
         if (!(await ctx.ask(t("mcp.q.delPlaylist", { name: p.in })))) throw new Error("the person said no: the playlist stays");
       }
-      return m.playlist({ action, playlist: optStr(a, "playlist"), name: optStr(a, "name"), paths: strs(a, "paths"), query: optStr(a, "query"), from: optStr(a, "from") });
+      return m.playlist({ action, playlist: optStr(a, "playlist"), name: optStr(a, "name"), paths: strs(a, "paths"), query: optStr(a, "query"), from: optStr(a, "from"), from_n: optNum(a, "from_n"), limit: optNum(a, "limit") });
+    },
+  },
+  {
+    name: "music_show",
+    title: "Show in the Player",
+    description: "Brings the Player to the front showing a playlist (by its name), or library, queue, recent, albums, home or web, with track n selected and scrolled into sight (else the playing one). Only for the person to see: playing needs no view (music_play, music_queue).",
+    inputSchema: obj({ view: str("a playlist's name, or library, queue, recent, albums, home, web"), n: int("a track's number in it to select") }, ["view"]),
+    read: true,
+    async run(a) {
+      const m = await music();
+      mcpHost().show("music");
+      await sleep(150);
+      return m.show(need(optStr(a, "view"), "view"), optNum(a, "n"));
+    },
+  },
+  {
+    name: "music_queue",
+    title: "The queue",
+    description: "What plays in order (a playlist started with music_play, shuffled or not): list gives the tracks numbered (around the playing one, or from from_n; the playing one marked), jump plays track n of it, remove takes track n out. next and prev are in music_control.",
+    inputSchema: obj(
+      {
+        action: str("list, jump or remove", { enum: ["list", "jump", "remove"] }),
+        n: int("for jump and remove: a number from list"),
+        from_n: int("for list: the number to start from"),
+        limit: int("for list: how many (30)"),
+      },
+      ["action"],
+    ),
+    async run(a) {
+      return (await music()).queue({ action: need(optStr(a, "action"), "action"), n: optNum(a, "n"), from_n: optNum(a, "from_n"), limit: optNum(a, "limit") });
     },
   },
   {
@@ -794,7 +827,7 @@ export const TOOLS: Tool[] = [
 
 /** what the server tells the client the app is and how to work it */
 export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, and office programs for documents, spreadsheets and presentations.
-Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, playlists, YouTube, the desktop widget) without opening it or scrolling its lists. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
+Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
 The person is working in the app too: keep to what they asked. Some steps (overwriting a file, deleting, quitting, going live) ask them in the app first; if they say no, do not try another way.`;
 
 /** the list the server hands to clients */
