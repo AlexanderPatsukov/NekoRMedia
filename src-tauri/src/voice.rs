@@ -111,13 +111,18 @@ pub(crate) fn voices_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(root(app)?.0.join("voices"))
 }
 
+/// Where trainings keep their working files (voice\train\<id>\)
+pub(crate) fn train_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(root(app)?.0.join("train"))
+}
+
 pub(crate) fn tmp_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let d = root(app)?.0.join("tmp");
     std::fs::create_dir_all(&d).map_err(err)?;
     Ok(d)
 }
 
-fn python(engine: &Path) -> PathBuf {
+pub(crate) fn python(engine: &Path) -> PathBuf {
     if cfg!(windows) {
         engine.join("venv").join("Scripts").join("python.exe")
     } else {
@@ -939,10 +944,16 @@ pub fn stop() {
     crate::voice_seed::stop();
 }
 
+/// A file is being re-voiced
+pub(crate) fn busy_files() -> bool {
+    !file_jobs().lock().unwrap().is_empty()
+}
+
 pub fn cancel_all() {
     crate::voice_live::halt();
     voice_install_cancel();
     crate::voice_seed::clone_cancel_all();
+    crate::voice_train::cancel_all();
     for j in file_jobs().lock().unwrap().values() {
         j.cancel.store(true, Ordering::SeqCst);
         if let Some(pid) = *j.pid.lock().unwrap() {
@@ -1144,6 +1155,27 @@ fn make_voice(app: &AppHandle, found: &Found, name: &str, source: &str) -> Resul
 }
 
 /// Makes voices\<name>\ for an instant clone from its cleaned recording.
+/// A voice from a model trained here: model.pth and its index into voices\<name>\, kind "trained".
+pub(crate) fn make_trained(app: &AppHandle, model: &Path, index: Option<&Path>, name: &str) -> Result<VoiceItem, String> {
+    let root = voices_dir(app)?;
+    std::fs::create_dir_all(&root).map_err(err)?;
+    let dir = crate::convert::free_path(&root.join(safe_name(name)));
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let r = (|| {
+        std::fs::copy(model, dir.join("model.pth")).map_err(err)?;
+        if let Some(i) = index {
+            std::fs::copy(i, dir.join("model.index")).map_err(err)?;
+        }
+        let meta = Meta { name: name.to_string(), kind: "trained".into(), pitch: 0, source: "train".into(), added: now() };
+        std::fs::write(dir.join("voice.json"), serde_json::to_string_pretty(&meta).unwrap()).map_err(err)
+    })();
+    if let Err(e) = r {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    item(&dir).ok_or_else(|| "noModel".into())
+}
+
 pub(crate) fn make_instant(app: &AppHandle, reference: &Path, name: &str) -> Result<VoiceItem, String> {
     let root = voices_dir(app)?;
     std::fs::create_dir_all(&root).map_err(err)?;
@@ -1661,6 +1693,10 @@ pub fn voice_file_start(app: AppHandle, id: String, job: FileJob) -> Result<Stri
     if !installed(&engine_dir(&app)?) {
         return Err("noEngine".into());
     }
+    // a training has the card and stops the engines; re-voicing waits for it
+    if crate::voice_train::running() {
+        return Err("training".into());
+    }
     if which(&voice_path(&app, &job.voice)?) == Which::Seed && !crate::voice_seed::ready(&app) {
         return Err("noSeed".into());
     }
@@ -1689,7 +1725,7 @@ pub fn voice_file_start(app: AppHandle, id: String, job: FileJob) -> Result<Stri
                 let _ = std::fs::remove_file(&out);
                 end.cancelled = e == "cancelled" || cancel.load(Ordering::SeqCst);
                 let (code, detail) = e.split_once(": ").map(|(c, d)| (c.to_string(), d.to_string())).unwrap_or((e.clone(), String::new()));
-                end.code = if ["noAudio", "noEngine", "noModel", "noVoice", "engineDied", "noSeed"].contains(&code.as_str()) { code } else { "failed".into() };
+                end.code = if ["noAudio", "noEngine", "noModel", "noVoice", "engineDied", "noSeed", "training"].contains(&code.as_str()) { code } else { "failed".into() };
                 end.error = if detail.is_empty() { e.clone() } else { detail };
                 if !end.cancelled {
                     crate::elog!("voice file {} → {}: {e}", job.input, job.voice);

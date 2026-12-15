@@ -8,7 +8,7 @@ import { getLang, t, type I18nKey } from "../i18n";
 import { dialog, h, icon, toast } from "../ui";
 import * as E from "./engine";
 import { buildFile, fileBusy, isMedia, setInput } from "./file";
-import { cloneDrop, cloneOpen } from "./clone";
+import { buildTraining, cloneDrop, cloneOpen } from "./clone";
 import { addFromPaths, buildLibrary } from "./library";
 import { buildLive, refresh as refreshLive } from "./live";
 
@@ -37,7 +37,7 @@ const size = (n: number) => (n >= 1e9 ? tt("vc.gb", { n: gb(n) }) : tt("vc.mb", 
 export function buildVoice(): HTMLElement {
   setupEl = h("section", { class: "vc-card vc-setup" });
   fileSec = buildFile(ready);
-  mainEl = h("div", { class: "vc-main", hidden: true }, buildLibrary(ready), buildLive(ready), fileSec);
+  mainEl = h("div", { class: "vc-main", hidden: true }, buildTraining(), buildLibrary(ready), buildLive(ready), fileSec);
   setEl = h("details", { class: "vc-card vc-set" }) as HTMLDetailsElement;
   setEl.ontoggle = () => setEl.open && void refreshInfo();
   root = h("section", { class: "vc", hidden: true, "aria-label": tt("ws.voice") }, h("div", { class: "vc-body" }, setupEl, mainEl, setEl));

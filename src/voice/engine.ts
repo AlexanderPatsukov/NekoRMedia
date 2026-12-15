@@ -120,6 +120,42 @@ export async function clone(plan: ClonePlan): Promise<Voice> {
   return v;
 }
 
+// ------------------------------------------------------------ training a voice (RVC v2 on Applio's scripts)
+export interface TrainPlan {
+  name: string;
+  clips: Clip[];
+  separate: boolean;
+  /** passes over the speech: 100 quick, 200 usual, 400 best */
+  epochs: number;
+  /** keep voice\train\<id>\ after a good training */
+  keep: boolean;
+}
+export interface TrainState {
+  running: boolean;
+  name: string;
+  /** cut, separate, base, slice, features, train, save, index, done */
+  stage: string;
+  p: number;
+  epoch: number;
+  epochs: number;
+  eta: number | null;
+  stopping: boolean;
+  detail: string;
+}
+export interface TrainEnd {
+  ok: boolean;
+  code: string;
+  error: string;
+  voice: Voice | null;
+  early: boolean;
+  epoch: number;
+}
+/** Seconds of recording training asks for (the speech in it, pauses cut, has to be 5 min at least) */
+export const TRAIN_MIN = 600;
+export const trainStart = (plan: TrainPlan) => invoke<void>("voice_train_start", { plan });
+export const trainStop = () => invoke<void>("voice_train_stop");
+export const trainState = () => invoke<TrainState | null>("voice_train_state");
+
 // ------------------------------------------------------------ the library
 let voices: Voice[] = [];
 let loaded = false;
@@ -165,7 +201,7 @@ export const extOf = (p: string) => (/\.([^.\\/]+)$/.exec(p)?.[1] ?? "").toLower
 export function errMsg(e: unknown, from = "voice"): string {
   const s = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
   const code = /^([a-zA-Z]+)(?::|$)/.exec(s)?.[1] ?? "";
-  const known = ["noModel", "badLink", "badArchive", "offline", "disk", "hash", "noEngine", "noVoice", "noAudio", "engineDied", "badPicture", "notEmpty", "busy", "noSpeech", "download", "cancelled", "liveOn", "noSeed", "tooShort"];
+  const known = ["noModel", "badLink", "badArchive", "offline", "disk", "hash", "noEngine", "noVoice", "noAudio", "engineDied", "badPicture", "notEmpty", "busy", "noSpeech", "download", "cancelled", "liveOn", "noSeed", "tooShort", "tooEarly", "training"];
   if (code !== "cancelled") log("warn", from, s);
   return known.includes(code) ? t(`vc.err.${code}` as I18nKey) : t("vc.err.failed");
 }

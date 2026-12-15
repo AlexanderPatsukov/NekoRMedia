@@ -354,6 +354,11 @@ fn stop_loop() {
 }
 
 /// Stops everything live, for Exit and before the engine goes: the loop, then the engine's live voice if it runs.
+/// The live voice is running
+pub fn is_on() -> bool {
+    RUN.lock().unwrap().is_some()
+}
+
 pub fn halt() {
     stop_loop();
     for w in [voice::Which::Main, voice::Which::Seed] {
@@ -386,6 +391,10 @@ fn effect_ready() -> Result<(), String> {
 
 fn start(app: &AppHandle, opts: Opts) -> Result<Value, String> {
     effect_ready()?;
+    // a training has the card and stops the engines
+    if crate::voice_train::running() {
+        return Err("training".into());
+    }
     let dir = voice::voice_path(app, &opts.voice)?;
     stop_loop();
     let which = voice::which(&dir);
