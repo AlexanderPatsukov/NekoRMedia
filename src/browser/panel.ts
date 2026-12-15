@@ -8,6 +8,7 @@ import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, isTyping, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { coverBrowser, coverTarget, isCovered, uncoverBrowser } from "./cover";
+import { adState, allowedOn, exceptionFor, onAdState, setAdblock, setSiteAllowed, siteOf, startAdblock } from "./adblock";
 import { attachOmni } from "./omni";
 import { bookmarkDialog, clearData, folderName, nodeMenu, newFolder, pageOf, pageTitle, pageUrl, renderPage, type PageCtx, type PageKind } from "./pages";
 import * as B from "./store";
@@ -34,6 +35,8 @@ interface TabInfo {
   media: boolean;
   /** asleep while out of sight */
   asleep: boolean;
+  /** requests the blocker cut on this page */
+  blocked: number;
 }
 interface Perm {
   req: number;
@@ -101,6 +104,7 @@ let ownEl: HTMLElement;
 let picEl: HTMLImageElement;
 let dlPanel: HTMLElement | null = null;
 let starBtn: HTMLButtonElement;
+let adBtn: HTMLButtonElement;
 let barBm: HTMLElement;
 /** when each tab went out of sight (tabs asleep after a while) */
 const hiddenAt = new Map<number, number>();
@@ -178,7 +182,7 @@ async function newTab(url?: string, priv = false, activate = true, pinned = fals
     toast(tt("br.failed", { e: String(e) }), "error");
     return null;
   }
-  const info = early.get(id) ?? ({ id, url: url ?? "", title: "", favicon: "", loading: false, canBack: false, canForward: false, audible: false, muted: false, zoom: 1, secure: "", private: priv, fullscreen: false, opener: null, media: false, asleep: false } as TabInfo);
+  const info = early.get(id) ?? ({ id, url: url ?? "", title: "", favicon: "", loading: false, canBack: false, canForward: false, audible: false, muted: false, zoom: 1, secure: "", private: priv, fullscreen: false, opener: null, media: false, asleep: false, blocked: 0 } as TabInfo);
   early.delete(id);
   const tab = fromInfo(info);
   tab.pinned = pinned;
@@ -288,6 +292,8 @@ let listening = false;
 async function listenAll() {
   if (listening || !isTauri()) return;
   listening = true;
+  onAdState(render);
+  void startAdblock();
   await listen<TabInfo>("browser://tab", (e) => onTab(e.payload));
   await listen<Omit<Download, "speed" | "at" | "was">>("browser://download", (e) => onDownload(e.payload));
   await listen<{ id: number; key: string }>("browser://key", (e) => {
@@ -832,6 +838,64 @@ function siteMenu(e: MouseEvent) {
   ]);
 }
 
+// ------------------------------------------------------------------ the blocker's shield in the address bar
+
+function renderAd(x: Tab | null) {
+  const site = x && !ownPage(x) ? siteOf(x.url) : "";
+  adBtn.hidden = !site;
+  if (!x || !site) return;
+  const ad = adState();
+  const off = !ad.on || allowedOn(x.url);
+  adBtn.classList.toggle("off", off);
+  const n = off ? 0 : x.blocked;
+  adBtn.replaceChildren(icon(off ? "shieldOff" : "shield", 14));
+  if (n) adBtn.append(h("span", { class: "br-ad-n" }, n > 99 ? "99+" : String(n)));
+  adBtn.title = !ad.on
+    ? tt("br.ad.offAll")
+    : off
+      ? tt("br.ad.offSite", { site })
+      : !ad.ready
+        ? tt("br.ad.noLists")
+        : tt("br.ad.on", { n: x.blocked, site });
+  adBtn.setAttribute("aria-pressed", String(!off));
+}
+
+/** One press switches the blocker off for the site (or on again) and loads the page anew. */
+function adClick(e: MouseEvent) {
+  const x = cur();
+  if (!x || ownPage(x)) return;
+  if (!adState().on) return adMenu(e);
+  const allowed = allowedOn(x.url);
+  const site = allowed ? exceptionFor(x.url) : siteOf(x.url);
+  if (!site) return;
+  void setSiteAllowed(site, !allowed).then(() => {
+    toast(allowed ? tt("br.ad.siteOn", { site }) : tt("br.ad.siteOff", { site }));
+    void invoke("browser_reload", { id: x.id, hard: false }).catch(() => {});
+  });
+}
+
+function adMenu(e: MouseEvent) {
+  e.preventDefault();
+  const x = cur();
+  if (!x || ownPage(x)) return;
+  const ad = adState();
+  const allowed = allowedOn(x.url);
+  const site = allowed ? exceptionFor(x.url) : siteOf(x.url);
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  const reload = () => void invoke("browser_reload", { id: x.id, hard: false }).catch(() => {});
+  showMenu(r.left, r.bottom + 2, [
+    { label: ad.on && !allowed ? tt("br.ad.count", { n: x.blocked }) : tt("br.ad.title"), hint: site, disabled: true },
+    { sep: true },
+    {
+      label: allowed ? tt("br.ad.siteEnable") : tt("br.ad.siteDisable"),
+      disabled: !ad.on || !site,
+      run: () => void setSiteAllowed(site, !allowed).then(reload),
+    },
+    { label: ad.on ? tt("br.ad.allOff") : tt("br.ad.allOn"), run: () => void setAdblock(!ad.on).then(reload) },
+    { label: tt("br.ad.settings"), run: () => openPage("settings", "new") },
+  ]);
+}
+
 function popupMenu(e: MouseEvent) {
   const x = cur();
   if (!x || !x.popups.length) return;
@@ -1115,6 +1179,7 @@ function render() {
   starBtn.hidden = !x || ownPage(x) || x.private;
   starBtn.classList.toggle("on", marked);
   starBtn.title = `${marked ? tt("br.bm.edit") : tt("br.bm.add")} (Ctrl+D)`;
+  renderAd(x);
   const z = Math.round((x?.zoom ?? 1) * 100);
   zoomBtn.hidden = !x || ownPage(x) || z === 100;
   zoomBtn.textContent = `${z}%`;
@@ -1305,7 +1370,8 @@ export function buildBrowser(): HTMLElement {
   zoomBtn = h("button", { class: "br-zoom", hidden: true, onclick: () => cur() && zoom(cur()!, 0) }) as HTMLButtonElement;
   popupBtn = h("button", { class: "br-popup", hidden: true, onclick: popupMenu }, icon("ban", 14)) as HTMLButtonElement;
   starBtn = h("button", { class: "br-star", hidden: true, onclick: () => doKey("bookmark") }, icon("star", 14)) as HTMLButtonElement;
-  const addr = h("div", { class: "br-addrbox" }, siteBtn, addrEl, zoomBtn, popupBtn, starBtn);
+  adBtn = h("button", { class: "br-ad", hidden: true, onclick: adClick, oncontextmenu: adMenu }) as HTMLButtonElement;
+  const addr = h("div", { class: "br-addrbox" }, siteBtn, addrEl, zoomBtn, popupBtn, adBtn, starBtn);
   dlBtn = iconButton("download", tt("br.downloads"), toggleDownloads, "br-dlbtn");
   dlBtn.hidden = true;
   barEl = h("div", { class: "br-bar" }, backBtn, fwdBtn, reloadBtn, homeBtn, addr, dlBtn, iconButton("more", tt("br.menu"), mainMenu));

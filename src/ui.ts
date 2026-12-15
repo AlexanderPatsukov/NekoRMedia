@@ -35,7 +35,7 @@ import {
   AlignVerticalJustifyStart, AlignVerticalJustifyCenter, AlignVerticalJustifyEnd, ArrowDownZA, SquareFunction, BetweenHorizontalStart,
   BetweenVerticalStart, AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal,
   AlignHorizontalDistributeCenter, AlignVerticalDistributeCenter, Group, Ungroup, BringToFront, SendToBack, TableCellsMerge, LayoutDashboard, ArrowRightLeft, MicVocal,
-  Bot, Squirrel, Footprints, Rocket, RadioTower, Megaphone, Landmark, Ban, Mic,
+  Bot, Squirrel, Footprints, Rocket, RadioTower, Megaphone, Landmark, Ban, Mic, Shield, ShieldOff,
 } from "lucide";
 
 const ICONS = {
@@ -92,6 +92,7 @@ const ICONS = {
   alTop: AlignStartHorizontal, alMid: AlignCenterHorizontal, alBottom: AlignEndHorizontal, distH: AlignHorizontalDistributeCenter,
   distV: AlignVerticalDistributeCenter, group: Group, ungroup: Ungroup, toFront: BringToFront, toBack: SendToBack, cellMerge: TableCellsMerge, layout: LayoutDashboard, convert: ArrowRightLeft, voice: MicVocal,
   bot: Bot, squirrel: Squirrel, footprints: Footprints, rocket: Rocket, radioTower: RadioTower, megaphone: Megaphone, landmark: Landmark, ban: Ban, mic: Mic,
+  shield: Shield, shieldOff: ShieldOff,
 } satisfies Record<string, IconNode>;
 export type IconName = keyof typeof ICONS;
 

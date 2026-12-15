@@ -4,6 +4,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, showMenu, toast } from "../ui";
+import * as A from "./adblock";
 import * as B from "./store";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -479,6 +480,55 @@ function bookmarksPage(el: HTMLElement, ctx: PageCtx) {
 
 const PERM_KINDS = ["camera", "mic", "location", "notifications", "clipboard", "midi", "sensors", "downloads", "files", "autoplay", "fonts", "windows"];
 
+// the blocker's part of the settings, drawn again whenever the blocker says something changed
+let redrawAd: (() => void) | null = null;
+A.onAdState(() => redrawAd?.());
+
+function adSection(check: (label: string, on: boolean, set: (v: boolean) => void, note?: string) => HTMLElement): HTMLElement {
+  const box = h("div", { class: "brp-ad" });
+  const fill = () => {
+    const s = A.adState();
+    const when = (ms: number | null) => (ms ? new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" }) : tt("br.ad.never"));
+    const status = s.updating ? tt("br.ad.updating") : s.offline ? (s.ready ? tt("br.ad.offline") : tt("br.ad.offlineNone")) : !s.ready && s.on ? tt("br.ad.noLists") : "";
+    box.replaceChildren(
+      check(tt("br.ad.master"), s.on, (v) => void A.setAdblock(v), tt("br.ad.masterD")),
+      h("h3", {}, tt("br.ad.lists")),
+      ...s.lists.map((l) =>
+        check(
+          l.name,
+          l.on,
+          (v) => void A.setAdList(l.id, v),
+          `${l.rules ? tt("br.ad.rules", { n: l.rules.toLocaleString() }) + " · " : ""}${tt("br.ad.updated", { when: when(l.updated) })}\n${tt("br.ad.source", { url: l.url, license: l.license })}`,
+        ),
+      ),
+      h(
+        "div",
+        { class: "form-row" },
+        h("button", { class: "btn", disabled: s.updating || !s.on, onclick: () => A.updateLists() }, tt("br.ad.update")),
+        status ? h("span", { class: "brp-note" }, status) : null,
+      ),
+      h("h3", {}, tt("br.ad.allowed")),
+      s.allow.length
+        ? h(
+            "div",
+            { class: "brp-perms" },
+            ...s.allow.map((site) => h("div", { class: "brp-perm" }, h("span", { class: "brp-title" }, site), iconButton("x", tt("br.ad.allowRemove"), () => void A.setSiteAllowed(site, false)))),
+          )
+        : h("div", { class: "brp-empty sm" }, tt("br.ad.allowNone")),
+    );
+  };
+  fill();
+  let shown = false;
+  redrawAd = () => {
+    // before the page puts the box in place it is drawn anyway; once taken off, it stops listening
+    if (box.isConnected) shown = true;
+    else if (shown) return void (redrawAd = null);
+    fill();
+  };
+  void A.startAdblock();
+  return box;
+}
+
 function settingsPage(el: HTMLElement, ctx: PageCtx) {
   const p = B.prefs();
   const section = (title: string, ...rows: (HTMLElement | null)[]) => h("section", { class: "brp-sec" }, h("h2", {}, title), ...rows);
@@ -569,6 +619,7 @@ function settingsPage(el: HTMLElement, ctx: PageCtx) {
         check(tt("br.set.passwords"), p.passwords, (v) => B.setPrefs({ passwords: v }), tt("br.set.passwordsD")),
         check(tt("br.set.autofill"), p.autofill, (v) => B.setPrefs({ autofill: v })),
       ),
+      section(tt("br.ad.title"), adSection(check)),
       section(tt("br.set.perms"), perms),
       section(
         tt("br.set.privacy"),

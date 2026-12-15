@@ -49,6 +49,13 @@ struct Tab {
     media: bool,
     /// put to sleep while out of sight; wakes when shown
     asleep: bool,
+    /// requests the blocker cut on this page, and whether the count is already on its way to the page
+    blocked: u32,
+    blocked_soon: bool,
+    /// the address the tab is going to (its own request is never cut)
+    nav_uri: String,
+    /// the tab sends the blocker all its requests
+    ad_filter: bool,
 }
 
 /// What the settings page sets for every page.
@@ -167,6 +174,7 @@ fn info(id: u32) -> Option<TabInfo> {
             zoom: 1.0,
             media: t.media,
             asleep: t.asleep,
+            blocked: t.blocked,
             ..Default::default()
         };
         match &t.view {
@@ -238,6 +246,7 @@ fn environment(app: &AppHandle) -> Result<ICoreWebView2Environment, String> {
     }
     let env = wait_with_pump(rx).map_err(err)?.map_err(err)?;
     with_ui(|u| u.env = Some(env.clone()));
+    super::adblock::start(app);
     Ok(env)
 }
 
@@ -270,6 +279,10 @@ fn add_tab(app: &AppHandle, private: bool, url: Option<String>, opener: Option<u
         opener,
         media: false,
         asleep: false,
+        blocked: 0,
+        blocked_soon: false,
+        nav_uri: String::new(),
+        ad_filter: false,
     };
     with_ui(|u| u.tabs.insert(id, tab)).ok_or("busy")?;
     Ok(id)
@@ -402,6 +415,118 @@ fn granted(app: &AppHandle, id: u32, kind: &str) {
     }
 }
 
+// ------------------------------------------------------------ the blocker in a tab
+
+/// Adds (or takes away) a request filter, for the page, its frames and its workers where WebView2 can do that.
+unsafe fn filter(core: &ICoreWebView2, uri: &str, on: bool) -> windows::core::Result<()> {
+    let u = HSTRING::from(uri);
+    let ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+    if let Ok(c22) = core.cast::<ICoreWebView2_22>() {
+        let kinds = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL;
+        return if on {
+            c22.AddWebResourceRequestedFilterWithRequestSourceKinds(&u, ctx, kinds)
+        } else {
+            c22.RemoveWebResourceRequestedFilterWithRequestSourceKinds(&u, ctx, kinds)
+        };
+    }
+    if on {
+        core.AddWebResourceRequestedFilter(&u, ctx)
+    } else {
+        core.RemoveWebResourceRequestedFilter(&u, ctx)
+    }
+}
+
+/// Sends every request of the tab to the blocker, or none (requests pass straight through while it is off).
+fn ad_filter(id: u32, core: &ICoreWebView2, on: bool) {
+    let had = with_ui(|u| u.tabs.get_mut(&id).map(|t| std::mem::replace(&mut t.ad_filter, on))).flatten().unwrap_or(false);
+    if had != on {
+        unsafe {
+            let _ = filter(core, "*", on);
+        }
+    }
+}
+
+/// The blocker was switched on or off: every open page follows.
+pub fn refilter(app: &AppHandle) {
+    let _ = later(app, |_| {
+        let on = super::adblock::active();
+        let all: Vec<(u32, ICoreWebView2)> = with_ui(|u| u.tabs.iter().filter_map(|(id, t)| t.view.as_ref().map(|v| (*id, v.1.clone()))).collect()).unwrap_or_default();
+        for (id, core) in all {
+            ad_filter(id, &core, on);
+        }
+    });
+}
+
+fn context_name(c: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
+    match c {
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "subdocument",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST => "xhr",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "fetch",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT => "csp",
+        _ => "other",
+    }
+}
+
+/// One more request cut; the page hears the count once for a burst of them.
+fn count_blocked(app: &AppHandle, id: u32) {
+    let first = with_ui(|u| {
+        let t = u.tabs.get_mut(&id)?;
+        t.blocked += 1;
+        Some(!std::mem::replace(&mut t.blocked_soon, true))
+    })
+    .flatten()
+    .unwrap_or(false);
+    if first {
+        let a = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = later(&a, move |a| {
+                with_ui(|u| u.tabs.get_mut(&id).map(|t| t.blocked_soon = false));
+                send_tab(a, id);
+            });
+        });
+    }
+}
+
+/// The page's classes and ids (generic rules are asked about those only).
+const COLLECT_JS: &str = "(()=>{const c=new Set(),i=new Set();for(const e of document.querySelectorAll('[id],[class]')){if(e.id)i.add(e.id);for(const x of e.classList)c.add(x);if(c.size>20000)break}return{c:[...c].slice(0,20000),i:[...i].slice(0,20000)}})()";
+
+/// Hides what the rules name on the page with a sheet of its own (put again, not added, on the second run).
+fn cosmetic(core: &ICoreWebView2) {
+    let url = pwstr(|p| unsafe { core.Source(p) });
+    let Some(rules) = super::adblock::page_rules(&url) else { return };
+    let core2 = core.clone();
+    let done = Box::new(move |_: windows::core::Result<()>, json: String| {
+        #[derive(Deserialize, Default)]
+        struct Found {
+            c: Vec<String>,
+            i: Vec<String>,
+        }
+        let f: Found = serde_json::from_str(&json).unwrap_or_default();
+        let css = rules.css.clone() + &rules.generic_css(&f.c, &f.i);
+        if !css.is_empty() {
+            let js = format!(
+                "(()=>{{const k=Symbol.for('nekor.adblock');let s=document[k];if(!s){{s=new CSSStyleSheet();document[k]=s;document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}}s.replaceSync({})}})()",
+                serde_json::to_string(&css).unwrap_or_default()
+            );
+            unsafe {
+                let _ = core2.ExecuteScript(&HSTRING::from(js), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))));
+            }
+        }
+        Ok(())
+    });
+    unsafe {
+        let _ = core.ExecuteScript(&HSTRING::from(COLLECT_JS), &ExecuteScriptCompletedHandler::create(done));
+    }
+}
+
 /// Everything a tab listens to.
 fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWebView2, env: &ICoreWebView2Environment) -> windows::core::Result<()> {
     let mut tok = 0i64;
@@ -409,15 +534,35 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
         // the app's own hosts answer nothing to a page (asset.localhost would read any file on disk)
         for h in INTERNAL_HOSTS {
             for scheme in ["http", "https"] {
-                core.AddWebResourceRequestedFilter(&HSTRING::from(format!("{scheme}://{h}/*")), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+                filter(core, &format!("{scheme}://{h}/*"), true)?;
             }
         }
+        if super::adblock::active() {
+            ad_filter(id, core, true);
+        }
         let env2 = env.clone();
+        let a = app.clone();
         core.add_WebResourceRequested(
-            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            &WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
                 let Some(args) = args else { return Ok(()) };
-                let uri = pwstr(|p| args.Request()?.Uri(p));
-                if is_internal(&uri) {
+                let req = args.Request()?;
+                let uri = pwstr(|p| req.Uri(p));
+                let mut cut = is_internal(&uri);
+                if !cut && super::adblock::active() {
+                    let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                    let _ = args.ResourceContext(&mut ctx);
+                    // a document that is not the tab's own address is a frame inside the page
+                    let own = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                        && with_ui(|u| u.tabs.get(&id).is_some_and(|t| t.nav_uri == uri)).unwrap_or(true);
+                    let kind = if own { "document" } else { super::adblock::request_type(context_name(ctx)) };
+                    let page = sender.map(|c| pwstr(|p| c.Source(p))).unwrap_or_default();
+                    let method = pwstr(|p| req.Method(p));
+                    if super::adblock::blocks(&uri, &page, kind, &method) {
+                        cut = true;
+                        count_blocked(&a, id);
+                    }
+                }
+                if cut {
                     let r = env2.CreateWebResourceResponse(None, 403, &HSTRING::from("Forbidden"), &HSTRING::new())?;
                     args.SetResponse(&r)?;
                 }
@@ -425,6 +570,19 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
             })),
             &mut tok,
         )?;
+
+        // what the blocker hides on the page: once its document is read, and again when it has loaded
+        if let Ok(c2) = core.cast::<ICoreWebView2_2>() {
+            c2.add_DOMContentLoaded(
+                &DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(c) = sender {
+                        cosmetic(&c);
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            )?;
+        }
 
         let a = app.clone();
         core.add_NavigationStarting(
@@ -443,8 +601,13 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
                     args.SetCancel(true)?;
                     return Ok(());
                 }
+                let redirected = flag(|b| args.IsRedirected(b));
                 with_ui(|u| {
                     if let Some(t) = u.tabs.get_mut(&id) {
+                        t.nav_uri = uri.clone();
+                        if !redirected {
+                            t.blocked = 0;
+                        }
                         t.loading = true;
                         // a new site: what was let through for the old one does not carry over
                         if !t.cert_ok.contains(&host_of_url(&uri)) {
@@ -471,8 +634,11 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
 
         let a = app.clone();
         core.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+            &NavigationCompletedEventHandler::create(Box::new(move |sender, _| {
                 with_ui(|u| u.tabs.get_mut(&id).map(|t| t.loading = false));
+                if let Some(c) = sender {
+                    cosmetic(&c);
+                }
                 send_tab(&a, id);
                 Ok(())
             })),
