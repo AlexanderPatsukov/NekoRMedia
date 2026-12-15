@@ -30,7 +30,7 @@ export interface DocxDoc {
   pkg: Map<string, Uint8Array> | null;
   /** the last section's properties as they were (headers, footers, columns) */
   sect: string | null;
-  /** page numbers at the top centre from page 2, as ДСТУ 4163 asks */
+  /** page numbers at the top centre from page 2 */
   pageNumbers: boolean;
 }
 

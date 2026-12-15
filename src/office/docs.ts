@@ -1,14 +1,14 @@
 // «Документи»: a word processor for official papers. Opens .docx as Word shows it (fonts, indents, tabs, lists,
-// tables, pictures), saves .docx that Word opens the same way, has the ДСТУ 4163:2020 forms and one button that
-// lays out any document by the standard. The page is an editable A4 sheet; what the browser's editing does is kept
-// to plain HTML that docx.ts turns into WordprocessingML.
+// tables, pictures), saves .docx that Word opens the same way, has ready forms and the user's own presets that lay out
+// a whole document in one click. The page is an editable A4 sheet; what the browser's editing does is kept to plain
+// HTML that docx.ts turns into WordprocessingML.
 import { closeMenu, dialog, h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { A4, LINE, mm, readDocx, textToHtml, toMm, toPt, writeDocx, type HNode, type PageSetup } from "./docx";
 import { isCfb } from "./cfb";
 import { readDoc } from "./doc";
 import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, savePdf, type Opened } from "./files";
 import { tt } from "./l10n";
-import { DOC_TEMPLATES, DSTU_PAGE, GOST_PAGE } from "./templates";
+import { DEFAULT_PAGE, DOC_TEMPLATES } from "./templates";
 import { big, bigMenu, ribbon, rows } from "./ribbon";
 
 let root: HTMLElement | null = null;
@@ -20,7 +20,7 @@ let statusInfo: HTMLElement, zoomRange: HTMLInputElement, zoomPct: HTMLElement;
 let fontSel: HTMLSelectElement, sizeSel: HTMLSelectElement, styleSel: HTMLSelectElement;
 const btns = new Map<string, HTMLButtonElement>();
 const doc = {
-  page: { ...DSTU_PAGE } as PageSetup,
+  page: { ...DEFAULT_PAGE } as PageSetup,
   font: "Times New Roman",
   size: 14,
   pkg: null as Map<string, Uint8Array> | null,
@@ -179,7 +179,7 @@ function drawSheets(n: number) {
   sheetsEl.replaceChildren(
     ...Array.from({ length: n }, (_, i) => {
       const s = h("div", { class: "dx-sheet", style: `top:${i * (P.h * k + GAP)}px;height:${P.h * k}px` });
-      // ДСТУ 4163 and ГОСТ: the number in the top margin, centred, from the second page on
+      // page numbers: the number in the top margin, centred, from the second page on
       if (doc.pageNumbers && i > 0) s.append(h("div", { class: "dx-pnum", style: `top:${Math.max(6, P.top * k / 2 - 9)}px;font-family:'${doc.font}', 'Times New Roman', serif` }, String(i + 1)));
       return s;
     }),
@@ -349,37 +349,309 @@ function setParaStyle(id: string) {
   });
 }
 
-// ------------------------------------------------------------------ standards
-/** the whole document laid out by ДСТУ 4163:2020 or ГОСТ Р 7.0.97-2016: page, font, paragraphs, page numbers */
-function applyStandard(kind: "dstu" | "gost") {
-  doc.page = { ...(kind === "dstu" ? DSTU_PAGE : GOST_PAGE), landscape: false };
-  doc.font = "Times New Roman";
-  doc.size = 14;
-  doc.pageNumbers = true;
-  const indentPt = mm(kind === "dstu" ? 10 : 12.5);
+// ------------------------------------------------------------------ presets
+/** the user's own look for a whole document: page, font, paragraphs, page numbers. Kept in this computer's settings */
+export interface DocPreset {
+  name: string;
+  /** paper in mm, short side first */
+  paper: [number, number];
+  landscape: boolean;
+  /** top, right, bottom, left in mm */
+  margins: [number, number, number, number];
+  font: string;
+  /** pt */
+  size: number;
+  /** times single spacing */
+  line: number;
+  /** first line of running text, mm */
+  indent: number;
+  /** running text with both edges even */
+  justify: boolean;
+  pageNumbers: boolean;
+  /** new documents start with it */
+  def?: boolean;
+}
+const PRESETS_KEY = "nv.docPresets";
+const clampN = (v: unknown, lo: number, hi: number, d: number) => (typeof v === "number" && isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
+/** a preset read back from settings, with every field checked; null when it is not one */
+function cleanPreset(v: unknown): DocPreset | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  const name = typeof o.name === "string" ? o.name.trim().slice(0, 60) : "";
+  if (!name) return null;
+  const paper = Array.isArray(o.paper) ? o.paper : [];
+  const m = Array.isArray(o.margins) ? o.margins : [];
+  const w = clampN(paper[0], 50, 1000, 210), hh = clampN(paper[1], 50, 1000, 297);
+  return {
+    name,
+    paper: [Math.min(w, hh), Math.max(w, hh)],
+    landscape: o.landscape === true,
+    margins: [0, 1, 2, 3].map((i) => clampN(m[i], 0, 100, [20, 10, 20, 30][i])) as DocPreset["margins"],
+    font: typeof o.font === "string" && o.font.trim() ? o.font.trim().slice(0, 60) : "Times New Roman",
+    size: clampN(o.size, 6, 72, 14),
+    line: clampN(o.line, 0.5, 5, 1),
+    indent: clampN(o.indent, 0, 50, 0),
+    justify: o.justify === true,
+    pageNumbers: o.pageNumbers === true,
+    def: o.def === true || undefined,
+  };
+}
+export function loadPresets(): DocPreset[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(PRESETS_KEY) ?? "[]");
+    return Array.isArray(v) ? v.map(cleanPreset).filter((p): p is DocPreset => !!p) : [];
+  } catch {
+    return [];
+  }
+}
+function storePresets(list: DocPreset[]) {
+  try {
+    localStorage.setItem(PRESETS_KEY, JSON.stringify(list));
+  } catch {
+    toast(tt("dx.prNoStore"), "error");
+  }
+}
+function pageOf(p: DocPreset): PageSetup {
+  const [s, l] = p.paper;
+  const [top, right, bottom, left] = p.margins.map(mm);
+  return { w: mm(p.landscape ? l : s), h: mm(p.landscape ? s : l), top, right, bottom, left, landscape: p.landscape };
+}
+/** what new documents start with: the preset marked for them, or A4 with Times New Roman 14 */
+function startLook(): { page: PageSetup; font: string; size: number; pageNumbers: boolean; preset: DocPreset | null } {
+  const p = loadPresets().find((x) => x.def) ?? null;
+  if (p) return { page: pageOf(p), font: p.font, size: p.size, pageNumbers: p.pageNumbers, preset: p };
+  return { page: { ...DEFAULT_PAGE }, font: "Times New Roman", size: 14, pageNumbers: true, preset: null };
+}
+/** the first paragraph of an empty document, so typing starts in the preset's spacing, indent and alignment */
+function blankHtml(p: DocPreset | null): string {
+  if (!p) return "<p><br></p>";
+  const css = [p.line !== 1 ? `line-height:${Math.round(p.line * LINE * 100) / 100}` : "", p.indent ? `text-indent:${pt(mm(p.indent))}` : "", p.justify ? "text-align:justify" : ""].filter(Boolean).join(";");
+  return css ? `<p style="${css}"><br></p>` : "<p><br></p>";
+}
+const r1 = (v: number) => Math.round(v * 10) / 10;
+/** the open document's look as a preset: the page as it is, and the spacing and indent most of its running text has */
+function presetFromDoc(name: string): DocPreset {
+  const pg = doc.page;
+  const runs = [...pageEl.querySelectorAll<HTMLElement>("p")].filter((p) => !p.closest("td, th") && (p.textContent ?? "").length > 70);
+  const most = <T,>(vals: T[], d: T): T => {
+    const n = new Map<T, number>();
+    vals.forEach((v) => n.set(v, (n.get(v) ?? 0) + 1));
+    return [...n].sort((a, b) => b[1] - a[1])[0]?.[0] ?? d;
+  };
+  const anyP = runs[0] ?? pageEl.querySelector<HTMLElement>("p");
+  const line = most(runs.map((p) => (p.style.lineHeight ? Math.round((+p.style.lineHeight / LINE) * 100) / 100 : 1)), anyP?.style.lineHeight ? Math.round((+anyP.style.lineHeight / LINE) * 100) / 100 : 1);
+  return {
+    name,
+    paper: [r1(toMm(Math.min(pg.w, pg.h))), r1(toMm(Math.max(pg.w, pg.h)))],
+    landscape: pg.landscape,
+    margins: [pg.top, pg.right, pg.bottom, pg.left].map((v) => r1(toMm(v))) as DocPreset["margins"],
+    font: doc.font,
+    size: doc.size,
+    line,
+    indent: most(runs.map((p) => r1(toMm(toPt(p.style.textIndent) ?? 0))), 0),
+    justify: runs.length ? most(runs.map((p) => p.style.textAlign === "justify"), false) : false,
+    pageNumbers: doc.pageNumbers,
+  };
+}
+/** the whole document laid out by a preset: page, font, paragraphs, page numbers */
+function applyPreset(pr: DocPreset) {
+  const oldSize = doc.size;
+  doc.page = pageOf(pr);
+  doc.font = pr.font;
+  doc.size = pr.size;
+  doc.pageNumbers = pr.pageNumbers;
+  const indentPt = mm(pr.indent);
   pageEl.querySelectorAll<HTMLElement>("[style]").forEach((e) => {
     if (e.classList.contains("dx-tab")) return;
     e.style.fontFamily = "";
     const fs = toPt(e.style.fontSize);
-    // larger headings keep their size; text from 9 to 14 pt becomes the standard's 14
-    if (fs !== undefined && fs <= 14.5 && fs >= 9) e.style.fontSize = "";
+    // text at the old body size or smaller than the new one (down to 9 pt) takes the preset's size; headings keep theirs
+    if (fs !== undefined && fs >= 9 && (fs <= pr.size + 0.5 || Math.abs(fs - oldSize) < 0.3)) e.style.fontSize = "";
   });
   pageEl.querySelectorAll<HTMLElement>("p, li").forEach((p) => {
     if (p.closest("td, th")) return;
-    p.style.lineHeight = String(LINE);
+    p.style.lineHeight = pr.line === 1 ? "" : String(Math.round(pr.line * LINE * 100) / 100);
     if ((toPt(p.style.paddingBottom) ?? 0) <= 10) p.style.paddingBottom = "";
     if ((toPt(p.style.paddingTop) ?? 0) <= 10) p.style.paddingTop = "";
     const text = p.textContent ?? "";
     const al = p.style.textAlign;
-    // running text (a long line that is not centred or moved right) gets the paragraph indent and both edges even
+    // running text (a long line that is not centred or moved right) gets the preset's indent and alignment
     if (p.tagName === "P" && text.length > 70 && al !== "center" && al !== "right" && !p.style.marginLeft && !p.dataset.tabs) {
-      p.style.textAlign = "justify";
-      p.style.textIndent = pt(indentPt);
+      p.style.textAlign = pr.justify ? "justify" : "";
+      p.style.textIndent = indentPt ? pt(indentPt) : "";
     }
   });
   applyPage();
   changed();
-  toast(tt(kind === "dstu" ? "dx.dstuDone" : "dx.gostDone"));
+  toast(tt("dx.prApplied", { name: pr.name }));
+}
+const PAPER_MM: [string, number, number][] = [["A4", 210, 297], ["A5", 148, 210], ["A3", 297, 420], ["Letter", 215.9, 279.4], ["Legal", 215.9, 355.6]];
+const fmtN = (v: number) => String(r1(v)).replace(".", ",");
+function paperName(p: DocPreset) {
+  return PAPER_MM.find(([, w, hh]) => Math.abs(w - p.paper[0]) < 1 && Math.abs(hh - p.paper[1]) < 1)?.[0] ?? `${fmtN(p.paper[0])} × ${fmtN(p.paper[1])}`;
+}
+/** one line on what a preset sets */
+function presetHint(p: DocPreset) {
+  return [
+    paperName(p) + (p.landscape ? ` ${tt("dx.landscape").toLowerCase()}` : ""),
+    tt("dx.prMargins", { m: p.margins.map(fmtN).join("/") }),
+    `${p.font} ${fmtN(p.size)}`,
+    tt("dx.prLine", { v: fmtN(p.line) }),
+    tt("dx.prIndent", { v: fmtN(p.indent) }),
+  ].join(" · ");
+}
+/** makes or changes a preset; at = its place in the list when it is changed */
+function presetDialog(at?: number) {
+  const list = loadPresets();
+  const old = at === undefined ? null : list[at];
+  const p: DocPreset = old ? { ...old } : presetFromDoc("");
+  const row = (label: string, el: HTMLElement) => h("label", { class: "dx-field" }, h("span", {}, label), el);
+  const num = (v: number, step: string, on: (n: number) => void) => {
+    const i = h("input", { class: "inp", type: "number", step, min: "0", value: String(r1(v)) }) as HTMLInputElement;
+    i.addEventListener("input", () => on(+i.value || 0));
+    return i;
+  };
+  const check = (on: boolean, label: string, set: (v: boolean) => void) => {
+    const c = h("input", { type: "checkbox" }) as HTMLInputElement;
+    c.checked = on;
+    c.addEventListener("change", () => set(c.checked));
+    return h("label", { class: "dx-check" }, c, label);
+  };
+  const name = h("input", { class: "inp", type: "text", maxlength: "60", placeholder: tt("dx.prNameHint"), value: p.name }) as HTMLInputElement;
+  const paperSel = h("select", { class: "inp" }, ...PAPER_MM.map(([n]) => h("option", { value: n }, n))) as HTMLSelectElement;
+  const own = paperName(p);
+  if (!PAPER_MM.some(([n]) => n === own)) paperSel.append(h("option", { value: "own" }, own));
+  paperSel.value = PAPER_MM.some(([n]) => n === own) ? own : "own";
+  paperSel.addEventListener("change", () => {
+    const f = PAPER_MM.find(([n]) => n === paperSel.value);
+    if (f) p.paper = [f[1], f[2]];
+  });
+  const orient = h("select", { class: "inp" }, h("option", { value: "p" }, tt("dx.portrait")), h("option", { value: "l" }, tt("dx.landscape"))) as HTMLSelectElement;
+  orient.value = p.landscape ? "l" : "p";
+  orient.addEventListener("change", () => (p.landscape = orient.value === "l"));
+  const fonts = FONTS.includes(p.font) ? FONTS : [p.font, ...FONTS];
+  const fontPick = h("select", { class: "inp" }, ...fonts.map((f) => h("option", { value: f }, f))) as HTMLSelectElement;
+  fontPick.value = p.font;
+  fontPick.addEventListener("change", () => (p.font = fontPick.value));
+  const lines = [1, 1.15, 1.5, 2, 2.5, 3];
+  const lineSel = h("select", { class: "inp" }, ...(lines.includes(p.line) ? lines : [...lines, p.line]).map((v) => h("option", { value: String(v) }, fmtN(v)))) as HTMLSelectElement;
+  lineSel.value = String(p.line);
+  lineSel.addEventListener("change", () => (p.line = +lineSel.value));
+  let applyNow = !old;
+  const body = h(
+    "div",
+    { class: "dx-dlg dx-prdlg" },
+    row(tt("dx.prName"), name),
+    row(tt("dx.sizeBtn"), paperSel),
+    row(tt("dx.orient"), orient),
+    row(tt("dx.mLeft"), num(p.margins[3], "1", (v) => (p.margins[3] = v))),
+    row(tt("dx.mRight"), num(p.margins[1], "1", (v) => (p.margins[1] = v))),
+    row(tt("dx.mTop"), num(p.margins[0], "1", (v) => (p.margins[0] = v))),
+    row(tt("dx.mBottom"), num(p.margins[2], "1", (v) => (p.margins[2] = v))),
+    row(tt("of.font"), fontPick),
+    row(tt("dx.prSize"), num(p.size, "0.5", (v) => (p.size = v))),
+    row(tt("dx.prLineLabel"), lineSel),
+    row(tt("dx.prIndentLabel"), num(p.indent, "0.5", (v) => (p.indent = v))),
+    check(p.justify, tt("dx.prJustify"), (v) => (p.justify = v)),
+    check(p.pageNumbers, tt("dx.pageNumbers"), (v) => (p.pageNumbers = v)),
+    check(!!p.def, tt("dx.prDefault"), (v) => (p.def = v || undefined)),
+    check(applyNow, tt("dx.prApplyNow"), (v) => (applyNow = v)),
+  );
+  const d = dialog(tt(old ? "dx.prEdit" : "dx.prNew"), body, [
+    h("button", { class: "btn", onclick: () => d.close() }, tt("of.cancel")),
+    h("button", {
+      class: "btn primary",
+      onclick: () => {
+        p.name = name.value.trim();
+        if (!p.name) {
+          name.focus();
+          return toast(tt("dx.prNoName"), "error");
+        }
+        const clean = cleanPreset(p);
+        if (!clean) return;
+        const fresh = loadPresets();
+        const idx = old ? fresh.findIndex((x) => x.name === old.name) : -1;
+        // a new preset with a name that is taken replaces that one
+        const same = fresh.findIndex((x, i) => x.name.toLowerCase() === clean.name.toLowerCase() && i !== idx);
+        if (same >= 0 && old) return toast(tt("dx.prTaken", { name: clean.name }), "error");
+        if (clean.def) fresh.forEach((x) => delete x.def);
+        if (idx >= 0) fresh[idx] = clean;
+        else if (same >= 0) fresh[same] = clean;
+        else fresh.push(clean);
+        storePresets(fresh);
+        d.close();
+        if (applyNow) applyPreset(clean);
+        else toast(tt("dx.prSaved", { name: clean.name }));
+        onPresetsChanged?.();
+      },
+    }, tt("of.save")),
+  ]);
+  setTimeout(() => (old ? name.select() : name.focus()), 0);
+}
+let onPresetsChanged: (() => void) | null = null;
+/** the list of presets: apply, change, make one the start for new documents, delete */
+function presetsManager() {
+  const listEl = h("div", { class: "dx-presets" });
+  const draw = () => {
+    const list = loadPresets();
+    if (!list.length) {
+      listEl.replaceChildren(h("p", { class: "dx-pr-empty" }, tt("dx.prNone")));
+      return;
+    }
+    listEl.replaceChildren(
+      ...list.map((p, i) =>
+        h(
+          "div",
+          { class: "dx-pr-row" },
+          h("div", { class: "dx-pr-text" }, h("b", {}, p.name, p.def ? h("span", { class: "dx-pr-def" }, tt("dx.prDefShort")) : null), h("small", {}, presetHint(p))),
+          h("button", { class: "btn", onclick: () => applyPreset(p) }, tt("dx.prApply")),
+          h("button", { class: "of-btn", title: tt("dx.prEdit"), onclick: () => presetDialog(i) }, icon("pencil", 15)),
+          h("button", {
+            class: `of-btn${p.def ? " on" : ""}`,
+            title: tt(p.def ? "dx.prUndefault" : "dx.prDefault"),
+            onclick: () => {
+              const all = loadPresets();
+              const on = !all[i]?.def;
+              all.forEach((x, j) => (on && j === i ? (x.def = true) : delete x.def));
+              storePresets(all);
+              draw();
+            },
+          }, icon("star", 15)),
+          h("button", {
+            class: "of-btn",
+            title: tt("dx.prDelete"),
+            onclick: () => {
+              if (!confirm(tt("dx.prDeleteAsk", { name: p.name }))) return;
+              storePresets(loadPresets().filter((x) => x.name !== p.name));
+              draw();
+            },
+          }, icon("trash", 15)),
+        ),
+      ),
+    );
+  };
+  draw();
+  const prev = onPresetsChanged;
+  onPresetsChanged = draw;
+  const d = dialog(tt("dx.prManage"), listEl, [
+    h("button", { class: "btn", onclick: () => presetDialog() }, tt("dx.prSaveCur")),
+    h("button", { class: "btn primary", onclick: () => d.close() }, tt("of.close")),
+  ], () => (onPresetsChanged = prev));
+}
+/** the presets menu: each preset, then saving and managing them */
+function presetItems(): MenuItem[] {
+  const list = loadPresets();
+  return [
+    ...(list.length
+      ? list.map((p) => ({ label: p.name + (p.def ? ` (${tt("dx.prDefShort")})` : ""), hint: presetHint(p), run: () => applyPreset(p) }))
+      : [{ label: tt("dx.prNone"), disabled: true, run: () => {} }]),
+    { sep: true },
+    { label: tt("dx.prSaveCur") + "…", run: () => presetDialog() },
+    { label: tt("dx.prManage") + "…", disabled: !list.length, run: presetsManager },
+    { sep: true },
+    { label: tt("dx.pageNumbers"), checked: doc.pageNumbers, run: () => { doc.pageNumbers = !doc.pageNumbers; applyPage(); changed(); } },
+    { label: tt("dx.pageSetup") + "…", run: pageDialog },
+  ];
 }
 
 function pageDialog() {
@@ -666,10 +938,11 @@ async function confirmClose(): Promise<boolean> {
 }
 async function newDoc(html?: string) {
   if (!(await confirmClose())) return;
-  Object.assign(doc, { page: { ...DSTU_PAGE }, font: "Times New Roman", size: 14, pkg: null, sect: null, pageNumbers: true });
+  const look = startLook();
+  Object.assign(doc, { page: look.page, font: look.font, size: look.size, pkg: null, sect: null, pageNumbers: look.pageNumbers });
   filePath = null;
   fileName = "";
-  setHtml(html ?? "<p><br></p>");
+  setHtml(html ?? blankHtml(look.preset));
   dirty = false;
   refreshTitle();
   placeCaret();
@@ -707,7 +980,8 @@ async function load(f: Opened) {
       fileName = baseName(f.name) + ".docx";
       toast(tt("dx.fromDoc"));
     } else if (ext === "txt") {
-      Object.assign(doc, { page: { ...DSTU_PAGE }, font: "Times New Roman", size: 14, pkg: null, sect: null, pageNumbers: false });
+      const look = startLook();
+      Object.assign(doc, { page: look.page, font: look.font, size: look.size, pkg: null, sect: null, pageNumbers: false });
       setHtml(textToHtml(new TextDecoder().decode(f.bytes)));
       filePath = null;
       fileName = baseName(f.name) + ".docx";
@@ -1285,7 +1559,7 @@ export function buildDocs(): HTMLElement {
   styleSel = selOpts(h("select", { class: "of-sel of-style", title: tt("dx.style"), onchange: () => setParaStyle(styleSel.value) }, ...STYLES.map(([k, l]) => h("option", { value: k }, tt(l as any)))) as HTMLSelectElement);
   fontSel = selOpts(h("select", { class: "of-sel of-font", title: tt("of.font"), onchange: () => setFont(fontSel.value) }, ...FONTS.map((f) => h("option", { value: f }, f))) as HTMLSelectElement);
   sizeSel = selOpts(h("select", { class: "of-sel of-size", title: tt("of.size"), onchange: () => setFontSize(+sizeSel.value) }, ...SIZES.map((n) => h("option", { value: String(n) }, String(n)))) as HTMLSelectElement);
-  const newItems = (): MenuItem[] => DOC_TEMPLATES.map((t) => ({ label: tt(t.key), run: () => void newDoc(t.html()) }));
+  const newItems = (): MenuItem[] => DOC_TEMPLATES.map((t) => ({ label: tt(t.key), run: () => void newDoc(t.key === "dx.tpl.blank" ? undefined : t.html()) }));
   const tableItems = (): MenuItem[] => [
     ...[[2, 2], [3, 3], [4, 3], [5, 4], [6, 5], [8, 6]].map(([c, r]) => ({ label: tt("dx.tableSize", { c, r }), run: () => insertTable(r, c) })),
     {
@@ -1306,13 +1580,6 @@ export function buildDocs(): HTMLElement {
     { sep: true },
     { label: tt("dx.noSpace"), run: () => blocksStyle((b) => (b.style.paddingTop = b.style.paddingBottom = "")) },
     { label: tt("dx.space6"), run: () => blocksStyle((b) => (b.style.paddingBottom = "6pt")) },
-  ];
-  const stdItems = (): MenuItem[] => [
-    { label: tt("dx.dstu"), hint: "ДСТУ 4163:2020", run: () => applyStandard("dstu") },
-    { label: tt("dx.gost"), hint: "ГОСТ Р 7.0.97-2016", run: () => applyStandard("gost") },
-    { sep: true },
-    { label: tt("dx.pageNumbers"), checked: doc.pageNumbers, run: () => { doc.pageNumbers = !doc.pageNumbers; changed(); } },
-    { label: tt("dx.pageSetup") + "…", run: pageDialog },
   ];
   const keep = saveRange;
   const fileItems = (): MenuItem[] => [
@@ -1386,7 +1653,7 @@ export function buildDocs(): HTMLElement {
               btn("para", "pilcrow", tt("dx.paraMore"), paraDialog),
             ],
           )] },
-          { label: tt("rb.gStyles"), items: [rows([styleSel], [menuBtn(tt("dx.standard"), "check", tt("dx.standardHint"), stdItems)])] },
+          { label: tt("rb.gStyles"), items: [rows([styleSel], [menuBtn(tt("dx.presets"), "saveTemplate", tt("dx.presetsHint"), presetItems)])] },
           { label: tt("rb.gEdit"), items: [
             big("search", tt("of.find"), tt("of.find") + " (Ctrl+F)", () => openFind(false), keep),
             rows(
@@ -1422,9 +1689,9 @@ export function buildDocs(): HTMLElement {
             big("settings", tt("dx.pageSetup"), tt("dx.pageSetup"), pageDialog, keep),
           ] },
           { label: tt("rb.gPara"), items: [big("pilcrow", tt("dx.paragraph"), tt("dx.paraMore"), paraDialog, keep), rows([menuBtn(null, "sliders", tt("dx.paragraph"), paraItems)])] },
-          { label: tt("rb.gStd"), items: [
-            big("check", "ДСТУ", tt("dx.dstu") + " (ДСТУ 4163:2020)", () => applyStandard("dstu"), keep),
-            big("check", "ГОСТ", tt("dx.gost") + " (ГОСТ Р 7.0.97-2016)", () => applyStandard("gost"), keep),
+          { label: tt("rb.gPresets"), items: [
+            bigMenu("saveTemplate", tt("dx.presets"), tt("dx.presetsHint"), presetItems, keep),
+            rows([h("button", { class: "of-btn of-wide", title: tt("dx.prSaveCur"), onmousedown: (e: MouseEvent) => (e.preventDefault(), saveRange()), onclick: () => presetDialog() }, icon("save", 15), tt("dx.prSaveShort"))], [h("button", { class: "of-btn of-wide", title: tt("dx.prManage"), onmousedown: (e: MouseEvent) => (e.preventDefault(), saveRange()), onclick: presetsManager }, icon("sliders", 15), tt("dx.prManageShort"))]),
           ] },
         ],
       },
@@ -1493,7 +1760,9 @@ export function buildDocs(): HTMLElement {
   statusEl = h("div", { class: "dx-status" }, statusInfo, h("div", { class: "of-zctl" }, zb("line", tt("of.zoomOut"), -0.1), zoomRange, zb("plus", tt("of.zoomIn"), 0.1), zoomPct));
   root = h("div", { class: "office docs", hidden: true, style: "--tint: #5c7cfa" }, bar, findBar, scrollEl, statusEl);
   document.execCommand("defaultParagraphSeparator", false, "p");
-  setHtml("<p><br></p>");
+  const look = startLook();
+  Object.assign(doc, { page: look.page, font: look.font, size: look.size, pageNumbers: look.pageNumbers });
+  setHtml(blankHtml(look.preset));
   refreshTitle();
   new ResizeObserver(() => shown && layoutSoon()).observe(scrollEl);
   return root;
