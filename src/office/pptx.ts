@@ -80,10 +80,12 @@ export interface Shape {
   /** a table, a chart: drawn from this HTML */
   html?: string;
   kids?: Shape[];
+  /** a table's own XML (a:tbl), once its cells or rows were edited here */
+  tbl?: XNode;
   /** the shape's XML as read (never changed in place) */
   node?: XNode;
   /** what was edited since it was read */
-  mod?: { xfrm?: boolean; text?: boolean; fill?: boolean; line?: boolean };
+  mod?: { xfrm?: boolean; text?: boolean; fill?: boolean; line?: boolean; tbl?: boolean };
   /** kept for saving only: something this editor does not show (hidden, an ink stroke, …) */
   ghost?: boolean;
   /** a picture added here: its bytes go into the package when saved */
@@ -102,7 +104,15 @@ export interface Slide {
   changed?: boolean;
   /** made by duplicating: these relationship ids are the ones that came along */
   hidden?: boolean;
+  /** the speaker's notes, a line for each paragraph */
+  notes?: string;
+  notesMod?: boolean;
+  /** how the show moves to this slide */
+  transition?: Transition;
+  transMod?: boolean;
 }
+export type Transition = "fade" | "push" | "wipe" | "cover" | "split" | "zoom";
+export const TRANSITIONS: Transition[] = ["fade", "push", "wipe", "cover", "split", "zoom"];
 export interface Deck {
   w: number;
   h: number;
@@ -728,43 +738,13 @@ class Reader {
   frame(n: XNode, part: Part, tpl: Tpl): string {
     const gd = path(n, "graphic", "graphicData");
     const tbl = kid(gd, "tbl");
-    const ctx = tpl.ctx;
     if (!tbl) {
       const uri = gd?.a.uri ?? "";
       const what = uri.includes("chart") ? "chart" : uri.includes("diagram") ? "diagram" : "object";
       return `<div class="sl-obj" data-what="${what}"></div>`;
     }
-    const cols = kids(kid(tbl, "tblGrid"), "gridCol").map((c) => +c.a.w / EMU);
-    const tp = kid(tbl, "tblPr");
-    const styled = !!kid(tp, "tableStyleId") || !!textOf(kid(tp, "tableStyleId"));
-    const acc = ctx.scheme.accent1 ?? "#4472c4";
-    const [ar, ag, ab] = rgbOf(acc);
-    let html = `<table class="sl-tbl"><colgroup>${cols.map((w) => `<col style="width:${w}pt">`).join("")}</colgroup>`;
-    kids(tbl, "tr").forEach((tr, ri) => {
-      html += `<tr style="height:${+tr.a.h / EMU}pt">`;
-      for (const tc of kids(tr, "tc")) {
-        if (tc.a.hMerge === "1" || tc.a.vMerge === "1") continue;
-        const pr = kid(tc, "tcPr");
-        let bg = fillOf(pr, ctx);
-        const header = styled && tp?.a.firstRow === "1" && ri === 0;
-        const base: RunPr = { size: 18, font: ctx.fonts.minor, color: header ? "#ffffff" : ctx.scheme.dk1 ?? "#000000", b: header || undefined };
-        if (bg === undefined && styled) bg = header ? acc : tp?.a.bandRow === "1" && ri % 2 === 1 ? `rgba(${ar},${ag},${ab},0.2)` : `rgba(${ar},${ag},${ab},0.08)`;
-        const paras = readText(kid(tc, "txBody"), [tpl.defStyle], ctx, base) ?? [];
-        const border = styled ? "1px solid #fff" : "1px solid #000";
-        const bd = (side: string, k: string) => {
-          const l = kid(pr, k);
-          if (!l) return `border-${side}:${border}`;
-          const c = fillOf(l, ctx);
-          return c ? `border-${side}:${Math.max(1, +(l.a.w ?? 12700) / EMU)}pt solid ${solidOf(c)}` : `border-${side}:none`;
-        };
-        const ins = [pr?.a.marL ?? 91440, pr?.a.marT ?? 45720, pr?.a.marR ?? 91440, pr?.a.marB ?? 45720].map((v) => +v / EMU);
-        const va = pr?.a.anchor === "ctr" ? "middle" : pr?.a.anchor === "b" ? "bottom" : "top";
-        html += `<td${tc.a.gridSpan ? ` colspan="${tc.a.gridSpan}"` : ""}${tc.a.rowSpan ? ` rowspan="${tc.a.rowSpan}"` : ""} style="${bg ? `background:${bg};` : ""}padding:${ins[1]}pt ${ins[2]}pt ${ins[3]}pt ${ins[0]}pt;vertical-align:${va};${["left:lnL", "right:lnR", "top:lnT", "bottom:lnB"].map((x) => bd(...(x.split(":") as [string, string]))).join(";")}">${parasHtml(paras)}</td>`;
-      }
-      html += "</tr>";
-    });
     void part;
-    return html + "</table>";
+    return tblHtml(tbl, tpl);
   }
 }
 
@@ -772,6 +752,165 @@ export function b64(d: Uint8Array): string {
   let s = "";
   for (let i = 0; i < d.length; i += 0x8000) s += String.fromCharCode(...d.subarray(i, i + 0x8000));
   return btoa(s);
+}
+
+/** a table as HTML: each cell carries its row and column for editing in place */
+function tblHtml(tbl: XNode, tpl: Tpl): string {
+  const ctx = tpl.ctx;
+  const cols = kids(kid(tbl, "tblGrid"), "gridCol").map((c) => +c.a.w / EMU);
+  const tp = kid(tbl, "tblPr");
+  const styled = !!kid(tp, "tableStyleId") || !!textOf(kid(tp, "tableStyleId"));
+  const acc = ctx.scheme.accent1 ?? "#4472c4";
+  const [ar, ag, ab] = rgbOf(acc);
+  let html = `<table class="sl-tbl"><colgroup>${cols.map((w) => `<col style="width:${w}pt">`).join("")}</colgroup>`;
+  kids(tbl, "tr").forEach((tr, ri) => {
+    html += `<tr style="height:${+tr.a.h / EMU}pt">`;
+    kids(tr, "tc").forEach((tc, ci) => {
+      if (tc.a.hMerge === "1" || tc.a.vMerge === "1") return;
+      const pr = kid(tc, "tcPr");
+      let bg = fillOf(pr, ctx);
+      const header = styled && tp?.a.firstRow === "1" && ri === 0;
+      const base: RunPr = { size: 18, font: ctx.fonts.minor, color: header ? "#ffffff" : ctx.scheme.dk1 ?? "#000000", b: header || undefined };
+      if (bg === undefined && styled) bg = header ? acc : tp?.a.bandRow === "1" && ri % 2 === 1 ? `rgba(${ar},${ag},${ab},0.2)` : `rgba(${ar},${ag},${ab},0.08)`;
+      const paras = readText(kid(tc, "txBody"), [tpl.defStyle], ctx, base) ?? [];
+      const border = styled ? "1px solid #fff" : "1px solid #000";
+      const bd = (side: string, k: string) => {
+        const l = kid(pr, k);
+        if (!l) return `border-${side}:${border}`;
+        const c = fillOf(l, ctx);
+        return c ? `border-${side}:${Math.max(1, +(l.a.w ?? 12700) / EMU)}pt solid ${solidOf(c)}` : `border-${side}:none`;
+      };
+      const ins = [pr?.a.marL ?? 91440, pr?.a.marT ?? 45720, pr?.a.marR ?? 91440, pr?.a.marB ?? 45720].map((v) => +v / EMU);
+      const va = pr?.a.anchor === "ctr" ? "middle" : pr?.a.anchor === "b" ? "bottom" : "top";
+      html += `<td data-r="${ri}" data-c="${ci}"${tc.a.gridSpan ? ` colspan="${tc.a.gridSpan}"` : ""}${tc.a.rowSpan ? ` rowspan="${tc.a.rowSpan}"` : ""} style="${bg ? `background:${bg};` : ""}padding:${ins[1]}pt ${ins[2]}pt ${ins[3]}pt ${ins[0]}pt;vertical-align:${va};${["left:lnL", "right:lnR", "top:lnT", "bottom:lnB"].map((x) => bd(...(x.split(":") as [string, string]))).join(";")}">${parasHtml(paras)}</td>`;
+    });
+    html += "</tr>";
+  });
+  return html + "</table>";
+}
+
+// ------------------------------------------------------------------ tables edited here
+const tplCache = new WeakMap<Map<string, Uint8Array>, Map<string, Tpl>>();
+const tblIn = (n: XNode | undefined) => (n?.n === "graphicFrame" ? kid(path(n, "graphic", "graphicData"), "tbl") : undefined);
+/** the table's XML to edit: the shape's own copy, made on the first edit */
+function editTbl(s: Shape): XNode | undefined {
+  if (!s.tbl) {
+    const t = tblIn(s.node);
+    if (t) s.tbl = clone(t);
+  }
+  return s.tbl;
+}
+export const isTable = (s: Shape) => s.kind === "frame" && !!(s.tbl ?? tblIn(s.node));
+/** merged cells: the table's rows and columns are then left as they are */
+export const tableMerged = (s: Shape) => !!(s.tbl ?? tblIn(s.node)) && findAllEl((s.tbl ?? tblIn(s.node))!, "tc").some((c) => c.a.gridSpan || c.a.rowSpan || c.a.hMerge || c.a.vMerge);
+/** the HTML again, after an edit */
+export function refreshTable(deck: Deck, sl: Slide, s: Shape) {
+  const t = s.tbl ?? tblIn(s.node);
+  if (!t) return;
+  let c = tplCache.get(deck.pkg);
+  if (!c) tplCache.set(deck.pkg, (c = new Map()));
+  s.html = tblHtml(t, templateOf(deck.pkg, sl.layout, deck.defStyle, c));
+}
+export function cellText(s: Shape, r: number, c: number): string {
+  const tc = kids(kids(s.tbl ?? tblIn(s.node), "tr")[r], "tc")[c];
+  return kids(kid(tc, "txBody"), "p").map(paraText).join("\n");
+}
+/** a cell's text; false when it was already that */
+export function setCellText(s: Shape, r: number, c: number, text: string): boolean {
+  if (cellText(s, r, c) === text) return false;
+  const tc = kids(kids(editTbl(s), "tr")[r], "tc")[c];
+  if (!tc) return false;
+  let tx = kid(tc, "txBody");
+  if (!tx) {
+    tx = el("a:txBody", {}, [el("a:bodyPr"), el("a:lstStyle"), el("a:p")]);
+    tc.c.unshift(tx);
+  }
+  setPlainText(tx, text);
+  s.mod = { ...s.mod, tbl: true };
+  return true;
+}
+export type TableOp = "rowAbove" | "rowBelow" | "colLeft" | "colRight" | "delRow" | "delCol";
+/** rows and columns added or taken out; the new or nearest cell, or null when nothing changed */
+export function tableOp(s: Shape, op: TableOp, r: number, c: number): { r: number; c: number } | null {
+  if (tableMerged(s)) return null;
+  const t = editTbl(s);
+  if (!t) return null;
+  const trs = kids(t, "tr");
+  const grid = kid(t, "tblGrid");
+  const gcs = kids(grid, "gridCol");
+  if (!grid || !trs.length || !gcs.length) return null;
+  r = Math.max(0, Math.min(r, trs.length - 1));
+  c = Math.max(0, Math.min(c, gcs.length - 1));
+  // ids that PowerPoint keeps per row and column must stay unique: copies go without them
+  const bare = (n: XNode) => {
+    const x = clone(n);
+    x.c = x.c.filter((k) => typeof k === "string" || k.n !== "extLst");
+    return x;
+  };
+  const blank = (tc: XNode) => {
+    const x = bare(tc);
+    const tx = kid(x, "txBody");
+    if (tx) setPlainText(tx, "");
+    return x;
+  };
+  if (op === "rowAbove" || op === "rowBelow") {
+    const src = trs[r];
+    const nr = bare(src);
+    nr.c = nr.c.map((x) => (typeof x === "string" || x.n !== "tc" ? x : blank(x)));
+    const after = op === "rowBelow" ? 1 : 0;
+    t.c.splice(t.c.indexOf(src) + after, 0, nr);
+    s.h += +(src.a.h ?? 0) / EMU;
+    r += after;
+  } else if (op === "colLeft" || op === "colRight") {
+    const after = op === "colRight" ? 1 : 0;
+    const g = gcs[c];
+    grid.c.splice(grid.c.indexOf(g) + after, 0, bare(g));
+    for (const tr of trs) {
+      const tcs = kids(tr, "tc");
+      const src = tcs[Math.min(c, tcs.length - 1)];
+      if (src) tr.c.splice(tr.c.indexOf(src) + after, 0, blank(src));
+    }
+    s.w += +(g.a.w ?? 0) / EMU;
+    c += after;
+  } else if (op === "delRow") {
+    if (trs.length < 2) return null;
+    s.h -= +(trs[r].a.h ?? 0) / EMU;
+    t.c = t.c.filter((x) => x !== trs[r]);
+    r = Math.min(r, trs.length - 2);
+  } else {
+    if (gcs.length < 2) return null;
+    s.w -= +(gcs[c].a.w ?? 0) / EMU;
+    grid.c = grid.c.filter((x) => x !== gcs[c]);
+    for (const tr of trs) {
+      const tc = kids(tr, "tc")[c];
+      if (tc) tr.c = tr.c.filter((x) => x !== tc);
+    }
+    c = Math.min(c, gcs.length - 2);
+  }
+  s.mod = { ...s.mod, tbl: true, xfrm: true };
+  return { r, c };
+}
+/** a table sized with the mouse: its columns and rows take the new size */
+export function scaleTable(s: Shape, fx: number, fy: number) {
+  const t = editTbl(s);
+  if (!t) return;
+  if (Math.abs(fx - 1) > 1e-3) for (const g of kids(kid(t, "tblGrid"), "gridCol")) setAttr(g, "w", Math.round(+(g.a.w ?? 0) * fx));
+  if (Math.abs(fy - 1) > 1e-3) for (const r of kids(t, "tr")) setAttr(r, "h", Math.round(+(r.a.h ?? 0) * fy));
+  s.mod = { ...s.mod, tbl: true };
+}
+const TABLE_STYLE = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}";
+/** a new table: a header row and banded rows in the theme's accent, as a table made in PowerPoint starts */
+export function newTable(deck: Deck, sl: Slide, id: number, rows: number, cols: number): Shape {
+  const w = Math.min(deck.w * 0.8, cols * 120), cw = Math.round((w / cols) * EMU), rh = 370840;
+  const tc = `<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="uk-UA" dirty="0"/></a:p></a:txBody><a:tcPr/></a:tc>`;
+  const x = (deck.w - (cw * cols) / EMU) / 2, y = Math.max(0, (deck.h - (rh * rows) / EMU) / 2);
+  const xml = `<p:graphicFrame ${NS}><p:nvGraphicFramePr><p:cNvPr id="${id}" name="Table ${id}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="${emu(x)}" y="${emu(y)}"/><a:ext cx="${cw * cols}" cy="${rh * rows}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"><a:tableStyleId>${TABLE_STYLE}</a:tableStyleId></a:tblPr><a:tblGrid>${`<a:gridCol w="${cw}"/>`.repeat(cols)}</a:tblGrid>${`<a:tr h="${rh}">${tc.repeat(cols)}</a:tr>`.repeat(rows)}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
+  const n = parseXml(xml);
+  n.k = (n.k ?? []).filter((k) => !k.startsWith("xmlns"));
+  const s: Shape = { id, kind: "frame", name: `Table ${id}`, geom: "rect", x, y, w: (cw * cols) / EMU, h: (rh * rows) / EMU, rot: 0, fill: null, line: null, lineW: 0, paras: null, anchor: "t", inset: [0, 0, 0, 0], wrap: true, node: n, mod: { tbl: true } };
+  editTbl(s);
+  refreshTable(deck, sl, s);
+  return s;
 }
 
 /** the theme, colour map and text styles a slide's layout brings */
@@ -871,7 +1010,63 @@ function readSlide(pkg: Map<string, Uint8Array>, sp: string, node: XNode, reader
     under.push(...reader.shapes(path(tpl.layout.node, "cSld", "spTree"), tpl.layout, tpl, false));
   }
   const shapes = reader.shapes(path(node, "cSld", "spTree"), part, tpl, true);
-  return { shapes, bg, under, layout: lp, path: sp, node, rels: pkg.get(relsPath(sp)) ? parseXml(utf8(pkg.get(relsPath(sp))!)) : undefined, hidden: node.a.show === "0" || undefined };
+  return { shapes, bg, under, layout: lp, path: sp, node, rels: pkg.get(relsPath(sp)) ? parseXml(utf8(pkg.get(relsPath(sp))!)) : undefined, hidden: node.a.show === "0" || undefined, notes: notesOf(pkg, rels), transition: transitionOf(node) };
+}
+/** a paragraph's text, a line break as a new line */
+function paraText(p: XNode): string {
+  let t = "";
+  for (const k of kids(p)) {
+    if (k.n === "r" || k.n === "fld") t += textOf(kid(k, "t"));
+    else if (k.n === "br") t += "\n";
+  }
+  return t;
+}
+const bodyPh = (n: XNode | undefined) => kids(path(n, "cSld", "spTree"), "sp").find((x) => phOf(x)?.type === "body");
+function notesOf(pkg: Map<string, Uint8Array>, rels: Map<string, Rel>): string | undefined {
+  const np = relOfType(rels, "notesSlide")?.target;
+  const body = bodyPh(np ? xmlOf(pkg, np) : undefined);
+  const t = kids(kid(body, "txBody"), "p").map(paraText).join("\n");
+  return t.trim() ? t.replace(/\s+$/, "") : undefined;
+}
+const TRANS_OF: Record<string, Transition> = { fade: "fade", dissolve: "fade", flash: "fade", push: "push", pull: "push", wipe: "wipe", randomBar: "wipe", blinds: "wipe", checker: "wipe", strips: "wipe", cover: "cover", split: "split", circle: "split", diamond: "split", plus: "split", wedge: "split", wheel: "split", zoom: "zoom", newsflash: "zoom" };
+/** the slide's transition: its own, or in an alternate-content block the plain one meant for older readers */
+function transitionOf(sld: XNode): Transition | undefined {
+  const ac = kids(sld, "AlternateContent").find((a) => findAllEl(a, "transition").length);
+  const all = [kid(sld, "transition"), ...(ac ? [...kids(ac, "Choice"), ...kids(ac, "Fallback")].map((x) => kid(x, "transition")) : [])].filter(Boolean) as XNode[];
+  for (const t of all) for (const k of kids(t)) if (TRANS_OF[k.n]) return TRANS_OF[k.n];
+  return all.some((t) => kids(t).some((k) => k.n !== "sndAc" && k.n !== "extLst")) ? "fade" : undefined;
+}
+function setTransition(root: XNode, t: Transition | undefined) {
+  root.c = root.c.filter((x) => typeof x === "string" || (x.n !== "transition" && !(x.n === "AlternateContent" && findAllEl(x, "transition").length)));
+  if (!t) return;
+  const inner = t === "split" ? el("p:split", { orient: "vert", dir: "out" }) : el(`p:${t}`);
+  const at = root.c.findIndex((x) => typeof x !== "string" && (x.n === "timing" || x.n === "extLst"));
+  root.c.splice(at < 0 ? root.c.length : at, 0, el("p:transition", { spd: "med" }, [inner]));
+}
+/** a text body's paragraphs replaced by plain lines, keeping how the first one looked */
+function setPlainText(tx: XNode, text: string) {
+  const p0 = kids(tx, "p")[0];
+  const pPr = kid(p0, "pPr");
+  const rPr = kid(kids(p0, "r")[0], "rPr") ?? kid(p0, "endParaRPr");
+  tx.c = tx.c.filter((x) => typeof x === "string" || x.n !== "p");
+  for (const line of text.split("\n")) {
+    const look = (q: string) => {
+      const n = rPr ? clone(rPr) : el(q, { lang: "uk-UA", dirty: "0" });
+      n.n = q.slice(2);
+      n.q = q;
+      return n;
+    };
+    const p = el("a:p", {}, pPr ? [clone(pPr)] : []);
+    if (line) p.c.push(el("a:r", {}, [look("a:rPr"), el("a:t", {}, [line])]));
+    p.c.push(look("a:endParaRPr"));
+    tx.c.push(p);
+  }
+}
+function relTo(from: string, to: string): string {
+  const a = dirOf(from).split("/").filter(Boolean), b = to.split("/");
+  let i = 0;
+  while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++;
+  return "../".repeat(a.length - i) + b.slice(i).join("/");
 }
 
 /** a new slide on a layout: its placeholders, read as a slide made in PowerPoint would be */
@@ -940,6 +1135,9 @@ const NS = `xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmln
 const CT = "application/vnd.openxmlformats-officedocument.presentationml";
 const emu = (v: number) => String(Math.round(v * EMU));
 const DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+const NOTES_BODY = `<p:sp ${NS}><p:nvSpPr><p:cNvPr id="ID" name="Notes Placeholder"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="uk-UA" dirty="0"/></a:p></p:txBody></p:sp>`;
+const NOTES_SLIDE = `<p:notes ${NS}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>${NOTES_BODY.replace(` ${NS}`, "").replace("ID", "3")}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>`;
+const NOTES_MASTER = `<p:notesMaster ${NS}><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg" idx="2"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="685800" y="1143000"/><a:ext cx="5486400" cy="3086100"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln w="12700"><a:solidFill><a:prstClr val="black"/></a:solidFill></a:ln></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" sz="quarter" idx="3"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="685800" y="4400550"/><a:ext cx="5486400" cy="3600450"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr vert="horz" lIns="91440" tIns="45720" rIns="91440" bIns="45720" rtlCol="0"/><a:lstStyle/><a:p><a:endParaRPr lang="uk-UA"/></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:notesStyle><a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1200" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:notesStyle></p:notesMaster>`;
 const clone = (n: XNode): XNode => structuredClone(n);
 
 function colorEl(c: string): XNode {
@@ -998,6 +1196,11 @@ function shapeXml(s: Shape, nextRel: (bytes: Uint8Array, ext: string) => string)
   const n = clone(s.node);
   const inner = n.n === "AlternateContent" ? undefined : n;
   if (!inner) return n; // an alternate-content shape is kept as it was
+  const gd = inner.n === "graphicFrame" ? path(inner, "graphic", "graphicData") : undefined;
+  if (s.mod.tbl && s.tbl && gd) {
+    const old = kid(gd, "tbl");
+    if (old) gd.c[gd.c.indexOf(old)] = clone(s.tbl);
+  }
   if (s.mod.xfrm) {
     let xf: XNode | undefined;
     if (inner.n === "graphicFrame") {
@@ -1065,6 +1268,14 @@ function newShapeNode(s: Shape, nextRel: (bytes: Uint8Array, ext: string) => str
   const xfrm = `<a:xfrm${s.rot ? ` rot="${Math.round(s.rot * 60000)}"` : ""}${s.flipH ? ' flipH="1"' : ""}${s.flipV ? ' flipV="1"' : ""}><a:off x="${emu(s.x)}" y="${emu(s.y)}"/><a:ext cx="${emu(s.w)}" cy="${emu(s.h)}"/></a:xfrm>`;
   const nm = esc(s.name || "Shape");
   let xml: string;
+  if (s.kind === "grp" && s.kids) {
+    // a group made here: its children are written where they stand on the slide, the group's box their frame
+    const box = `<a:off x="${emu(s.x)}" y="${emu(s.y)}"/><a:ext cx="${emu(s.w)}" cy="${emu(s.h)}"/>`;
+    const g = parseXml(`<p:grpSp ${NS}><p:nvGrpSpPr><p:cNvPr id="${s.id}" name="${nm}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm>${box}${box.replace("a:off", "a:chOff").replace("a:ext", "a:chExt")}</a:xfrm></p:grpSpPr></p:grpSp>`);
+    g.k = (g.k ?? []).filter((k) => !k.startsWith("xmlns"));
+    for (const k of s.kids) g.c.push(shapeXml({ ...k, x: s.x + k.x, y: s.y + k.y, mod: { ...(k.mod ?? {}), xfrm: true } }, nextRel));
+    return g;
+  }
   if (s.kind === "pic" && s.newImg) {
     const rid = nextRel(s.newImg.bytes, s.newImg.ext);
     xml = `<p:pic ${NS}><p:nvPicPr><p:cNvPr id="${s.id}" name="${nm}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>${xfrm}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`;
@@ -1094,7 +1305,7 @@ function newShapeNode(s: Shape, nextRel: (bytes: Uint8Array, ext: string) => str
 
 /** a copy of a shape that saves as a shape of its own */
 export function copyShape(s: Shape, id: number): Shape {
-  const c: Shape = { ...s, id, paras: s.paras ? structuredClone(s.paras) : null, kids: s.kids?.map((k) => ({ ...k })), mod: { ...(s.mod ?? {}), xfrm: true } };
+  const c: Shape = { ...s, id, paras: s.paras ? structuredClone(s.paras) : null, kids: s.kids?.map((k, i) => (s.node ? { ...k } : copyShape(k, id * 100 + i + 1))), tbl: s.tbl ? clone(s.tbl) : undefined, mod: { ...(s.mod ?? {}), xfrm: true } };
   if (c.node) {
     const n = clone(c.node);
     for (const pr of findAllEl(n, "cNvPr")) {
@@ -1151,9 +1362,73 @@ export async function writePptx(deck: Deck): Promise<Uint8Array> {
   let nextMedia = Math.max(0, ...[...pkg.keys()].map((k) => +(/^ppt\/media\/image(\d+)\./.exec(k)?.[1] ?? 0))) + 1;
   let nextRid = Math.max(0, ...kids(prels, "Relationship").map((r) => +(/^rId(\d+)$/.exec(r.a.Id)?.[1] ?? 0))) + 1;
   let nextId = Math.max(255, ...[...oldIds.values()].map(Number)) + 1;
+  const freeRid = () => {
+    while (kids(prels, "Relationship").some((r) => r.a.Id === `rId${nextRid}`)) nextRid++;
+    return `rId${nextRid++}`;
+  };
+  // speaker notes: a notes slide needs the deck's notes master; a deck without one gets one
+  let notesMaster: string | undefined;
+  const masterOfNotes = (): string => {
+    if (notesMaster) return notesMaster;
+    const have = kids(prels, "Relationship").find((r) => r.a.Type.endsWith("/notesMaster"));
+    if (have && pkg.has(resolve(presPath, have.a.Target))) return (notesMaster = resolve(presPath, have.a.Target));
+    const sm = kids(prels, "Relationship").find((r) => r.a.Type.endsWith("/slideMaster"));
+    const theme = sm ? relOfType(relsOf(pkg, resolve(presPath, sm.a.Target)), "theme")?.target : undefined;
+    const tn = Math.max(0, ...[...pkg.keys()].map((k) => +(/^ppt\/theme\/theme(\d+)\.xml$/.exec(k)?.[1] ?? 0))) + 1;
+    const tp = `ppt/theme/theme${tn}.xml`;
+    pkg.set(tp, theme && pkg.get(theme) ? pkg.get(theme)! : te.encode(DECL + themeXml(DESIGNS[0])));
+    add.push({ part: tp, type: "application/vnd.openxmlformats-officedocument.theme+xml" });
+    let mn = 1;
+    while (pkg.has(`ppt/notesMasters/notesMaster${mn}.xml`)) mn++;
+    const mp = `ppt/notesMasters/notesMaster${mn}.xml`;
+    pkg.set(mp, te.encode(DECL + NOTES_MASTER));
+    pkg.set(relsPath(mp), te.encode(DECL + `<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${R}/theme" Target="${relTo(mp, tp)}"/></Relationships>`));
+    add.push({ part: mp, type: `${CT}.notesMaster+xml` });
+    const rid = freeRid();
+    prels.c.push(el("Relationship", { Id: rid, Type: `${R}/notesMaster`, Target: mp.replace(dirOf(presPath), "") }));
+    pres.c = pres.c.filter((x) => typeof x === "string" || x.n !== "notesMasterIdLst");
+    const at = pres.c.findIndex((x) => typeof x !== "string" && x.n === "sldMasterIdLst");
+    pres.c.splice(at + 1, 0, el("p:notesMasterIdLst", {}, [el("p:notesMasterId", { "r:id": rid })]));
+    if (!kid(pres, "notesSz")) {
+      const sz = pres.c.findIndex((x) => typeof x !== "string" && x.n === "sldSz");
+      pres.c.splice(sz < 0 ? pres.c.length : sz + 1, 0, el("p:notesSz", { cx: 6858000, cy: 9144000 }));
+    }
+    return (notesMaster = mp);
+  };
+  const writeNotes = (s: Slide, sp: string, rels: XNode) => {
+    const text = s.notes ?? "";
+    const r = kids(rels, "Relationship").find((x) => x.a.Type.endsWith("/notesSlide"));
+    let np = r ? resolve(sp, r.a.Target) : undefined;
+    let node = np ? xmlOf(pkg, np) : undefined;
+    if (!node) {
+      if (r) rels.c = rels.c.filter((x) => x !== r);
+      if (!text.trim()) return;
+      const mp = masterOfNotes();
+      const nn = Math.max(0, ...[...pkg.keys()].map((k) => +(/^ppt\/notesSlides\/notesSlide(\d+)\.xml$/.exec(k)?.[1] ?? 0))) + 1;
+      np = `ppt/notesSlides/notesSlide${nn}.xml`;
+      node = parseXml(NOTES_SLIDE);
+      pkg.set(relsPath(np), te.encode(DECL + `<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${R}/notesMaster" Target="${relTo(np, mp)}"/><Relationship Id="rId2" Type="${R}/slide" Target="${relTo(np, sp)}"/></Relationships>`));
+      add.push({ part: np, type: `${CT}.notesSlide+xml` });
+      let k = 1;
+      while (kids(rels, "Relationship").some((x) => x.a.Id === `rId${k}`)) k++;
+      rels.c.push(el("Relationship", { Id: `rId${k}`, Type: `${R}/notesSlide`, Target: relTo(sp, np) }));
+    }
+    let body = bodyPh(node);
+    if (!body) {
+      const tree = path(node, "cSld", "spTree");
+      if (!tree) return;
+      body = parseXml(NOTES_BODY.replace("ID", String(Math.max(1, ...findAllEl(tree, "cNvPr").map((c) => +c.a.id || 0)) + 1)));
+      body.k = (body.k ?? []).filter((k) => !k.startsWith("xmlns"));
+      tree.c.push(body);
+    }
+    let tx = kid(body, "txBody");
+    if (!tx) body.c.push((tx = el("p:txBody", {}, [el("a:bodyPr"), el("a:lstStyle"), el("a:p")])));
+    setPlainText(tx, text);
+    pkg.set(np!, te.encode(DECL + writeXml(node)));
+  };
   const ids: XNode[] = [];
   for (const s of deck.slides) {
-    if (s.path && !s.changed && !s.bgMod && !s.shapes.some((x) => x.mod || !x.node)) {
+    if (s.path && !s.changed && !s.bgMod && !s.notesMod && !s.transMod && !s.shapes.some((x) => x.mod || !x.node)) {
       const rid = relByTarget.get(s.path)!;
       ids.push(el("p:sldId", { id: oldIds.get(rid) ?? nextId++, "r:id": rid }));
       continue;
@@ -1188,12 +1463,13 @@ export async function writePptx(deck: Deck): Promise<Uint8Array> {
       cSld.c.unshift(el("p:bg", {}, [el("p:bgPr", {}, [solidFill(solidOf(s.bg) ?? "#ffffff"), el("a:effectLst")])]));
     }
     setAttr(root, "show", s.hidden ? "0" : undefined);
+    if (s.transMod) setTransition(root, s.transition);
+    if (s.notesMod || (fresh && s.notes)) writeNotes(s, sp, rels);
     pkg.set(sp, te.encode(DECL + writeXml(root)));
     pkg.set(relsPath(sp), te.encode(DECL + writeXml(rels)));
     let rid = s.path ? relByTarget.get(s.path) : undefined;
     if (fresh || !rid) {
-      while (kids(prels, "Relationship").some((r) => r.a.Id === `rId${nextRid}`)) nextRid++;
-      rid = `rId${nextRid++}`;
+      rid = freeRid();
       prels.c.push(el("Relationship", { Id: rid, Type: `${R}/slide`, Target: sp.replace(dirOf(presPath), "") }));
       add.push({ part: sp, type: `${CT}.slide+xml` });
     }
@@ -1224,6 +1500,8 @@ export async function writePptx(deck: Deck): Promise<Uint8Array> {
   for (const s of deck.slides) {
     s.changed = false;
     s.bgMod = false;
+    s.notesMod = false;
+    s.transMod = false;
     s.node = parseXml(utf8(pkg.get(s.path!)));
     s.rels = parseXml(utf8(pkg.get(relsPath(s.path!))));
     const tree = kids(path(s.node, "cSld", "spTree")).filter((x) => x.n !== "nvGrpSpPr" && x.n !== "grpSpPr" && x.n !== "extLst");

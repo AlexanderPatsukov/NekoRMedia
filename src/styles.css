@@ -2846,3 +2846,46 @@ button.gb-check { padding: 0; cursor: default; }
 .sl-showbox { position: relative; overflow: hidden; animation: sl-in 0.25s ease; }
 .sl-showend { color: #bbb; font-size: 18px; }
 @keyframes sl-in { from { opacity: 0.4; } to { opacity: 1; } }
+.sl-center { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.sl-center .sl-stage { flex: 1; min-height: 0; }
+.sl-stage.sl-previewing { overflow: hidden; }
+.sl-notes { flex: none; border-top: 1px solid var(--line); background: var(--panel); }
+.sl-notesin { display: block; width: 100%; box-sizing: border-box; height: 84px; min-height: 40px; max-height: 40vh; resize: vertical; border: 0; outline: none; padding: 8px 14px; background: transparent; color: var(--text); font: 13px/1.45 system-ui, sans-serif; }
+.sl-notesin::placeholder { color: var(--text-2); }
+.sl-sel.sl-more { border-style: dashed; }
+.sl-edit .sl-editing-sh .sl-tbl td[contenteditable="true"] { cursor: text; outline: none; }
+.sl-edit .sl-editing-sh .sl-tbl td[contenteditable="true"]:focus { box-shadow: inset 0 0 0 2px #f08c00; }
+.sl-show { overflow: hidden; }
+.sl-show > .sl-showbox { grid-area: 1 / 1; }
+.sl-showbox.out { animation: none; }
+.slt-fade { animation: sl-t-fade 0.7s ease both !important; }
+.slt-push, .slt-cover { animation: sl-t-from-r 0.6s ease both !important; }
+.sl-showbox.slt-pushout { animation: sl-t-to-l 0.6s ease both !important; }
+.slt-wipe { animation: sl-t-wipe 0.7s ease both !important; }
+.slt-split { animation: sl-t-split 0.7s ease both !important; }
+.slt-zoom { animation: sl-t-zoom 0.6s ease both !important; }
+@keyframes sl-t-fade { from { opacity: 0; } }
+@keyframes sl-t-from-r { from { transform: translateX(100%); } }
+@keyframes sl-t-to-l { to { transform: translateX(-100%); } }
+@keyframes sl-t-wipe { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
+@keyframes sl-t-split { from { clip-path: inset(0 50% 0 50%); } to { clip-path: inset(0 0 0 0); } }
+@keyframes sl-t-zoom { from { transform: scale(0.3); opacity: 0; } }
+
+/* Таблиці: діаграми поверх аркуша, автофільтр */
+.sh-charts { position: absolute; overflow: hidden; pointer-events: none; }
+.sh-chart { position: absolute; pointer-events: auto; background: #fff; border: 1px solid #d0d3d8; box-shadow: 0 1px 3px rgba(0,0,0,.12); cursor: move; }
+.sh-chart.sel { border-color: #2f6fd0; box-shadow: 0 0 0 1px #2f6fd0, 0 2px 8px rgba(0,0,0,.18); }
+.sh-chbody, .sh-chbody svg { display: block; pointer-events: none; }
+.sh-chgrip { position: absolute; right: -5px; bottom: -5px; width: 10px; height: 10px; background: #fff; border: 1px solid #2f6fd0; cursor: nwse-resize; display: none; }
+.sh-chart.sel .sh-chgrip { display: block; }
+.sh-fpop { position: fixed; z-index: 1000; width: 250px; padding: 6px; background: var(--panel, #fff); color: var(--text, #222); border: 1px solid var(--line, #c8ccd2); border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.25); display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.sh-fsort { display: flex; align-items: center; gap: 8px; padding: 5px 8px; background: none; border: 0; border-radius: 5px; color: inherit; text-align: left; cursor: pointer; font: inherit; }
+.sh-fsort:hover:not(:disabled) { background: var(--hover, rgba(0,0,0,.06)); }
+.sh-fsort:disabled { opacity: .45; cursor: default; }
+.sh-fsep { height: 1px; background: var(--line, #ddd); margin: 2px 0; }
+.sh-flist { max-height: 220px; overflow: auto; border: 1px solid var(--line, #ddd); border-radius: 5px; padding: 3px 0; }
+.sh-fitem { display: flex; align-items: center; gap: 7px; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
+.sh-fitem span { overflow: hidden; text-overflow: ellipsis; }
+.sh-fitem[hidden] { display: none; }
+.sh-fall { font-weight: 600; }
+.sh-fbtns { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
