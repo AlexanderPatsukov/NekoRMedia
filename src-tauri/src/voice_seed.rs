@@ -143,7 +143,7 @@ fn install(app: &AppHandle) -> Result<Value, String> {
     emit("python", 0.48, String::new());
     if !python(&seed).is_file() {
         let venv = seed.join("venv").to_string_lossy().into_owned();
-        voice::run_logged(uvc(&["venv", &venv, "--python", voice::PYTHON, "--managed-python", "--seed"]), &log, || {})?;
+        voice::run_logged(uvc(&["venv", &venv, "--python", voice::PYTHON, "--seed"]), &log, || {})?;
     }
     voice::cancelled()?;
 
