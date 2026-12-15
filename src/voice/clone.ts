@@ -68,7 +68,7 @@ export function cloneDialog(first: string[] = []) {
     total.textContent = rows.length ? tt("vc.clone.total", { n: clock(s), s: secs(s) }) : tt("vc.clone.empty");
     go.disabled = working || !seed?.installed || s < E.CLONE_MIN;
     trainGo.disabled = working || training || s < E.TRAIN_MIN;
-    trainGo.title = training ? tt("vc.train.already") : s < E.TRAIN_MIN ? tt("vc.train.need") : "";
+    trainGo.title = training ? tt("vc.train.already") : s < E.TRAIN_MIN ? tt("vc.train.need") : s < E.TRAIN_GOOD ? tt("vc.train.few") : "";
     pick.disabled = working;
     sep.disabled = working;
   };
@@ -174,19 +174,34 @@ export function cloneDialog(first: string[] = []) {
   };
 
   // ---------------------------------------------------------------- making the voice
-  const stageText: Record<string, string> = { cut: "vc.clone.st.cut", separate: "vc.clone.st.separate", clean: "vc.clone.st.clean" };
+  const stageText: Record<string, string> = { cut: "vc.clone.st.cut", start: "vc.clone.st.start", separate: "vc.clone.st.separate", clean: "vc.clone.st.clean" };
+  // the stage and how long it has gone on (the engine's first start can take a minute or two)
+  let stageKey = "", since = 0, ticker = 0;
+  const showStage = () => {
+    if (!working || !stageKey) return;
+    const s = Math.floor((Date.now() - since) / 1000);
+    status.textContent = s >= 3 ? `${tt(stageKey)} · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : tt(stageKey);
+  };
+  const setStage = (key: string) => {
+    stageKey = key;
+    since = Date.now();
+    showStage();
+  };
   go.onclick = async () => {
     working = true;
     bar.hidden = false;
     status.className = "vc-st";
-    status.textContent = tt("vc.clone.st.cut");
+    setStage("vc.clone.st.cut");
+    ticker = window.setInterval(showStage, 1000);
     draw();
     try {
       const v = await E.clone(plan());
+      window.clearInterval(ticker);
       working = false;
       dl.close();
       toast(tt("vc.clone.done", { name: v.name }));
     } catch (e) {
+      window.clearInterval(ticker);
       working = false;
       bar.hidden = true;
       draw();
@@ -248,7 +263,7 @@ export function cloneDialog(first: string[] = []) {
     void loadSeed();
   }).then(keep);
   void onEvent<{ stage: string }>("voice-clone-progress", (e) => {
-    if (working && stageText[e.stage]) status.textContent = tt(stageText[e.stage]);
+    if (working && stageText[e.stage]) setStage(stageText[e.stage]);
   }).then(keep);
 
   draw();

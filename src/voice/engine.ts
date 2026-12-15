@@ -150,8 +150,10 @@ export interface TrainEnd {
   early: boolean;
   epoch: number;
 }
-/** Seconds of recording training asks for (the speech in it, pauses cut, has to be 5 min at least) */
-export const TRAIN_MIN = 600;
+/** Seconds of recording training asks for (the speech in it, pauses cut, has to be a minute at least) */
+export const TRAIN_MIN = 90;
+/** Under this much recording the model comes out rougher: the page says so */
+export const TRAIN_GOOD = 600;
 export const trainStart = (plan: TrainPlan) => invoke<void>("voice_train_start", { plan });
 export const trainStop = () => invoke<void>("voice_train_stop");
 export const trainState = () => invoke<TrainState | null>("voice_train_state");

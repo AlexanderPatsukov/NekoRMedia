@@ -22,6 +22,7 @@ let setupEl: HTMLElement;
 let mainEl: HTMLElement;
 let setEl: HTMLDetailsElement;
 let fileSec: HTMLElement;
+let liveEl: HTMLElement;
 let installing = false;
 let failed = "";
 let progress: E.InstallProgress | null = null;
@@ -37,7 +38,8 @@ const size = (n: number) => (n >= 1e9 ? tt("vc.gb", { n: gb(n) }) : tt("vc.mb", 
 export function buildVoice(): HTMLElement {
   setupEl = h("section", { class: "vc-card vc-setup" });
   fileSec = buildFile(ready);
-  mainEl = h("div", { class: "vc-main", hidden: true }, buildTraining(), buildLibrary(ready), buildLive(ready), fileSec);
+  liveEl = buildLive(ready);
+  mainEl = h("div", { class: "vc-main", hidden: true }, buildTraining(), buildLibrary(ready), liveEl, fileSec);
   setEl = h("details", { class: "vc-card vc-set" }) as HTMLDetailsElement;
   setEl.ontoggle = () => setEl.open && void refreshInfo();
   root = h("section", { class: "vc", hidden: true, "aria-label": tt("ws.voice") }, h("div", { class: "vc-body" }, setupEl, mainEl, setEl));
@@ -74,6 +76,9 @@ function render() {
   const ok = ready();
   setupEl.hidden = ok;
   mainEl.hidden = !ok;
+  // the live voice's effects need no engine: before it is downloaded the card stands under the download
+  if (ok && liveEl.parentElement !== mainEl) mainEl.insertBefore(liveEl, fileSec);
+  else if (!ok && liveEl.previousElementSibling !== setupEl) setupEl.after(liveEl);
   renderSetup();
   renderSettings();
 }

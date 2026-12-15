@@ -397,6 +397,11 @@ fn clone(app: &AppHandle, plan: &ClonePlan) -> Result<voice::VoiceItem, String> 
         }
         // 2. the voice off the music and noise
         if plan.separate {
+            // the engine starts first if it isn't running (the first time, a minute or two): the page says so
+            if voice::engine_addr(Which::Main).is_none() {
+                stage("start");
+                voice::engine_call(app, Which::Main, "status", json!({}), Duration::from_secs(600))?;
+            }
             stage("separate");
             check()?;
             let p = voice::engine_call(app, Which::Main, "separate", json!({ "job": "clone", "input": all, "outDir": work.join("parts") }), Duration::from_secs(3600))?;

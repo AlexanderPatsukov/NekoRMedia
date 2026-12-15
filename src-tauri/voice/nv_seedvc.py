@@ -420,6 +420,10 @@ def cancel(args):
 
 RATE = 48000
 live = {"st": None, "busy": threading.Lock()}
+# the diffusion steps asked for live (more is cleaner and slower); a card that can't keep up gets fewer, down to the least
+LIVE_STEPS, LEAST_STEPS = 24, 8
+# of a block's time, what converting it may take
+BUDGET = 0.6
 
 
 class LiveState:
@@ -430,7 +434,7 @@ class LiveState:
         sr = ms.sr
         self.zc = sr // 50  # 20 ms at the model's rate
         self.n = max(5, int(round(float(block_ms) / 20)))  # the block in 20 ms steps (at least 100 ms)
-        self.steps = int(args.get("steps", 10))
+        self.steps = int(args.get("steps", LIVE_STEPS))
         self.cfg = cfg_rate(args)
         self.gate = float(args.get("gateDb", -50))
         z = self.zc
@@ -543,7 +547,7 @@ def live_start(args):
         raise RuntimeError("busy")
     try:
         ms = models("live")
-        ref = best_window(reference(args["voice"], ms.sr), ms.sr, float(args.get("prompt", 4.0)))
+        ref = best_window(reference(args["voice"], ms.sr), ms.sr, float(args.get("prompt", 6.0)))
         with torch.no_grad():
             prompt = ms.prompt(ref)
         block_ms = max(100, min(1000, int(args.get("blockMs", 200))))
@@ -551,6 +555,11 @@ def live_start(args):
         noise = lambda: torch.from_numpy((np.random.default_rng(1).standard_normal(st.block48) * 0.05).astype("float32")).to(st.dev)  # noqa: E731
         st.hold = 99
         ms_ = min(_live_ms(st, noise()) for _ in range(3))
+        # too slow for the block: fewer steps first (the time is mostly the steps'), then a bigger block
+        while ms_ > st.n * 20 * BUDGET and st.steps > LEAST_STEPS:
+            st.steps = max(LEAST_STEPS, int(st.steps * st.n * 20 * BUDGET / ms_))
+            ms_ = min(_live_ms(st, noise()) for _ in range(2))
+        args = {**args, "steps": st.steps}
         # a card that needs more than about 2/3 of a block to convert one would fall behind: grow the block
         if args.get("autoBlock", True):
             for _ in range(3):
@@ -563,7 +572,7 @@ def live_start(args):
         st = LiveState(ms, prompt, st.n * 20, args)
         live["st"] = st
         live["voice"] = args["voice"]
-        return {"ok": True, "block": st.block48, "rate": RATE, "warmupMs": float(ms_), "device": str(st.dev), "index": False}
+        return {"ok": True, "block": st.block48, "rate": RATE, "warmupMs": float(ms_), "device": str(st.dev), "index": False, "steps": st.steps}
     except BaseException:
         live["st"] = None
         lock.release()

@@ -36,8 +36,9 @@ pub const PRETRAINED: &[(&str, &str)] = &[
     ("https://huggingface.co/IAHispano/Applio/resolve/main/Resources/pretrained_v2/f0G40k.pth", "applio/rvc/models/pretraineds/hifi-gan/f0G40k.pth"),
     ("https://huggingface.co/IAHispano/Applio/resolve/main/Resources/pretrained_v2/f0D40k.pth", "applio/rvc/models/pretraineds/hifi-gan/f0D40k.pth"),
 ];
-/// Less speech than this (after the pauses are cut) makes a model that barely sounds like anyone
-pub const MIN_SECONDS: f64 = 300.0;
+/// Less speech than this (after the pauses are cut) makes a model that barely sounds like anyone; a few minutes
+/// already work, only rougher than 10+ (the page says so)
+pub const MIN_SECONDS: f64 = 60.0;
 /// The checkpoint "stop and save" can fall back to is kept this often (every epoch would write ~1 GB each time)
 pub const SAVE_EVERY: u32 = 5;
 

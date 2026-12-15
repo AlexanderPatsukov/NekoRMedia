@@ -2,6 +2,8 @@
 // The sound never passes through the page: the microphone effect (nv-micfx) hands it to Rust (voice_live.rs), which
 // sends it through the engine and back. Here are its switch, settings, meters and global hotkey. The hotkey is heard
 // while another program is in front, so the tab is made at launch when one is set (main.ts).
+// Around the engine are the effects with no model (voicefx.rs): noise suppression, pitch, equalizer, robot and the
+// rest; with no voice chosen they work on the microphone alone, without the engine.
 import { register as registerShortcut, unregister as unregisterShortcut } from "@tauri-apps/plugin-global-shortcut";
 import { invoke, log } from "../applog";
 import { api, isTauri, onEvent, type MicfxMic, type MicfxStatus, type CapAudioDevice } from "../backend";
@@ -13,7 +15,40 @@ import * as E from "./engine";
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 const KEY = "nv.voice.live";
 
+/** The effects with no model (voicefx.rs): semitones, dB for the bands, 0..1 for the rest. */
+export interface Fx {
+  denoise: boolean;
+  shift: number;
+  low: number;
+  mid: number;
+  high: number;
+  robot: number;
+  radio: number;
+  drive: number;
+  chorus: number;
+  echo: number;
+  reverb: number;
+}
+type FxKey = Exclude<keyof Fx, "denoise">;
+const FX0: Fx = { denoise: true, shift: 0, low: 0, mid: 0, high: 0, robot: 0, radio: 0, drive: 0, chorus: 0, echo: 0, reverb: 0 };
+/** Ready mixes: each sets every effect (what it leaves out is off); the noise suppression stays as it is. */
+export const PRESETS: Record<string, Partial<Fx>> = {
+  none: {},
+  robot: { robot: 0.85, chorus: 0.2, mid: 3 },
+  demon: { shift: -6, low: 6, drive: 0.35, reverb: 0.35 },
+  chipmunk: { shift: 7, high: 3 },
+  giant: { shift: -4, low: 5, reverb: 0.45 },
+  alien: { shift: 4, robot: 0.4, chorus: 0.7 },
+  radio: { radio: 0.9, drive: 0.15 },
+  megaphone: { radio: 0.6, drive: 0.55, mid: 6 },
+  cave: { echo: 0.55, reverb: 0.7 },
+  hall: { reverb: 0.5, chorus: 0.15 },
+};
+export const presetFx = (k: string, denoise: boolean): Fx => ({ ...FX0, ...PRESETS[k], denoise });
+const presetOf = (f: Fx) => Object.keys(PRESETS).find((k) => (Object.keys(FX0) as FxKey[]).every((x) => x === ("denoise" as string) || presetFx(k, f.denoise)[x] === f[x])) ?? "";
+
 export interface LiveOpts {
+  /** empty: no voice, the effects alone */
   voice: string;
   pitch: number;
   indexRate: number;
@@ -25,6 +60,7 @@ export interface LiveOpts {
   monitorVolume: number;
   hotkey: string;
   mic: string;
+  fx: Fx;
 }
 export interface Meter {
   state: "off" | "starting" | "waiting" | "on" | "error";
@@ -41,8 +77,9 @@ export interface Meter {
   monitorError: string;
 }
 
-const DEF: LiveOpts = { voice: "", pitch: 0, indexRate: 0.5, gateDb: -50, volume: 1, blockMs: 200, monitor: false, monitorDevice: "", monitorVolume: 0.8, hotkey: "", mic: "" };
-export const opts: LiveOpts = { ...DEF, ...(JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<LiveOpts>) };
+const DEF: LiveOpts = { voice: "", pitch: 0, indexRate: 0.5, gateDb: -50, volume: 1, blockMs: 200, monitor: false, monitorDevice: "", monitorVolume: 0.8, hotkey: "", mic: "", fx: { ...FX0 } };
+const stored = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<LiveOpts>;
+export const opts: LiveOpts = { ...DEF, ...stored, fx: { ...FX0, ...stored.fx } };
 const save = () => localStorage.setItem(KEY, JSON.stringify(opts));
 let meter: Meter = { state: "off", voice: "", inDb: -100, outDb: -100, ms: 0, blockMs: 0, latencyMs: 0, load: 0, late: false, error: "", device: "", monitorError: "" };
 let fx: MicfxStatus | null = null;
@@ -66,6 +103,7 @@ const toRust = (o: LiveOpts) => ({
   monitor: o.monitor,
   monitorDevice: o.monitorDevice || null,
   monitorVolume: o.monitorVolume,
+  fx: o.fx,
 });
 
 /** The effect is on a microphone and new enough; otherwise a code for the reason. */
@@ -79,9 +117,9 @@ export async function effectState(): Promise<"ok" | "unsupported" | "noEffect" |
 
 export async function liveStart(change: Partial<LiveOpts> = {}): Promise<{ blockMs: number; device: string }> {
   Object.assign(opts, change);
-  if (!opts.voice || !E.byId(opts.voice)) opts.voice = E.list()[0]?.id ?? "";
+  // a voice that is gone: the effects alone
+  if (opts.voice && !E.byId(opts.voice)) opts.voice = "";
   save();
-  if (!opts.voice) throw new Error("noVoice");
   const r = await invoke<{ blockMs: number; device: string }>("voice_live_start", { opts: toRust(opts) });
   return r;
 }
@@ -114,7 +152,7 @@ export function liveErr(e: unknown): string {
 
 async function toggle(on: boolean) {
   if (busy) return;
-  if (on && !ready()) return void toast(tt("vc.err.noEngine"), "error");
+  if (on && opts.voice && !ready()) return void toast(tt("vc.err.noEngine"), "error");
   busy = true;
   sync();
   try {
@@ -165,7 +203,26 @@ let el: {
   outBar: HTMLElement;
   stats: HTMLElement;
   st: HTMLElement;
+  denoise: HTMLInputElement;
+  presets: Record<string, HTMLButtonElement>;
+  fxRanges: Record<string, HTMLInputElement>;
+  fxVals: Record<string, HTMLElement>;
 } | null = null;
+
+const FX_SLIDERS: { key: FxKey; min: number; max: number; step: number }[] = [
+  { key: "shift", min: -12, max: 12, step: 1 },
+  { key: "low", min: -12, max: 12, step: 1 },
+  { key: "mid", min: -12, max: 12, step: 1 },
+  { key: "high", min: -12, max: 12, step: 1 },
+  { key: "robot", min: 0, max: 1, step: 0.05 },
+  { key: "radio", min: 0, max: 1, step: 0.05 },
+  { key: "drive", min: 0, max: 1, step: 0.05 },
+  { key: "chorus", min: 0, max: 1, step: 0.05 },
+  { key: "echo", min: 0, max: 1, step: 0.05 },
+  { key: "reverb", min: 0, max: 1, step: 0.05 },
+];
+const showFx = (k: FxKey, v: number) => (k === "shift" ? (v > 0 ? `+${v}` : String(v)) : k === "low" || k === "mid" || k === "high" ? tt("vc.live.db", { n: v > 0 ? `+${v}` : v }) : `${Math.round(v * 100)}%`);
+const setFx = (fx: Fx) => void liveSet({ fx }).catch((x) => toast(liveErr(x), "error"));
 
 type Slider = { key: "pitch" | "indexRate" | "gateDb" | "volume" | "blockMs" | "monitorVolume"; min: number; max: number; step: number; label: string; hint: string };
 const SLIDERS: Slider[] = [
@@ -197,6 +254,24 @@ export function buildLive(engineReady: () => boolean): HTMLElement {
     ranges[s.key] = r;
     if (s.key !== "monitorVolume") rows.push(h("label", { class: "vc-l", title: tt(s.hint) }, tt(s.label)), h("div", { class: "vc-row" }, r, vals[s.key]));
   }
+  const fxRanges: Record<string, HTMLInputElement> = {};
+  const fxVals: Record<string, HTMLElement> = {};
+  const fxRows: HTMLElement[] = [];
+  for (const s of FX_SLIDERS) {
+    const r = h("input", { type: "range", class: "vc-range", min: s.min, max: s.max, step: s.step, value: opts.fx[s.key], "aria-label": tt(`vc.fx.${s.key}`) }) as HTMLInputElement;
+    fxVals[s.key] = h("span", { class: "vc-val" });
+    r.oninput = () => {
+      fxVals[s.key].textContent = showFx(s.key, Number(r.value));
+      setFx({ ...opts.fx, [s.key]: Number(r.value) });
+      sync(false);
+    };
+    fxRanges[s.key] = r;
+    fxRows.push(h("label", { class: "vc-l", title: tt(`vc.fx.${s.key}T`) }, tt(`vc.fx.${s.key}`)), h("div", { class: "vc-row" }, r, fxVals[s.key]));
+  }
+  const presets: Record<string, HTMLButtonElement> = {};
+  for (const k of Object.keys(PRESETS)) {
+    presets[k] = h("button", { class: "btn btn-sm", "aria-pressed": "false", onclick: () => (setFx(presetFx(k, opts.fx.denoise)), sync(false)) }, tt(`vc.fx.p.${k}`)) as HTMLButtonElement;
+  }
   const e = (el = {
     card: h("section", { class: "vc-card vc-live" }),
     fx: h("div", { class: "vc-live-fx" }),
@@ -215,7 +290,12 @@ export function buildLive(engineReady: () => boolean): HTMLElement {
     outBar: h("i", {}),
     stats: h("div", { class: "vc-live-stats" }),
     st: h("div", { class: "vc-st", role: "status" }),
+    denoise: h("input", { type: "checkbox", checked: opts.fx.denoise }) as HTMLInputElement,
+    presets,
+    fxRanges,
+    fxVals,
   });
+  e.denoise.onchange = () => (setFx({ ...opts.fx, denoise: e.denoise.checked }), sync(false));
   e.sw.append(h("span", { class: "vc-live-knob" }), e.swText);
   e.sw.onclick = () => void toggle(!isOn());
   e.fxBtn.onclick = () => void putEffect();
@@ -260,9 +340,18 @@ export function buildLive(engineReady: () => boolean): HTMLElement {
       e.voice,
       ...rows,
       h("span", {}),
+      h("label", { class: "vc-check", title: tt("vc.fx.denoiseT") }, e.denoise, h("span", {}, tt("vc.fx.denoise"))),
+      h("span", {}),
       h("div", { class: "vc-row" }, h("label", { class: "vc-check", title: tt("vc.live.monT") }, e.mon, h("span", {}, tt("vc.live.mon"))), e.monDev, ranges.monitorVolume, vals.monitorVolume),
       h("label", { class: "vc-l", title: tt("vc.live.hkT") }, tt("vc.live.hk")),
       h("div", { class: "vc-row" }, e.hk, h("button", { class: "btn btn-sm", onclick: () => void setCombo("") }, tt("vc.live.hkClear"))),
+    ),
+    h(
+      "div",
+      { class: "vc-fx" },
+      h("div", { class: "vc-head" }, h("h4", {}, tt("vc.fx.t")), h("span", { class: "vc-hint" }, tt("vc.fx.d"))),
+      h("div", { class: "vc-row vc-fx-presets", role: "group", "aria-label": tt("vc.fx.presets") }, ...Object.values(presets)),
+      h("div", { class: "vc-grid2" }, ...fxRows),
     ),
     h(
       "div",
@@ -289,10 +378,27 @@ async function setCombo(c: string) {
   sync();
 }
 
+// Right after the effect is put on, Windows restarts its sound service and lists no microphones for a few seconds:
+// an empty list is asked for again a few times.
+let micTimer = 0;
+let micTries = 0;
+async function loadMics() {
+  window.clearTimeout(micTimer);
+  mics = await api.micfxMics().catch((e) => (log("warn", "voice-live", `microphones: ${String(e)}`), []));
+  if (mics.length) micTries = 0;
+  else if (micTries++ < 10) micTimer = window.setTimeout(() => void loadMics().then(() => sync()), 1500);
+}
+
 /** The microphones, speakers and the effect's state again (on showing the tab). */
 export async function refresh() {
   if (!el) return;
-  [mics, speakers] = await Promise.all([api.micfxMics().catch(() => []), api.captureDevices().then((d) => d.speakers).catch(() => [])]);
+  micTries = 0;
+  // the speakers come with the screens and cameras (slower): they don't hold up the microphones
+  void api
+    .captureDevices()
+    .then((d) => ((speakers = d.speakers), sync()))
+    .catch(() => {});
+  await loadMics();
   await effectState();
   await liveState();
   sync();
@@ -338,17 +444,30 @@ function sync(lists = true) {
   e.fxBtn.disabled = busy || !mics.length;
   // the voices
   const vs = E.list();
-  if (!vs.some((v) => v.id === opts.voice)) opts.voice = vs[0]?.id ?? "";
-  if (lists) e.voice.replaceChildren(...(vs.length ? vs.map((v) => h("option", { value: v.id, selected: v.id === opts.voice }, v.name)) : [h("option", { value: "" }, tt("vc.file.noVoices"))]));
+  if (opts.voice && !vs.some((v) => v.id === opts.voice)) opts.voice = "";
+  if (lists) e.voice.replaceChildren(h("option", { value: "", selected: !opts.voice }, tt("vc.fx.noVoice")), ...vs.map((v) => h("option", { value: v.id, selected: v.id === opts.voice }, v.name)));
   for (const s of [...SLIDERS.map((x) => x.key), "monitorVolume" as const]) {
     if (document.activeElement !== e.ranges[s]) e.ranges[s].value = String(opts[s]);
     e.vals[s].textContent = show(s, Number(e.ranges[s].value));
   }
   // an instant clone speaks at its reference's own pitch: Seed-VC has no semitone shift
   const instant = E.byId(opts.voice)?.kind === "instant";
-  e.ranges.pitch.disabled = instant;
+  e.ranges.pitch.disabled = instant || !opts.voice;
+  e.ranges.indexRate.disabled = !opts.voice;
+  e.ranges.blockMs.disabled = !opts.voice;
   e.ranges.pitch.title = instant ? tt("vc.instantPitch") : "";
-  if (instant) e.vals.pitch.textContent = "—";
+  if (instant || !opts.voice) e.vals.pitch.textContent = "—";
+  // the effects
+  e.denoise.checked = opts.fx.denoise;
+  for (const s of FX_SLIDERS) {
+    if (document.activeElement !== e.fxRanges[s.key]) e.fxRanges[s.key].value = String(opts.fx[s.key]);
+    e.fxVals[s.key].textContent = showFx(s.key, Number(e.fxRanges[s.key].value));
+  }
+  const pre = presetOf(opts.fx);
+  for (const [k, b] of Object.entries(e.presets)) {
+    b.classList.toggle("on", k === pre);
+    b.setAttribute("aria-pressed", String(k === pre));
+  }
   e.mon.checked = opts.monitor;
   if (lists) e.monDev.replaceChildren(h("option", { value: "" }, tt("vc.live.monDefault")), ...speakers.map((d) => h("option", { value: d.id, selected: d.id === opts.monitorDevice }, d.name)));
   e.monDev.disabled = e.ranges.monitorVolume.disabled = !opts.monitor;
@@ -356,13 +475,16 @@ function sync(lists = true) {
   // the switch
   e.sw.classList.toggle("on", on);
   e.sw.setAttribute("aria-checked", String(on));
-  e.sw.disabled = busy || meter.state === "starting" || (!on && (state !== "ok" || !opts.voice));
+  e.sw.disabled = busy || meter.state === "starting" || (!on && state !== "ok");
   e.swText.textContent = tt(on ? "vc.live.on" : "vc.live.off");
   // meters
   e.inBar.style.width = on ? pct(meter.inDb) : "0%";
   e.outBar.style.width = on ? pct(meter.outDb) : "0%";
   e.stats.hidden = meter.state !== "on";
-  e.stats.textContent = tt("vc.live.stats", { lat: Math.round(meter.latencyMs), ms: Math.round(meter.ms), load: Math.round(meter.load * 100), dev: meter.device === "cpu" ? tt("vc.live.cpu") : tt("vc.live.gpu") });
+  e.stats.textContent =
+    meter.device === "fx"
+      ? tt("vc.live.statsFx", { lat: Math.round(meter.latencyMs) })
+      : tt("vc.live.stats", { lat: Math.round(meter.latencyMs), ms: Math.round(meter.ms), load: Math.round(meter.load * 100), dev: meter.device === "cpu" ? tt("vc.live.cpu") : tt("vc.live.gpu") });
   e.stats.classList.toggle("bad", meter.late || meter.load > 0.9);
   e.st.className = meter.state === "error" || meter.late ? "vc-st bad" : "vc-st";
   e.st.textContent =

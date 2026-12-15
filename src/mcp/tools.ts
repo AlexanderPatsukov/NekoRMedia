@@ -981,7 +981,7 @@ export const TOOLS: Tool[] = [
     name: "voice_live",
     title: "Live voice",
     description:
-      "The live voice changer: the person's microphone changed into one of the voices while Discord, a game or a call listens to it. on true starts it (with voice, an id from voice_list, or the last one), on false stops it and the microphone sounds as before; without on it only changes the given settings and reports the state. pitch is in semitones (-12..12), similarity 0..1, volume 0..2. The state says off, starting, waiting (no program listens to the microphone yet), on or error, with the latency in ms. Needs the voice engine and the microphone effect, which the person puts on in the Voice tab (it asks for the administrator).",
+      "The live voice changer: the person's microphone changed into one of the voices while Discord, a game or a call listens to it. on true starts it (with voice, an id from voice_list, or the last one; voice \"none\" uses no voice model, only the effects), on false stops it and the microphone sounds as before; without on it only changes the given settings and reports the state. pitch is in semitones (-12..12), similarity 0..1, volume 0..2. effect is a ready mix with no model, on top of the voice or alone: none, robot, demon, chipmunk, giant, alien, radio, megaphone, cave, hall. The state says off, starting, waiting (no program listens to the microphone yet), on or error, with the latency in ms. Needs the voice engine and the microphone effect, which the person puts on in the Voice tab (it asks for the administrator).",
     inputSchema: obj(
       {
         on: { type: "boolean", description: "start (true) or stop (false); leave out to only change settings or read the state" },
@@ -989,6 +989,7 @@ export const TOOLS: Tool[] = [
         pitch: int("semitones, -12..12"),
         similarity: num("0..1, how much like the voice"),
         volume: num("0..2, the changed voice's loudness"),
+        effect: { type: "string", enum: ["none", "robot", "demon", "chipmunk", "giant", "alien", "radio", "megaphone", "cave", "hall"], description: "a ready effect mix (no model)" },
       },
       [],
     ),
@@ -1003,8 +1004,14 @@ export const TOOLS: Tool[] = [
       if (sim !== undefined) change.indexRate = clamp(sim, 0, 1);
       const vol = optNum(a, "volume");
       if (vol !== undefined) change.volume = clamp(vol, 0, 2);
+      const fxName = optStr(a, "effect");
+      if (fxName) {
+        if (!(fxName in L.PRESETS)) throw new Error(`no effect ${fxName}`);
+        change.fx = L.presetFx(fxName, L.opts.fx.denoise);
+      }
       const id = optStr(a, "voice");
-      if (id) {
+      if (id === "none") change.voice = "";
+      else if (id) {
         await E.refresh();
         const v = E.byId(id) ?? E.list().find((x) => x.name.toLowerCase() === id.toLowerCase());
         if (!v) throw new Error(`no voice ${id}: voice_list lists them`);
@@ -1014,15 +1021,16 @@ export const TOOLS: Tool[] = [
       const why = { unsupported: "the live voice works on Windows only", noEffect: "the microphone effect is not on: the person puts it on in the Voice tab (Live voice)", effectOld: "the microphone effect is an old version: the person updates it in the Voice tab (Live voice)" };
       try {
         if (a.on === true) {
-          if (!(await E.info()).installed) throw new Error("the voice engine is not downloaded: the person downloads it in the Voice tab");
-          await E.ensure();
+          const model = (change.voice ?? L.opts.voice) !== "";
+          if (model && !(await E.info()).installed) throw new Error("the voice engine is not downloaded: the person downloads it in the Voice tab");
+          if (model) await E.ensure();
           const fx = await L.effectState();
           if (fx !== "ok") throw new Error(why[fx]);
           await L.liveStart(change);
         } else if (a.on === false) {
           await L.liveStop();
         } else if (Object.keys(change).length) {
-          if (change.voice && change.voice !== L.opts.voice && (await L.liveState()).meter.state !== "off") await L.liveStart(change);
+          if (change.voice !== undefined && change.voice !== L.opts.voice && (await L.liveState()).meter.state !== "off") await L.liveStart(change);
           else await L.liveSet(change);
         }
       } catch (e) {
@@ -1033,7 +1041,8 @@ export const TOOLS: Tool[] = [
       const { meter, opts } = await L.liveState();
       return {
         state: meter.state,
-        voice: E.byId(opts.voice)?.name ?? opts.voice,
+        voice: opts.voice ? (E.byId(opts.voice)?.name ?? opts.voice) : "none",
+        effect: Object.keys(L.PRESETS).find((k) => JSON.stringify(L.presetFx(k, opts.fx.denoise)) === JSON.stringify(opts.fx)) ?? "custom",
         pitch: opts.pitch,
         similarity: opts.indexRate,
         volume: opts.volume,
