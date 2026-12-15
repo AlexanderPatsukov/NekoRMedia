@@ -503,7 +503,7 @@ fn install(app: &AppHandle, gpu: bool) -> Result<Value, String> {
     if !python(&engine).is_file() {
         run_logged(uvc(&["python", "install", PYTHON, "--no-registry", "--no-bin"]), &log, || {})?;
         cancelled()?;
-        run_logged(uvc(&["venv", "venv", "--python", PYTHON, "--managed-python", "--seed"]), &log, || {})?;
+        run_logged(uvc(&["venv", "venv", "--python", PYTHON, "--seed"]), &log, || {})?;
     }
 
     // 3. Applio's code at the pinned commit
