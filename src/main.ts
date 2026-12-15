@@ -346,6 +346,8 @@ function applyWorkspace(id: WsId) {
   }
   // a whole-window tab is a program of its own: the video project's name, settings and Export are not its business
   topbar.classList.toggle("solo", fullTab(id));
+  // …but the home screen keeps the app's settings (language, autosave) at hand
+  topbar.classList.toggle("at-home", id === "home");
   for (const [k, show] of Object.entries(SHOW) as [AppId, (v: boolean) => void][]) if (built.has(k)) show(k === a);
   try {
     localStorage.setItem(LAST_KEY, id);
@@ -768,12 +770,22 @@ const COMMANDS: Record<Cmd, () => void> = {
   freeze: () => void freezeFrame(),
 };
 
+/** Text is selected (not just a caret) inside an open dialog. */
+function textPickedInDialog(): boolean {
+  const s = getSelection();
+  if (!s || s.isCollapsed || !s.toString().trim()) return false;
+  const at = (n: Node | null) => (n instanceof Element ? n : n?.parentElement)?.closest("dialog[open]");
+  return !!at(s.anchorNode) || !!at(s.focusNode);
+}
+
 /** A thumbnail is a single still frame: timeline-only commands do nothing there. */
 const THUMB_CMDS = new Set<Cmd>(["undo", "redo", "copy", "cut", "paste", "selectAll", "deselect", "save", "saveAs", "open", "new", "import", "export", "lift", "rippleDelete", "help", "grabFrame"]);
 
 document.addEventListener("keydown", (e) => {
   // the office programs take their keys in their own page and grid
   if (docsActive() || sheetsActive() || slidesActive()) return;
+  // Ctrl+C with text picked out in a dialog copies that text (an address, a key), not the clips or the picture
+  if ((e.ctrlKey || e.metaKey) && e.code === "KeyC" && textPickedInDialog()) return;
   // the Paint tab has its own keys (and must not start playback or cut clips)
   if (paintActive()) {
     if (document.querySelector("dialog[open]") || isTyping(e)) return;

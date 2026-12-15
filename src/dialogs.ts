@@ -164,7 +164,7 @@ export function settingsDialog() {
     field(t("auto.every"), autoEvery),
     h("label", { class: "check-line" }, autoFile, h("span", {}, t("auto.file"))),
     h("p", { class: "keys-note", style: "margin:0" }, t("auto.explain")),
-    field(t("mcp.setting"), h("div", { class: "form-row" }, h("button", { class: "btn btn-sm", onclick: () => void mcpDialog() }, icon("sparkle", 13), t("mcp.open")))),
+    field(t("mcp.setting"), h("div", { class: "form-row" }, h("button", { class: "btn btn-sm mcp-own", onclick: () => void mcpDialog() }, icon("sparkle", 13), t("mcp.open")))),
   );
   const d = dialog(t("settings.title"), body, [h("button", { class: "btn primary", onclick: () => d.close() }, t("dlg.close"))]);
 }
@@ -315,7 +315,10 @@ export async function exportDialog() {
   const st = status ?? (await loadStatus());
   const enc = st?.encoders ?? ["libx264"];
   const base = (S.path?.split(/[\\/]/).pop()?.replace(/\.nekov$/i, "") ?? p.name) || "export";
-  let output = localStorage.getItem("nv.exportDir") ? `${localStorage.getItem("nv.exportDir")}\\${base}.mp4` : "";
+  const dir = localStorage.getItem("nv.exportDir");
+  let output = dir ? `${dir}\\${base}.mp4` : "";
+  // the suggested name is never one of the files the project plays from (Downloads\Untitled.mp4 for "Untitled")
+  for (let n = 2; output && sourceOf(p, output); n++) output = `${dir}\\${base} (${n}).mp4`;
   const outEl = h("input", { class: "inp grow", value: output, placeholder: "C:\\Videos\\my-video.mp4", spellcheck: false }) as HTMLInputElement;
   const browse = h("button", { class: "btn" }, t("exp.browse"));
   const presetSel = select(PRESETS.map((x) => [x.id, x.label]), localStorage.getItem("nv.exportPreset") ?? "yt", () => applyPreset());
@@ -474,7 +477,7 @@ export async function exportDialog() {
 
   queueBtn.addEventListener("click", async () => {
     const req = settings();
-    if (!req) return;
+    if (!req || !(await mayWriteTo(req.output, p))) return;
     queueBtn.disabled = true;
     await prepareRequest(req, p);
     queueBtn.disabled = false;
@@ -485,7 +488,7 @@ export async function exportDialog() {
   startBtn.addEventListener("click", async () => {
     if (exporting || queueRunning()) return;
     const req = settings();
-    if (!req) return;
+    if (!req || !(await mayWriteTo(req.output, p))) return;
     exporting = true;
     prog.hidden = false;
     startBtn.disabled = true;
@@ -512,6 +515,39 @@ export async function exportDialog() {
     exporting = false;
     startBtn.disabled = false;
     cancelBtn.textContent = t("dlg.close");
+  });
+}
+
+/** a Windows path as the file system sees it: one separator between names, no "." steps, any case */
+const pathKey = (p: string) =>
+  p
+    .trim()
+    .replace(/[\\/]+/g, "\\")
+    .replace(/\\(\.\\)+/g, "\\")
+    .replace(/\\$/, "")
+    .toLowerCase();
+const samePath = (a: string, b: string) => pathKey(a) === pathKey(b);
+/** the project plays from this file (a clip's video or sound, a picture) */
+function sourceOf(p: Project, path: string): boolean {
+  return p.media.some((m) => m.path && samePath(m.path, path));
+}
+/** Export may write here: never over a file the project plays from, and over another file only when the person says so. */
+async function mayWriteTo(path: string, p: Project): Promise<boolean> {
+  if (sourceOf(p, path)) {
+    toast(t("exp.ownFile"), "error");
+    return false;
+  }
+  const [there] = await api.filesExist([path]).catch(() => [false]);
+  if (!there) return true;
+  return new Promise((done) => {
+    let answered = false;
+    const end = (yes: boolean) => {
+      if (answered) return;
+      answered = true;
+      d.close();
+      done(yes);
+    };
+    const d = dialog(t("exp.existsTitle"), h("p", { style: "margin:0;max-width:52ch;word-break:break-all" }, t("exp.exists", { path })), [h("button", { class: "btn", onclick: () => end(false) }, t("dlg.cancel")), h("button", { class: "btn primary", onclick: () => end(true) }, t("exp.overwrite"))], () => end(false));
   });
 }
 

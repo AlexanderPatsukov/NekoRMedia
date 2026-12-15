@@ -2084,6 +2084,8 @@ button.gb-check { padding: 0; cursor: default; }
    project settings or Export in the bar there (the recording badge stays) */
 .topbar.solo .proj-name, .topbar.solo .auto-note, .topbar.solo .top-r > .ibtn, .topbar.solo .export-btn { display: none; }
 .topbar.solo .top-r { margin-left: auto; }
+/* the home screen keeps the settings button: it is where you are before any program */
+.topbar.solo.at-home .top-r > .ibtn { display: inline-grid; }
 /* …and no video editor menus there either (File / Edit / Sequence / Help live in the editing tabs) */
 .topbar.solo .menubar { display: none; }
 

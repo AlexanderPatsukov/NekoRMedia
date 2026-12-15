@@ -66,6 +66,7 @@ function stateOf(el: HTMLElement): string[] {
   if ((el as HTMLButtonElement).disabled || el.getAttribute("aria-disabled") === "true") out.push("disabled");
   if (el instanceof HTMLInputElement) {
     if (el.type === "checkbox" || el.type === "radio") out.push(el.checked ? "checked" : "unchecked");
+    else if (el.type === "password") out.push(el.value ? "filled, hidden" : "empty");
     else if (el.type !== "file") out.push(`value=${JSON.stringify(clean(el.value, 60))}`);
     if (el.type === "range" || el.type === "number") out.push(`min=${el.min || "-"} max=${el.max || "-"}`);
   } else if (el instanceof HTMLTextAreaElement) out.push(`value=${JSON.stringify(clean(el.value, 60))}`);
@@ -83,7 +84,10 @@ function stateOf(el: HTMLElement): string[] {
 /** where the control sits: an open dialog's title, a menu, or the nearest named group */
 function placeOf(el: HTMLElement): string {
   const dlg = el.closest("dialog");
-  if (dlg) return `dialog "${clean(dlg.querySelector("h2")?.textContent, 40)}"`;
+  if (dlg) {
+    const name = clean(dlg.querySelector("h2")?.textContent || dlg.getAttribute("aria-label"), 40);
+    return name ? `dialog "${name}"` : "dialog";
+  }
   if (el.closest(".menu, [role=menu]")) return "menu";
   const grp = el.closest(".rb-grp");
   if (grp) return `ribbon "${clean(grp.querySelector(".rb-gcap")?.textContent, 30)}"`;
@@ -100,12 +104,41 @@ export interface Control {
   place: string;
 }
 /** the controls on screen now: an open dialog or menu first (what the user would deal with first) */
+/** what only the person may use: the AI control settings (an AI app giving itself more rights) and the button to them */
+const OWN = ".mcp-own";
+const ownMsg = "that is the person's own setting for AI apps: an AI app cannot open or change it";
+
+/** keys and typing go where the focus is: never into the AI control settings */
+function notOwn(target: Element) {
+  if (target.closest(OWN)) throw new Error(ownMsg);
+  if (blockedBy(document.body)?.matches(OWN)) throw new Error("the person has the settings for AI apps open: wait until they close them");
+}
+/** the modal dialog that covers `el`/** the modal dialog that covers `el` (a person cannot press, type into or drag it while the dialog is open), or null */
+export function blockedBy(el: Element): HTMLDialogElement | null {
+  const modals = [...document.querySelectorAll<HTMLDialogElement>("dialog[open]")].filter((d) => d.matches(":modal") && !d.classList.contains("mcp-ask"));
+  const top = modals[modals.length - 1];
+  if (!top || top.contains(el) || el.closest(":popover-open")) return null;
+  return top;
+}
+/** throws when a modal dialog is over the control: the AI answers the dialog first, as a person would have to */
+export function reachable(el: HTMLElement): HTMLElement {
+  if (el.closest(OWN)) throw new Error(ownMsg);
+  const d = blockedBy(el);
+  if (d?.matches(OWN)) throw new Error("the person has the settings for AI apps open: wait until they close them");
+  if (d) {
+    const title = d.querySelector("h2, h3")?.textContent?.trim();
+    throw new Error(`the dialog${title ? ` "${title}"` : ""} is open over that control: answer or close it first (ui_list shows its buttons)`);
+  }
+  return el;
+}
+
 export function listControls(query = "", limit = 250): { list: Control[]; more: number } {
   const all = [...document.querySelectorAll<HTMLElement>(CONTROLS)];
   // what h() gave a handler to but is not a button or a field (a tab, a card, a swatch)
   for (const el of document.querySelectorAll<HTMLElement>("div, span, li, label, td, svg, img")) if (pressable.has(el) && !el.closest(CONTROLS)) all.push(el);
   const modal = [...document.querySelectorAll<HTMLElement>("dialog[open], .menu, [role=menu]")].filter(visible);
-  let els = all.filter((el) => visible(el) && !el.closest(".mcp-ask"));
+  // behind a modal dialog nothing can be pressed by a person, so it is not listed either
+  let els = all.filter((el) => visible(el) && !el.closest(`.mcp-ask, ${OWN}`) && !blockedBy(el));
   if (modal.length) {
     const top = modal[modal.length - 1];
     const inTop = els.filter((el) => top.contains(el));
@@ -139,7 +172,8 @@ function point(el: HTMLElement, x?: number, y?: number) {
 }
 function mouse(el: Element, type: string, at: { clientX: number; clientY: number }, extra: MouseEventInit = {}) {
   const init: MouseEventInit = { bubbles: true, cancelable: true, composed: true, view: window, ...at, ...extra };
-  if (type.startsWith("pointer")) el.dispatchEvent(new PointerEvent(type, { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+  // a mouse with a button down reports half pressure (0.5), as Chromium does: brushes that follow pressure draw as for a person
+  if (type.startsWith("pointer")) el.dispatchEvent(new PointerEvent(type, { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true, pressure: init.buttons ? 0.5 : 0 }));
   else el.dispatchEvent(new MouseEvent(type, init));
 }
 /** a click as the mouse makes it: press, release, click; at x, y inside the control when given (a canvas, a timeline) */
@@ -171,14 +205,15 @@ export async function drag(from: HTMLElement, fx: number | undefined, fy: number
   const start = document.elementFromPoint(a.clientX, a.clientY) ?? from;
   mouse(start, "pointerdown", a, extra);
   mouse(start, "mousedown", a, extra);
-  const steps = 12;
+  // a real mouse reports every few pixels: a brush stroke stays smooth, a slider moves through its values
+  const steps = Math.min(400, Math.max(12, Math.ceil(Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY) / 4)));
   for (let i = 1; i <= steps; i++) {
     const p = { clientX: a.clientX + ((b.clientX - a.clientX) * i) / steps, clientY: a.clientY + ((b.clientY - a.clientY) * i) / steps };
     const over = document.elementFromPoint(p.clientX, p.clientY) ?? document.body;
     mouse(over, "pointermove", p, extra);
     mouse(over, "mousemove", p, extra);
-    // window listeners (most drags here) hear it from any element; give the page a frame between steps
-    await new Promise((r) => requestAnimationFrame(() => r(null)));
+    // window listeners (most drags here) hear it from any element; give the page a frame now and then
+    if (i % 6 === 0 || i === steps) await new Promise((r) => requestAnimationFrame(() => r(null)));
   }
   const end = document.elementFromPoint(b.clientX, b.clientY) ?? document.body;
   mouse(end, "pointerup", b, { ...extra, buttons: 0 });
@@ -231,6 +266,7 @@ export function typeText(text: string, el?: HTMLElement) {
   }
   const t = document.activeElement as HTMLElement | null;
   if (!t || t === document.body) throw new Error("nothing has the caret: give a field's id, or click into the text first");
+  notOwn(t);
   if (!document.execCommand("insertText", false, text) && (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement)) {
     setNative(t, t.value + text);
     t.dispatchEvent(new Event("input", { bubbles: true }));
@@ -259,6 +295,7 @@ export function pressKeys(combo: string, el?: HTMLElement) {
   else if (/^Key[A-Z]$|^Digit\d$/.test(k)) [key, code] = [k.slice(-1).toLowerCase(), k];
   else [key, code] = [k, k];
   const target = el ?? (document.activeElement as HTMLElement | null) ?? document.body;
+  notOwn(target);
   if (el) el.focus({ preventScroll: true });
   const init: KeyboardEventInit = { key, code, bubbles: true, cancelable: true, composed: true, ctrlKey: mods.has("ctrl") || mods.has("control"), shiftKey: mods.has("shift"), altKey: mods.has("alt"), metaKey: mods.has("meta") || mods.has("cmd") };
   const down = new KeyboardEvent("keydown", init);
@@ -272,6 +309,7 @@ export function pressKeys(combo: string, el?: HTMLElement) {
 /** the words on screen: the given control's, or the open dialog's, or the whole window's */
 export function screenText(el?: HTMLElement, max = 20000): string {
   const root = el ?? [...document.querySelectorAll<HTMLElement>("dialog[open]")].pop() ?? document.body;
+  if (root.closest(OWN)) return "(the person has the settings for AI apps open)";
   const out: string[] = [];
   const walk = (n: Node) => {
     if (n.nodeType === Node.TEXT_NODE) {
@@ -280,10 +318,10 @@ export function screenText(el?: HTMLElement, max = 20000): string {
       return;
     }
     if (!(n instanceof HTMLElement)) return;
-    if (n.hidden || n.tagName === "SCRIPT" || n.tagName === "STYLE" || n.tagName === "svg") return;
+    if (n.hidden || n.tagName === "SCRIPT" || n.tagName === "STYLE" || n.tagName === "svg" || n.matches(OWN)) return;
     if (n !== root && !visible(n) && !(n.childElementCount === 0 && n.textContent)) return;
     if (n instanceof HTMLInputElement || n instanceof HTMLTextAreaElement) {
-      if (n.value) out.push(`[${n.value.slice(0, 200)}]`);
+      if (n.value) out.push(n instanceof HTMLInputElement && n.type === "password" ? "[hidden]" : `[${n.value.slice(0, 200)}]`);
       return;
     }
     if (n instanceof HTMLSelectElement) {
