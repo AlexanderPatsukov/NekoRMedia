@@ -1,18 +1,11 @@
-//! The live voice: the microphone through the voice engine, into every program that listens to that microphone.
+//! The live voice: the microphone through the voice effects, into every program that listens to that microphone.
 //!
 //! The microphone effect (nv-micfx v2) copies the raw microphone into shared memory and, in replace mode, gives
-//! programs what we write back in its place. This loop reads that copy, gathers blocks (48 kHz mono), sends each to
-//! the engine (Applio's realtime VoiceChanger keeps the context between blocks and crossfades them) and writes the
-//! result back. If the loop stops or stalls for 300 ms the effect gives the plain microphone again, so a crash or a
-//! slow card never leaves a call silent. "Hear yourself" plays the same result on a speaker through cpal.
-//!
-//! Latency is the engine's time per block plus how far the effect stays behind the writer (one block and a margin
-//! for the engine's jitter): about one block plus the engine's time, plus the sound card's own buffers.
-//!
-//! Around the engine is the sound with no model in it (voicefx.rs): noise suppression and a speech gate before it,
-//! the effects after it. With no voice chosen there is no engine at all: the microphone goes through the effects
-//! alone, in 20 ms blocks.
-use crate::{capaudio, micfx, voice, voicefx};
+//! programs what we write back in its place. This loop reads that copy in 20 ms blocks (48 kHz mono), runs them
+//! through noise suppression, the speech gate and the effects (voicefx.rs) and writes the result back. If the loop
+//! stops or stalls for 300 ms the effect gives the plain microphone again, so a crash never leaves a call silent.
+//! "Hear yourself" plays the same result on a speaker through cpal.
+use crate::{capaudio, micfx, voicefx};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,12 +16,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-/// the engine's rate (Applio's realtime works at 48 kHz)
+/// the effects' rate
 pub const RATE: u32 = 48000;
-/// the least the effect stays behind beyond one block (the engine's time per block varies a little)
+/// the least the effect stays behind beyond one block (the time per block varies a little)
 const MARGIN_MS: f32 = 30.0;
-/// the block with no engine: the effects alone (20 ms)
-const FX_BLOCK: usize = 960;
+/// one block (20 ms)
+const BLOCK: usize = 960;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -37,17 +30,10 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Opts {
-    /// the voice's id (its folder under voices\); empty: no voice, the effects alone
-    pub voice: String,
-    /// semitones
-    pub pitch: i32,
-    /// how much of the voice's index (its timbre) to use, 0..1
-    pub index_rate: f32,
     /// quieter than this (dBFS) is taken as silence
     pub gate_db: f32,
     /// the changed voice's loudness, 0..2
     pub volume: f32,
-    pub block_ms: u32,
     /// hear yourself
     pub monitor: bool,
     pub monitor_device: Option<String>,
@@ -58,7 +44,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { voice: String::new(), pitch: 0, index_rate: 0.5, gate_db: -50.0, volume: 1.0, block_ms: 200, monitor: false, monitor_device: None, monitor_volume: 0.8, fx: voicefx::Fx::default() }
+        Opts { gate_db: -50.0, volume: 1.0, monitor: false, monitor_device: None, monitor_volume: 0.8, fx: voicefx::Fx::default() }
     }
 }
 
@@ -68,29 +54,24 @@ impl Default for Opts {
 pub struct Meter {
     /// off, starting, waiting (no program listens to the microphone yet), on, error
     pub state: String,
-    pub voice: String,
     pub in_db: f32,
     pub out_db: f32,
-    /// the engine's time per block
+    /// the time a block takes
     pub ms: f32,
     pub block_ms: f32,
     /// microphone to the programs, without the sound card's own buffers
     pub latency_ms: f32,
-    /// the engine's time over the block's (over 1: it can't keep up)
+    /// the time a block takes over the block's (over 1: it can't keep up)
     pub load: f32,
-    /// it fell behind lately (sound was dropped): a bigger block would help
+    /// it fell behind lately (sound was dropped)
     pub late: bool,
     pub error: String,
-    /// cuda or cpu
-    pub device: String,
     pub monitor_error: String,
 }
 
 struct Shared {
     opts: Mutex<Opts>,
     stop: AtomicBool,
-    /// the engine the voice runs on (an instant clone runs on Seed-VC's); none: the effects alone
-    which: Option<voice::Which>,
 }
 
 struct Run {
@@ -145,7 +126,7 @@ impl Resampler {
     }
 }
 
-/// Takes the next block from what was gathered. When more than one whole block waits (the engine fell behind), the
+/// Takes the next block from what was gathered. When more than one whole block waits (it fell behind), the
 /// older ones are dropped so the delay does not grow: the newest block goes and `true` says sound was dropped.
 pub fn take_block(gathered: &mut Vec<f32>, block: usize) -> Option<(Vec<f32>, bool)> {
     if block == 0 || gathered.len() < block {
@@ -157,7 +138,7 @@ pub fn take_block(gathered: &mut Vec<f32>, block: usize) -> Option<(Vec<f32>, bo
     Some((blk, whole > block))
 }
 
-/// How far (frames at `rate`) the effect stays behind: one block, and a margin for the engine's jitter.
+/// How far (frames at `rate`) the effect stays behind: one block, and a margin for the jitter.
 pub fn lead_frames(block: usize, jitter_ms: f32, rate: u32) -> u32 {
     let margin = jitter_ms.clamp(MARGIN_MS, 200.0);
     block as u32 + (margin * rate as f32 / 1000.0) as u32
@@ -173,11 +154,6 @@ pub fn db(peak: f32) -> f32 {
 
 fn peak(x: &[f32]) -> f32 {
     x.iter().fold(0.0f32, |m, v| m.max(v.abs()))
-}
-
-/// The engine's answer (raw f32 little-endian) as samples, at `gain`, kept inside -1..1.
-pub fn samples(body: &[u8], gain: f32) -> Vec<f32> {
-    body.chunks_exact(4).map(|c| (f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * gain).clamp(-1.0, 1.0)).collect()
 }
 
 // ------------------------------------------------------------ hearing yourself
@@ -249,11 +225,9 @@ fn fill<T: Copy>(out: &mut [T], ch: usize, prime: usize, q: &Mutex<Queue>, conv:
 
 // ------------------------------------------------------------ the loop
 
-fn run(app: AppHandle, sh: Arc<Shared>, block: usize, engine: Option<(u16, String)>, device: String) {
+fn run(app: AppHandle, sh: Arc<Shared>, block: usize) {
     let block_ms = block as f32 * 1000.0 / RATE as f32;
-    let timeout = Duration::from_millis((block_ms as u64 * 6).max(3000));
-    let mut m = Meter { state: "waiting".into(), block_ms, device, ..Default::default() };
-    m.voice = sh.opts.lock().unwrap().voice.clone();
+    let mut m = Meter { state: "waiting".into(), block_ms, ..Default::default() };
     let (mut pos, mut raw, mut gathered) = (None, Vec::<f32>::new(), Vec::<f32>::new());
     let (mut rs, mut mic_rate) = (Resampler::default(), 0u32);
     let (mut monitor, mut mon_key): (Option<Monitor>, Option<Option<String>>) = (None, None);
@@ -308,21 +282,7 @@ fn run(app: AppHandle, sh: Arc<Shared>, block: usize, engine: Option<(u16, Strin
         if fx_out.fx() != &o.fx {
             fx_out.set(&o.fx);
         }
-        let mut out = match &engine {
-            Some((port, token)) => {
-                let bytes: Vec<u8> = blk.iter().flat_map(|v| v.to_le_bytes()).collect();
-                match voice::post_raw(*port, token, "live_chunk", &bytes, timeout) {
-                    Ok((body, _)) => samples(&body, 1.0),
-                    Err(e) => {
-                        crate::elog!("voice live: the engine failed: {e}");
-                        m.state = "error".into();
-                        m.error = if e.starts_with("connect") || e.starts_with("read") { "engineDied".into() } else { e };
-                        break;
-                    }
-                }
-            }
-            None => blk,
-        };
+        let mut out = blk;
         fx_out.run(&mut out, o.volume.clamp(0.0, 2.0));
         let ms = t.elapsed().as_secs_f32() * 1000.0;
         ms_avg = if ms_avg == 0.0 { ms } else { ms_avg * 0.8 + ms * 0.2 };
@@ -347,20 +307,12 @@ fn run(app: AppHandle, sh: Arc<Shared>, block: usize, engine: Option<(u16, Strin
         publish(&app, &m);
     }
     micfx::set_mode(false);
-    if m.state != "error" {
-        m = Meter { state: "off".into(), ..Default::default() };
-    } else {
-        // the engine let go of the card when it failed; this frees it if it is still there
-        if let Some((p, tok)) = sh.which.and_then(voice::engine_addr) {
-            let _ = voice::post(p, &tok, "live_stop", &json!({}), Duration::from_secs(5));
-        }
-    }
-    publish(&app, &m);
+    publish(&app, &Meter { state: "off".into(), ..Default::default() });
 }
 
 // ------------------------------------------------------------ starting and stopping
 
-/// Stops the loop (and gives the programs the plain microphone again); the engine keeps the voice loaded.
+/// Stops the loop (and gives the programs the plain microphone again).
 fn stop_loop() {
     let run = RUN.lock().unwrap().take();
     if let Some(mut r) = run {
@@ -372,25 +324,10 @@ fn stop_loop() {
     micfx::set_mode(false);
 }
 
-/// Stops everything live, for Exit and before the engine goes: the loop, then the engine's live voice if it runs.
-/// The live voice is running
-pub fn is_on() -> bool {
-    RUN.lock().unwrap().is_some()
-}
-
+/// Stops it, for Exit.
 pub fn halt() {
     stop_loop();
-    for w in [voice::Which::Main, voice::Which::Seed] {
-        engine_off(w);
-    }
     *METER.lock().unwrap() = None;
-}
-
-/// Unloads the live voice from one engine, if it runs (the card is free for the other).
-fn engine_off(w: voice::Which) {
-    if let Some((p, tok)) = voice::engine_addr(w) {
-        let _ = voice::post(p, &tok, "live_stop", &json!({}), Duration::from_secs(5));
-    }
 }
 
 fn effect_ready() -> Result<(), String> {
@@ -410,77 +347,21 @@ fn effect_ready() -> Result<(), String> {
 
 fn start(app: &AppHandle, opts: Opts) -> Result<Value, String> {
     effect_ready()?;
-    // a training has the card and stops the engines
-    if crate::voice_train::running() {
-        return Err("training".into());
-    }
-    if opts.voice.is_empty() {
-        // the effects alone: no engine, and none holds the card for it
-        stop_loop();
-        for w in [voice::Which::Main, voice::Which::Seed] {
-            engine_off(w);
-        }
-        *LAST.lock().unwrap() = Some(opts.clone());
-        let shared = Arc::new(Shared { opts: Mutex::new(opts), stop: AtomicBool::new(false), which: None });
-        let (a, s2) = (app.clone(), shared.clone());
-        let thread = std::thread::Builder::new().name("voice-live".into()).spawn(move || run(a, s2, FX_BLOCK, None, "fx".into())).map_err(err)?;
-        *RUN.lock().unwrap() = Some(Run { shared, thread: Some(thread) });
-        return Ok(json!({ "block": FX_BLOCK, "blockMs": FX_BLOCK as f64 * 1000.0 / RATE as f64, "device": "fx" }));
-    }
-    let dir = voice::voice_path(app, &opts.voice)?;
     stop_loop();
-    let which = voice::which(&dir);
-    // the other engine lets go of the card first
-    engine_off(if which == voice::Which::Main { voice::Which::Seed } else { voice::Which::Main });
     *LAST.lock().unwrap() = Some(opts.clone());
-    publish(app, &Meter { state: "starting".into(), voice: opts.voice.clone(), ..Default::default() });
-    let r = voice::engine_call(
-        app,
-        which,
-        "live_start",
-        json!({
-            "voice": dir.to_string_lossy(),
-            "pitch": opts.pitch,
-            "indexRate": opts.index_rate,
-            "gateDb": opts.gate_db,
-            "blockMs": opts.block_ms.clamp(80, 1000),
-        }),
-        Duration::from_secs(300),
-    );
-    let r = match r {
-        Ok(r) => r,
-        Err(e) => {
-            publish(app, &Meter { state: "error".into(), error: e.clone(), voice: opts.voice.clone(), ..Default::default() });
-            return Err(e);
-        }
-    };
-    let block = r["block"].as_u64().unwrap_or(0) as usize;
-    let (port, token) = voice::engine_addr(which).ok_or("engineDied")?;
-    if block == 0 {
-        return Err("engineDied".into());
-    }
-    let shared = Arc::new(Shared { opts: Mutex::new(opts), stop: AtomicBool::new(false), which: Some(which) });
-    let (a, s2, dev) = (app.clone(), shared.clone(), r["device"].as_str().unwrap_or("").to_string());
-    let thread = std::thread::Builder::new().name("voice-live".into()).spawn(move || run(a, s2, block, Some((port, token)), dev)).map_err(err)?;
+    let shared = Arc::new(Shared { opts: Mutex::new(opts), stop: AtomicBool::new(false) });
+    let s2 = shared.clone();
+    let app = app.clone();
+    let thread = std::thread::Builder::new().name("voice-live".into()).spawn(move || run(app, s2, BLOCK)).map_err(err)?;
     *RUN.lock().unwrap() = Some(Run { shared, thread: Some(thread) });
-    Ok(json!({ "block": block, "blockMs": block as f64 * 1000.0 / RATE as f64, "device": r["device"], "warmupMs": r["warmupMs"], "index": r["index"], "steps": r["steps"] }))
+    Ok(json!({ "block": BLOCK, "blockMs": BLOCK as f64 * 1000.0 / RATE as f64 }))
 }
 
-/// Puts a few settings into `o` from `v` (only those given); whether the engine has to hear of it.
-pub fn merge(o: &mut Opts, v: &Value) -> bool {
+/// Puts a few settings into `o` from `v` (only those given).
+pub fn merge(o: &mut Opts, v: &Value) {
     let f = |k: &str| v.get(k).and_then(Value::as_f64);
-    let mut engine = false;
-    if let Some(x) = f("pitch") {
-        o.pitch = (x.round() as i32).clamp(-24, 24);
-        engine = true;
-    }
-    if let Some(x) = f("indexRate") {
-        o.index_rate = (x as f32).clamp(0.0, 1.0);
-        engine = true;
-    }
     if let Some(x) = f("gateDb") {
         o.gate_db = (x as f32).clamp(-90.0, 0.0);
-        engine = true;
     }
     if let Some(x) = f("volume") {
         o.volume = (x as f32).clamp(0.0, 2.0);
@@ -494,14 +375,10 @@ pub fn merge(o: &mut Opts, v: &Value) -> bool {
     if let Some(x) = v.get("monitorDevice") {
         o.monitor_device = x.as_str().filter(|s| !s.is_empty()).map(str::to_string);
     }
-    if let Some(x) = f("blockMs") {
-        o.block_ms = (x as u32).clamp(80, 1000);
-    }
     // the effects come whole (what is left out is off)
     if let Some(x) = v.get("fx").and_then(|x| serde_json::from_value::<voicefx::Fx>(x.clone()).ok()) {
         o.fx = x.clamped();
     }
-    engine
 }
 
 #[tauri::command]
@@ -509,27 +386,16 @@ pub async fn voice_live_start(app: AppHandle, opts: Opts) -> Result<Value, Strin
     tauri::async_runtime::spawn_blocking(move || start(&app, opts)).await.map_err(err)?
 }
 
-/// Changes settings while it runs (the block size needs a new start: the page does that).
+/// Changes settings while it runs.
 #[tauri::command]
-pub async fn voice_live_set(app: AppHandle, opts: Value) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let running = RUN.lock().unwrap().as_ref().map(|r| r.shared.clone());
-        let mut last = LAST.lock().unwrap().clone().unwrap_or_default();
-        merge(&mut last, &opts);
-        *LAST.lock().unwrap() = Some(last.clone());
-        let Some(sh) = running else { return Ok(()) };
-        let engine = {
-            let mut o = sh.opts.lock().unwrap();
-            let e = merge(&mut o, &opts);
-            e.then(|| json!({ "pitch": o.pitch, "indexRate": o.index_rate, "gateDb": o.gate_db }))
-        };
-        if let (Some(args), Some(w)) = (engine, sh.which) {
-            voice::engine_call(&app, w, "live_set", args, Duration::from_secs(10))?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(err)?
+pub fn voice_live_set(opts: Value) {
+    let running = RUN.lock().unwrap().as_ref().map(|r| r.shared.clone());
+    let mut last = LAST.lock().unwrap().clone().unwrap_or_default();
+    merge(&mut last, &opts);
+    *LAST.lock().unwrap() = Some(last);
+    if let Some(sh) = running {
+        merge(&mut sh.opts.lock().unwrap(), &opts);
+    }
 }
 
 #[tauri::command]
@@ -593,39 +459,24 @@ mod tests {
 
     #[test]
     fn latency_is_a_block_and_a_margin() {
-        // a 200 ms block with a steady engine: 200 + 30 ms
-        assert_eq!(lead_frames(9600, 0.0, 48000), 9600 + 1440);
-        // a jittery engine gets a wider margin, never more than 200 ms
-        assert_eq!(lead_frames(9600, 80.0, 48000), 9600 + 3840);
-        assert_eq!(lead_frames(9600, 900.0, 48000), 9600 + 9600);
-        // what the page shows for 200 ms blocks and a 60 ms engine stays under the 350 ms aim
-        let lat = 60.0 + lead_frames(9600, 0.0, 48000) as f32 * 1000.0 / 48000.0;
-        assert!(lat <= 350.0, "{lat}");
+        // a 20 ms block, steady: 20 + 30 ms
+        assert_eq!(lead_frames(960, 0.0, 48000), 960 + 1440);
+        // jitter gets a wider margin, never more than 200 ms
+        assert_eq!(lead_frames(960, 80.0, 48000), 960 + 3840);
+        assert_eq!(lead_frames(960, 900.0, 48000), 960 + 9600);
     }
 
     #[test]
-    fn engine_answer_and_meters() {
-        let body: Vec<u8> = [0.5f32, -2.0, 0.25].iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert_eq!(samples(&body, 2.0), vec![1.0, -1.0, 0.5]);
+    fn meters_and_settings() {
         assert_eq!(db(1.0), 0.0);
         assert!((db(0.1) + 20.0).abs() < 1e-4);
         assert_eq!(db(0.0), -100.0);
-        let ok = b"HTTP/1.0 200 OK\r\nX-Ms: 12.5\r\nContent-Length: 4\r\n\r\n\0\0\x80\x3f";
-        let (b, h) = voice::split_raw(ok).unwrap();
-        assert_eq!((samples(&b, 1.0), h.get("x-ms").map(String::as_str)), (vec![1.0], Some("12.5")));
-        let bad = b"HTTP/1.0 500 Internal\r\n\r\n{\"error\": \"liveOff\"}";
-        assert_eq!(voice::split_raw(bad).unwrap_err(), "liveOff");
-    }
-
-    #[test]
-    fn settings_merge_only_what_is_given() {
+        // only what is given changes
         let mut o = Opts::default();
-        assert!(!merge(&mut o, &json!({ "volume": 5, "monitor": true, "monitorDevice": "spk" })));
-        assert_eq!((o.volume, o.monitor, o.monitor_device.as_deref(), o.pitch), (2.0, true, Some("spk"), 0));
-        assert!(merge(&mut o, &json!({ "pitch": 30.4, "gateDb": -120 })));
-        assert_eq!((o.pitch, o.gate_db, o.index_rate), (24, -90.0, 0.5));
-        merge(&mut o, &json!({ "monitorDevice": "" }));
-        assert_eq!(o.monitor_device, None);
+        merge(&mut o, &json!({ "volume": 5, "monitor": true, "monitorDevice": "spk" }));
+        assert_eq!((o.volume, o.monitor, o.monitor_device.as_deref(), o.gate_db), (2.0, true, Some("spk"), -50.0));
+        merge(&mut o, &json!({ "gateDb": -120, "monitorDevice": "" }));
+        assert_eq!((o.gate_db, o.monitor_device), (-90.0, None));
     }
 
     #[test]

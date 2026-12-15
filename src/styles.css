@@ -2981,73 +2981,23 @@ button.gb-check { padding: 0; cursor: default; }
 .cv-warn[hidden] { display: none; }
 .cv-closep { margin: 0; max-width: 420px; line-height: 1.5; }
 
-/* ------------------------------------------------------------------ the Voice tab (voice/) */
+/* ------------------------------------------------------------------ the Voice tab: the voice changer (voice/) */
 .vc { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--app); }
 .vc[hidden], .vc [hidden] { display: none !important; }
 .vc-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 14px; padding: 14px; }
-.vc-main { display: flex; flex-direction: column; gap: 14px; }
 .vc-card { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
-.vc-setup { max-width: 640px; align-self: center; width: 100%; margin-top: 4vh; }
 .vc-head { display: flex; align-items: center; gap: 8px; color: var(--text); }
 .vc-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
-.vc-p { margin: 0; line-height: 1.5; color: var(--text); max-width: 560px; }
 .vc-hint { color: var(--text-2); font-size: 11.5px; line-height: 1.45; }
 .vc-hint a { color: var(--blue-hi); }
 .vc-st { min-height: 16px; color: var(--text-2); font-size: 12px; }
 .vc-st.ok { color: var(--ok); }
 .vc-st.bad { color: var(--danger); }
 .vc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.vc-actions { gap: 8px; }
 .vc-l { color: var(--text-2); font-size: 12px; }
 .vc-val { min-width: 36px; color: var(--text); font-variant-numeric: tabular-nums; font-size: 12px; }
 .vc-range { flex: 1; min-width: 140px; accent-color: var(--blue); }
 .vc-check { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-size: 12px; }
-.vc-grid2 { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 8px 14px; }
-.vc-grid2 select { max-width: 320px; }
-.vc-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 12px; }
-.vc-bar { position: relative; height: 4px; overflow: hidden; border-radius: 2px; background: var(--panel-2); }
-.vc-bar::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--p, 0%); background: var(--blue); transition: width 0.3s linear; }
-.vc-bar.busy::after { width: 30%; animation: vc-busy 1.2s ease-in-out infinite; }
-@keyframes vc-busy { from { left: -30%; } to { left: 100%; } }
-.vc-src summary, .vc-set summary { cursor: pointer; color: var(--text-2); font-size: 12px; }
-.vc-src ul { margin: 6px 0 0; padding-left: 18px; color: var(--text-2); font-size: 11.5px; line-height: 1.6; }
-.vc-set { gap: 0; }
-.vc-set[open] { gap: 10px; }
-.vc-set summary { display: flex; align-items: center; gap: 6px; list-style: none; }
-.vc-set summary::-webkit-details-marker { display: none; }
-.vc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
-.vc-voice { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); min-width: 0; }
-.vc-voice:hover { border-color: var(--blue); }
-.vc-pic { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 4px; background: var(--app); }
-.vc-letter { display: grid; place-items: center; color: var(--text-3); font-size: 44px; font-weight: 600; }
-.vc-vname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 12.5px; font-weight: 600; }
-.vc-vrow { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.vc-kind { padding: 1px 6px; border-radius: 8px; background: var(--blue-dim); color: var(--blue-hi); font-size: 10.5px; white-space: nowrap; }
-.vc-kind.vc-warn { background: transparent; color: var(--warn, #d9a441); border: 1px solid currentColor; }
-.vc-spin .ic { animation: gb-spin 1s linear infinite; }
-.vc-empty { padding: 18px; color: var(--text-2); text-align: center; font-size: 12px; }
-.vc-form { display: flex; flex-direction: column; gap: 8px; min-width: 420px; }
-.vc-url { flex: 1; min-width: 260px; }
-.vc-pickrow { gap: 10px; }
-.vc-fname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 12px; }
-.vc-result { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.vc-audio { height: 30px; max-width: 320px; }
-.btn.vc-danger { color: var(--danger); }
-.btn.vc-danger:hover { border-color: var(--danger); }
-/* the clone dialog: one block per recording with its piece, the Seed-VC download, the consent line */
-.vc-clone { width: min(560px, 80vw); }
-.vc-clips { display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow: auto; }
-.vc-clip { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-radius: 4px; background: var(--panel-2); }
-.vc-clip .vc-fname { flex: 0 1 auto; }
-.vc-clip-r { display: grid; grid-template-columns: auto 1fr auto 1fr; align-items: center; gap: 6px 8px; }
-.vc-clip-r .vc-range { width: 100%; min-width: 0; }
-.vc-clip-t { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.vc-seed:empty { display: none; }
-.vc-seed { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 4px; background: var(--panel-2); }
-.vc-consent { padding: 6px 10px; border-left: 2px solid var(--blue); color: var(--text); font-size: 12px; }
-.vc-way { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; border-top: 1px solid var(--line); }
-.vc-epochs { width: auto; }
-.vc-train .vc-head h3 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vc-live-fx { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border-radius: 4px; background: var(--panel-2); }
 .vc-live-fx .vc-hint { flex: 1; min-width: 220px; color: var(--text); }
 .vc-live-sw { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel-2); color: var(--text-2); font-size: 12px; font-weight: 600; }

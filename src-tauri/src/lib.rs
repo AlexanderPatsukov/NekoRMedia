@@ -17,10 +17,7 @@ mod imageio;
 mod lut;
 mod mcp;
 mod convert;
-mod voice;
 mod voice_live;
-mod voice_seed;
-mod voice_train;
 mod voicefx;
 mod files;
 mod fonts;
@@ -1053,33 +1050,10 @@ pub fn run() {
             mcp::mcp_result,
             convert::convert_start,
             convert::convert_cancel,
-            voice::voice_info,
-            voice::voice_install,
-            voice::voice_install_cancel,
-            voice::voice_remove_engine,
-            voice::voice_set_root,
-            voice::voice_engine,
-            voice::voice_list,
-            voice::voice_add_files,
-            voice::voice_add_url,
-            voice::voice_add_cancel,
-            voice::voice_update,
-            voice::voice_delete,
-            voice::voice_sample,
-            voice::voice_file_start,
-            voice::voice_file_cancel,
             voice_live::voice_live_start,
             voice_live::voice_live_set,
             voice_live::voice_live_stop,
             voice_live::voice_live_state,
-            voice_seed::voice_seed_info,
-            voice_seed::voice_seed_install,
-            voice_seed::voice_seed_remove,
-            voice_seed::voice_clone,
-            voice_seed::voice_clone_cancel,
-            voice_train::voice_train_start,
-            voice_train::voice_train_stop,
-            voice_train::voice_train_state,
             convert::convert_free_path,
             convert::convert_expand,
             convert::convert_temp_dir,
@@ -1099,11 +1073,11 @@ pub fn run() {
                     let _ = w.destroy();
                 }
             }
-            // downloads (curl, yt-dlp) and conversions (ffmpeg) do not outlive the app
+            // downloads (curl, yt-dlp), conversions (ffmpeg) and the live voice do not outlive the app
             tauri::RunEvent::Exit => {
                 grab::cancel_all();
                 convert::cancel_all();
-                voice::cancel_all();
+                voice_live::halt();
             }
             _ => {}
         });
