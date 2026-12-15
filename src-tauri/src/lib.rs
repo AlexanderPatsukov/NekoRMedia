@@ -17,6 +17,7 @@ mod imageio;
 mod lut;
 mod mcp;
 mod convert;
+mod voice;
 mod files;
 mod fonts;
 mod media;
@@ -1048,6 +1049,21 @@ pub fn run() {
             mcp::mcp_result,
             convert::convert_start,
             convert::convert_cancel,
+            voice::voice_info,
+            voice::voice_install,
+            voice::voice_install_cancel,
+            voice::voice_remove_engine,
+            voice::voice_set_root,
+            voice::voice_engine,
+            voice::voice_list,
+            voice::voice_add_files,
+            voice::voice_add_url,
+            voice::voice_add_cancel,
+            voice::voice_update,
+            voice::voice_delete,
+            voice::voice_sample,
+            voice::voice_file_start,
+            voice::voice_file_cancel,
             convert::convert_free_path,
             convert::convert_expand,
             convert::convert_temp_dir,
@@ -1071,6 +1087,7 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 grab::cancel_all();
                 convert::cancel_all();
+                voice::cancel_all();
             }
             _ => {}
         });
