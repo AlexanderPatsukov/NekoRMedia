@@ -27,11 +27,11 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 const UV_WHEEL: &str = "https://files.pythonhosted.org/packages/c6/3b/0c1e2fe29bb0d87f6ba80b278c70f1d6b773646b548c56e8c99c5e48ac4c/uv-0.13.15-py3-none-win_amd64.whl";
 const UV_SIZE: u64 = 16_156_297;
 const UV_SHA256: &str = "6183584b554ee33119f58fde4fb7b30bbabc31515a8b4f6bcc7933dc9810c97b";
-const PYTHON: &str = "3.12";
+pub(crate) const PYTHON: &str = "3.12";
 /// Applio (MIT), pinned: its RVC inference, training and its requirements-engine.txt
 const APPLIO_COMMIT: &str = "a8e5ad43c4c47f6251b696740bb4c1e64410a65d";
-const TORCH_CUDA: &str = "https://download.pytorch.org/whl/cu128";
-const TORCH_CPU: &str = "https://download.pytorch.org/whl/cpu";
+pub(crate) const TORCH_CUDA: &str = "https://download.pytorch.org/whl/cu128";
+pub(crate) const TORCH_CPU: &str = "https://download.pytorch.org/whl/cpu";
 const SEPARATOR: &str = "audio-separator==0.49.1";
 const SERVER: &str = include_str!("../voice/nv_voice.py");
 const EXTRA_REQ: &str = include_str!("../voice/requirements.txt");
@@ -103,15 +103,15 @@ fn root(app: &AppHandle) -> Result<(PathBuf, bool), String> {
     Ok((data.join("voice"), true))
 }
 
-fn engine_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn engine_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(root(app)?.0.join("engine"))
 }
 
-fn voices_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn voices_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(root(app)?.0.join("voices"))
 }
 
-fn tmp_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn tmp_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let d = root(app)?.0.join("tmp");
     std::fs::create_dir_all(&d).map_err(err)?;
     Ok(d)
@@ -125,7 +125,7 @@ fn python(engine: &Path) -> PathBuf {
     }
 }
 
-fn installed(engine: &Path) -> bool {
+pub(crate) fn installed(engine: &Path) -> bool {
     engine.join("ready.json").is_file() && python(engine).is_file()
 }
 
@@ -141,7 +141,7 @@ pub fn dir_size(p: &Path) -> u64 {
 }
 
 /// Every place Python, uv, pip, torch and Hugging Face would cache to goes inside the engine folder (nothing on C:).
-fn engine_env(cmd: &mut Command, engine: &Path) {
+pub(crate) fn engine_env(cmd: &mut Command, engine: &Path) {
     let cache = engine.join("cache");
     let tmp = engine.join("tmp");
     let _ = std::fs::create_dir_all(&cache);
@@ -191,7 +191,7 @@ fn engine_env(cmd: &mut Command, engine: &Path) {
     }
 }
 
-fn hidden(cmd: &mut Command) {
+pub(crate) fn hidden(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -222,7 +222,7 @@ fn sha256(path: &Path) -> Result<String, String> {
 }
 
 /// Unpacks a .zip (Windows 10+ has bsdtar as tar.exe; elsewhere unzip).
-fn unzip(zip: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn unzip(zip: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(err)?;
     let mut c = if cfg!(windows) {
         let mut c = Command::new("tar");
@@ -246,7 +246,7 @@ fn is_zip(p: &Path) -> bool {
     std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && b == *b"PK\x03\x04"
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+pub(crate) fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     if depth > 8 {
         return;
     }
@@ -269,7 +269,7 @@ fn ext(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
-fn size(p: &Path) -> u64 {
+pub(crate) fn size(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }
 
@@ -341,19 +341,19 @@ pub fn voice_name(stem: &str) -> String {
 // ------------------------------------------------------------ install
 
 #[derive(Clone, Serialize)]
-struct InstallProgress {
+pub(crate) struct InstallProgress {
     /// uv, python, code, models, packages, check
-    step: &'static str,
+    pub step: &'static str,
     /// 0..1 for the whole install
-    p: f64,
-    detail: String,
+    pub p: f64,
+    pub detail: String,
 }
 
-static INSTALL_CANCEL: AtomicBool = AtomicBool::new(false);
-static INSTALLING: AtomicBool = AtomicBool::new(false);
+pub(crate) static INSTALL_CANCEL: AtomicBool = AtomicBool::new(false);
+pub(crate) static INSTALLING: AtomicBool = AtomicBool::new(false);
 static INSTALL_PID: Mutex<Option<u32>> = Mutex::new(None);
 
-fn kill(pid: u32) {
+pub(crate) fn kill(pid: u32) {
     #[cfg(windows)]
     {
         let mut c = Command::new("taskkill");
@@ -367,7 +367,7 @@ fn kill(pid: u32) {
     }
 }
 
-fn cancelled() -> Result<(), String> {
+pub(crate) fn cancelled() -> Result<(), String> {
     if INSTALL_CANCEL.load(Ordering::SeqCst) {
         Err("cancelled".into())
     } else {
@@ -376,7 +376,7 @@ fn cancelled() -> Result<(), String> {
 }
 
 /// Runs one install command to its end, its output into install.log; `tick` is called every second while it runs.
-fn run_logged(mut cmd: Command, log: &Path, mut tick: impl FnMut()) -> Result<(), String> {
+pub(crate) fn run_logged(mut cmd: Command, log: &Path, mut tick: impl FnMut()) -> Result<(), String> {
     let mut lf = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(err)?;
     let _ = writeln!(lf, "\n> {:?}", cmd);
     let out = lf.try_clone().map_err(err)?;
@@ -405,14 +405,14 @@ fn run_logged(mut cmd: Command, log: &Path, mut tick: impl FnMut()) -> Result<()
 }
 
 /// The last lines of a log, for an error message.
-fn tail(log: &Path, n: usize) -> String {
+pub(crate) fn tail(log: &Path, n: usize) -> String {
     let s = std::fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
 /// An install failure as a code the page explains (offline, disk, …) and the detail for the log.
-fn install_code(e: &str) -> &'static str {
+pub(crate) fn install_code(e: &str) -> &'static str {
     let l = e.to_ascii_lowercase();
     if l == "cancelled" {
         "cancelled"
@@ -441,7 +441,7 @@ fn nvidia() -> Option<(String, String)> {
     Some((name.trim().to_string(), driver.trim().to_string()))
 }
 
-fn download(url: &str, dest: &Path, size: u64, sha: Option<&str>, progress: impl FnMut(u64, u64)) -> Result<String, String> {
+pub(crate) fn download(url: &str, dest: &Path, size: u64, sha: Option<&str>, progress: impl FnMut(u64, u64)) -> Result<String, String> {
     cancelled()?;
     files::download(url, &dest.to_string_lossy(), size, progress).map_err(|e| format!("{url}: {e}"))?;
     let got = sha256(dest)?;
@@ -579,17 +579,32 @@ fn install(app: &AppHandle, gpu: bool) -> Result<Value, String> {
     Ok(h)
 }
 
-fn write_manifest(engine: &Path, mut add: Vec<Value>) -> Result<(), String> {
+fn write_manifest(engine: &Path, add: Vec<Value>) -> Result<(), String> {
+    write_manifest_with(engine, add, json!({ "applio": APPLIO_COMMIT, "separator": SEPARATOR, "python": PYTHON }))
+}
+
+/// Adds files to engine\manifest.json (one entry per file, a new download replaces the old) and sets `keys` on it;
+/// what else it holds (the other part of the engine's entries) stays.
+pub(crate) fn write_manifest_with(engine: &Path, add: Vec<Value>, keys: Value) -> Result<(), String> {
     let path = engine.join("manifest.json");
-    let mut old: Vec<Value> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["files"].as_array().cloned()).unwrap_or_default();
-    // a file downloaded again replaces its old entry
-    old.retain(|o| !add.iter().any(|a| a["file"] == o["file"]));
-    old.append(&mut add);
-    let v = json!({ "files": old, "applio": APPLIO_COMMIT, "separator": SEPARATOR, "python": PYTHON });
+    let mut v = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    v["files"] = Value::Array(merge_files(v["files"].as_array().cloned().unwrap_or_default(), add));
+    if let (Some(o), Some(k)) = (v.as_object_mut(), keys.as_object()) {
+        for (key, val) in k {
+            o.insert(key.clone(), val.clone());
+        }
+    }
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap()).map_err(err)
 }
 
-fn now() -> u64 {
+/// The manifest's file list with `add` in it: a file downloaded again replaces its old entry.
+pub fn merge_files(mut old: Vec<Value>, mut add: Vec<Value>) -> Vec<Value> {
+    old.retain(|o| !add.iter().any(|a| a["file"] == o["file"]));
+    old.append(&mut add);
+    old
+}
+
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -677,7 +692,7 @@ pub async fn voice_info(app: AppHandle) -> Result<Info, String> {
             custom,
             installed: installed(&engine),
             installing: INSTALLING.load(Ordering::SeqCst),
-            running: ENGINE.lock().unwrap().is_some(),
+            running: ENGINE.running(),
             engine_bytes: dir_size(&engine),
             voices_bytes: dir_size(&r.join("voices")),
             need_bytes: ENGINE_BYTES,
@@ -746,7 +761,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 // ------------------------------------------------------------ the engine process
 
-struct Engine {
+pub(crate) struct Engine {
     child: Child,
     /// held open: the engine quits when it closes (when we end, even by a crash)
     _stdin: ChildStdin,
@@ -754,10 +769,101 @@ struct Engine {
     token: String,
 }
 
-static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
-static RESTARTED: AtomicBool = AtomicBool::new(false);
+/// One engine process: the running one, and whether it was already started again once after it died.
+pub(crate) struct Slot {
+    eng: Mutex<Option<Engine>>,
+    restarted: AtomicBool,
+}
 
-fn token() -> String {
+impl Slot {
+    pub(crate) const fn new() -> Self {
+        Slot { eng: Mutex::new(None), restarted: AtomicBool::new(false) }
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.eng.lock().unwrap().is_some()
+    }
+
+    /// Where it listens, if it runs.
+    pub(crate) fn addr(&self) -> Option<(u16, String)> {
+        self.eng.lock().unwrap().as_ref().map(|e| (e.port, e.token.clone()))
+    }
+
+    /// Stops it (asks first, then ends it).
+    pub(crate) fn stop(&self) {
+        if let Some(mut e) = self.eng.lock().unwrap().take() {
+            let _ = post(e.port, &e.token, "shutdown", &json!({}), Duration::from_secs(2));
+            for _ in 0..20 {
+                if e.child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = e.child.kill();
+            let _ = e.child.wait();
+        }
+    }
+
+    /// Calls it, starting it if needed; if it died, it is started again once and that is logged.
+    pub(crate) fn call(&self, spawn: impl Fn() -> Result<Engine, String>, cmd: &str, args: &Value, timeout: Duration) -> Result<Value, String> {
+        for attempt in 0..2 {
+            let (port, tok) = {
+                let mut g = self.eng.lock().unwrap();
+                let ended = g.as_mut().and_then(|e| e.child.try_wait().ok().flatten());
+                if let Some(code) = ended {
+                    *g = None;
+                    if self.restarted.swap(true, Ordering::SeqCst) {
+                        return Err(format!("engineDied: {code}"));
+                    }
+                    crate::elog!("voice engine ended ({code}); starting it again");
+                }
+                if g.is_none() {
+                    *g = Some(spawn()?);
+                }
+                let e = g.as_ref().unwrap();
+                (e.port, e.token.clone())
+            };
+            match post(port, &tok, cmd, args, timeout) {
+                Err(e) if attempt == 0 && e.starts_with("connect") => {
+                    // it may have just died: the next round sees that and starts it once more
+                    std::thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+                r => return r,
+            }
+        }
+        Err("engineDied".into())
+    }
+
+    #[cfg(test)]
+    fn put(&self, e: Engine) {
+        *self.eng.lock().unwrap() = Some(e);
+    }
+}
+
+static ENGINE: Slot = Slot::new();
+
+/// Which engine a voice runs on: RVC voices on Applio's, instant clones on Seed-VC's (its own process and venv).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Main,
+    Seed,
+}
+
+pub fn which_kind(kind: &str) -> Which {
+    if kind == "instant" {
+        Which::Seed
+    } else {
+        Which::Main
+    }
+}
+
+/// The engine for the voice in `dir` (by the kind in its voice.json).
+pub(crate) fn which(dir: &Path) -> Which {
+    which_kind(&std::fs::read_to_string(dir.join("voice.json")).ok().and_then(|s| serde_json::from_str::<Meta>(&s).ok()).map(|m| m.kind).unwrap_or_default())
+}
+
+pub(crate) fn token() -> String {
     use std::hash::{BuildHasher, Hasher};
     // RandomState is seeded from the OS per instance: enough for a key that only guards 127.0.0.1
     (0..2)
@@ -775,25 +881,30 @@ fn spawn(app: &AppHandle) -> Result<Engine, String> {
 }
 
 fn spawn_in(engine: &Path) -> Result<Engine, String> {
-    let engine = engine.to_path_buf();
-    let py = python(&engine);
+    let py = python(engine);
     if !py.is_file() {
         return Err("noEngine".into());
     }
-    std::fs::write(engine.join("nv_voice.py"), SERVER).map_err(err)?;
-    let log = engine.join("engine.log");
-    let _ = std::fs::rename(&log, engine.join("engine.old.log"));
+    let script = engine.join("nv_voice.py");
+    std::fs::write(&script, SERVER).map_err(err)?;
+    spawn_script(&py, &script, &engine.join("applio"), &engine.join("engine.log"), |c| engine_env(c, engine))
+}
+
+/// Starts a server script with `py` in `cwd` (`env` sets its environment) and waits for its "NV_READY <port>"; its
+/// output goes to `log` (the last run's to <log>.old).
+pub(crate) fn spawn_script(py: &Path, script: &Path, cwd: &Path, log: &Path, env: impl FnOnce(&mut Command)) -> Result<Engine, String> {
+    let _ = std::fs::rename(log, log.with_extension("old.log"));
     let tok = token();
-    let mut c = Command::new(&py);
-    c.arg("-u").arg(engine.join("nv_voice.py")).args(["--port", "0", "--token", &tok]).current_dir(engine.join("applio"));
-    engine_env(&mut c, &engine);
+    let mut c = Command::new(py);
+    c.arg("-u").arg(script).args(["--port", "0", "--token", &tok]).current_dir(cwd);
+    env(&mut c);
     hidden(&mut c);
-    let lf = std::fs::File::create(&log).map_err(err)?;
+    let lf = std::fs::File::create(log).map_err(err)?;
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(lf).spawn().map_err(|e| format!("engine: {e}"))?;
     let stdin = child.stdin.take().unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
-    let log2 = log.clone();
+    let log2 = log.to_path_buf();
     std::thread::spawn(move || {
         let mut line = String::new();
         let mut sent = false;
@@ -816,30 +927,22 @@ fn spawn_in(engine: &Path) -> Result<Engine, String> {
         _ => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("the engine did not start: {}", tail(&log, 8)));
+            return Err(format!("the engine did not start: {}", tail(log, 8)));
         }
     };
     Ok(Engine { child, _stdin: stdin, port, token: tok })
 }
 
-/// Stops the engine (and any install), for Exit and before the folder moves or goes.
+/// Stops the engines (and any install), for Exit and before the folder moves or goes.
 pub fn stop() {
-    if let Some(mut e) = ENGINE.lock().unwrap().take() {
-        let _ = post(e.port, &e.token, "shutdown", &json!({}), Duration::from_secs(2));
-        for _ in 0..20 {
-            if e.child.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = e.child.kill();
-        let _ = e.child.wait();
-    }
+    ENGINE.stop();
+    crate::voice_seed::stop();
 }
 
 pub fn cancel_all() {
     crate::voice_live::halt();
     voice_install_cancel();
+    crate::voice_seed::clone_cancel_all();
     for j in file_jobs().lock().unwrap().values() {
         j.cancel.store(true, Ordering::SeqCst);
         if let Some(pid) = *j.pid.lock().unwrap() {
@@ -870,46 +973,25 @@ pub(crate) fn post(port: u16, token: &str, cmd: &str, body: &Value, timeout: Dur
     }
 }
 
-/// Calls the engine, starting it if needed; if it died, it is started again once and that is logged.
+/// Calls the RVC engine, starting it if needed.
 fn call(app: &AppHandle, cmd: &str, args: Value, timeout: Duration) -> Result<Value, String> {
-    for attempt in 0..2 {
-        let (port, tok) = {
-            let mut g = ENGINE.lock().unwrap();
-            let dead = g.as_mut().map(|e| e.child.try_wait().ok().flatten().is_some()).unwrap_or(false);
-            if dead {
-                let code = g.as_mut().and_then(|e| e.child.try_wait().ok().flatten()).map(|s| s.to_string()).unwrap_or_default();
-                *g = None;
-                if RESTARTED.swap(true, Ordering::SeqCst) {
-                    return Err(format!("engineDied: {code}"));
-                }
-                crate::elog!("voice engine ended ({code}); starting it again");
-            }
-            if g.is_none() {
-                *g = Some(spawn(app)?);
-            }
-            let e = g.as_ref().unwrap();
-            (e.port, e.token.clone())
-        };
-        match post(port, &tok, cmd, &args, timeout) {
-            Err(e) if attempt == 0 && e.starts_with("connect") => {
-                // it may have just died: the next round sees that and starts it once more
-                std::thread::sleep(Duration::from_millis(300));
-                continue;
-            }
-            r => return r,
-        }
+    ENGINE.call(|| spawn(app), cmd, &args, timeout)
+}
+
+/// A call into an engine for the rest of the app (the live voice), starting it if needed.
+pub(crate) fn engine_call(app: &AppHandle, which: Which, cmd: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+    match which {
+        Which::Main => call(app, cmd, args, timeout),
+        Which::Seed => crate::voice_seed::call(app, cmd, args, timeout),
     }
-    Err("engineDied".into())
 }
 
-/// A call into the engine for the rest of the app (the live voice), starting it if needed.
-pub(crate) fn engine_call(app: &AppHandle, cmd: &str, args: Value, timeout: Duration) -> Result<Value, String> {
-    call(app, cmd, args, timeout)
-}
-
-/// Where the running engine listens, if it runs.
-pub(crate) fn engine_addr() -> Option<(u16, String)> {
-    ENGINE.lock().unwrap().as_ref().map(|e| (e.port, e.token.clone()))
+/// Where an engine listens, if it runs.
+pub(crate) fn engine_addr(which: Which) -> Option<(u16, String)> {
+    match which {
+        Which::Main => ENGINE.addr(),
+        Which::Seed => crate::voice_seed::addr(),
+    }
 }
 
 /// One binary request (raw bytes both ways, for blocks of sound); the answer's body and its headers (names lower-case).
@@ -980,9 +1062,10 @@ pub struct VoiceItem {
     size: u64,
 }
 
-fn item(dir: &Path) -> Option<VoiceItem> {
+pub(crate) fn item(dir: &Path) -> Option<VoiceItem> {
     let meta: Meta = std::fs::read_to_string(dir.join("voice.json")).ok().and_then(|s| serde_json::from_str(&s).ok())?;
-    let model = ["model.pth", "model.onnx"].iter().map(|n| dir.join(n)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // an instant clone has no model: its recording is what Seed-VC copies
+    let model = ["model.pth", "model.onnx", "reference.wav"].iter().map(|n| dir.join(n)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let first = |names: &[&str]| names.iter().map(|n| dir.join(n)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned());
     Some(VoiceItem {
         id: dir.file_name()?.to_string_lossy().into_owned(),
@@ -1060,6 +1143,24 @@ fn make_voice(app: &AppHandle, found: &Found, name: &str, source: &str) -> Resul
     item(&dir).ok_or_else(|| "noModel".into())
 }
 
+/// Makes voices\<name>\ for an instant clone from its cleaned recording.
+pub(crate) fn make_instant(app: &AppHandle, reference: &Path, name: &str) -> Result<VoiceItem, String> {
+    let root = voices_dir(app)?;
+    std::fs::create_dir_all(&root).map_err(err)?;
+    let dir = crate::convert::free_path(&root.join(safe_name(name)));
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let r = (|| {
+        std::fs::copy(reference, dir.join("reference.wav")).map_err(err)?;
+        let meta = Meta { name: name.to_string(), kind: "instant".into(), pitch: 0, source: "clone".into(), added: now() };
+        std::fs::write(dir.join("voice.json"), serde_json::to_string_pretty(&meta).unwrap()).map_err(err)
+    })();
+    if let Err(e) = r {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    item(&dir).ok_or_else(|| "noModel".into())
+}
+
 /// Looks through files the user dropped or a download gave: archives are unpacked, folders searched.
 fn gather(paths: &[PathBuf], work: &Path) -> Result<Vec<PathBuf>, String> {
     let mut all = Vec::new();
@@ -1099,7 +1200,7 @@ fn work_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(d)
 }
 
-fn now_ns() -> u128 {
+pub(crate) fn now_ns() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
 }
 
@@ -1295,7 +1396,7 @@ pub async fn voice_sample(app: AppHandle, id: String, text: String) -> Result<St
         let src = tmp.join(format!("tts-{}.wav", now_ns()));
         speak(&text, &src)?;
         let out = dir.join("sample.wav");
-        let r = call(&app, "convert_file", json!({ "input": src, "output": out, "voice": dir, "pitch": meta_pitch(&dir) }), Duration::from_secs(600));
+        let r = engine_call(&app, which(&dir), "convert_file", json!({ "input": src, "output": out, "voice": dir, "pitch": meta_pitch(&dir) }), Duration::from_secs(600));
         let _ = std::fs::remove_file(&src);
         r?;
         Ok(out.to_string_lossy().into_owned())
@@ -1410,7 +1511,7 @@ fn audio_codec(ext: &str) -> Vec<&'static str> {
     }
 }
 
-fn run_ffmpeg(args: Vec<String>, cancel: &AtomicBool, pid: &Mutex<Option<u32>>) -> Result<(), String> {
+pub(crate) fn run_ffmpeg(args: Vec<String>, cancel: &AtomicBool, pid: &Mutex<Option<u32>>) -> Result<(), String> {
     let mut c = ffmpeg::ffmpeg().map_err(err)?;
     c.args(&args).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(err)?;
@@ -1452,6 +1553,13 @@ fn revoice(app: &AppHandle, id: &str, job: &FileJob, out: &Path, cancel: &Atomic
         run_ffmpeg(a, cancel, pid)?;
         stage(if job.separate { "separate" } else { "convert" });
         let conv = work.join("voice.wav");
+        if which(&voice) == Which::Seed {
+            let res = seed_convert(app, id, job, &wav, &conv, &work, &voice, &stage)?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err("cancelled".into());
+            }
+            return mix(&info, job, &conv, res["music"].as_str(), out, &stage, cancel, pid);
+        }
         let args = json!({
             "job": id, "input": wav, "output": conv, "work": work.join("parts"), "voice": voice,
             "pitch": job.pitch, "indexRate": job.index_rate, "protect": job.protect, "separate": job.separate,
@@ -1480,40 +1588,68 @@ fn revoice(app: &AppHandle, id: &str, job: &FileJob, out: &Path, cancel: &Atomic
         if cancel.load(Ordering::SeqCst) || res["cancelled"].as_bool() == Some(true) {
             return Err("cancelled".into());
         }
-        stage("mix");
-        let ext_o = ext(out);
-        let mut a = s(&["-y"]);
-        let music = res["music"].as_str().map(str::to_string);
-        if info.has_video {
-            a.extend(s(&["-i"]));
-            a.push(job.input.clone());
-        }
-        a.extend(s(&["-i"]));
-        a.push(conv.to_string_lossy().into_owned());
-        if let Some(m) = &music {
-            a.extend(s(&["-i"]));
-            a.push(m.clone());
-        }
-        let vi = if info.has_video { 1 } else { 0 };
-        if music.is_some() {
-            // the new voice over the original music, both at full level
-            a.extend(s(&["-filter_complex", &format!("[{vi}:a][{}:a]amix=inputs=2:duration=longest:normalize=0[a]", vi + 1), "-map"]));
-            a.push("[a]".into());
-        } else {
-            a.extend(s(&["-map", &format!("{vi}:a")]));
-        }
-        if info.has_video {
-            a.extend(s(&["-map", "0:v:0", "-c:v", "copy"]));
-        }
-        a.extend(audio_codec(&ext_o).into_iter().map(String::from));
-        if ext_o == "mp4" || ext_o == "m4v" || ext_o == "mov" || ext_o == "m4a" {
-            a.extend(s(&["-movflags", "+faststart"]));
-        }
-        a.push(out.to_string_lossy().into_owned());
-        run_ffmpeg(a, cancel, pid)
+        mix(&info, job, &conv, res["music"].as_str(), out, &stage, cancel, pid)
     })();
     let _ = std::fs::remove_dir_all(&work);
     r
+}
+
+/// An instant voice: the music is split off by the RVC engine (it has the separator), the voice is made by Seed-VC's.
+#[allow(clippy::too_many_arguments)]
+fn seed_convert(app: &AppHandle, id: &str, job: &FileJob, wav: &Path, conv: &Path, work: &Path, voice: &Path, stage: &dyn Fn(&str)) -> Result<Value, String> {
+    let long = Duration::from_secs(4 * 3600);
+    let (mut src, mut music) = (wav.to_path_buf(), Value::Null);
+    if job.separate {
+        let p = call(app, "separate", json!({ "job": id, "input": wav, "outDir": work.join("parts") }), long)?;
+        if p["cancelled"].as_bool() == Some(true) {
+            return Err("cancelled".into());
+        }
+        src = PathBuf::from(p["vocals"].as_str().ok_or("failed: no vocals")?);
+        music = p["music"].clone();
+    }
+    stage("convert");
+    let r = crate::voice_seed::call(app, "convert_file", json!({ "job": id, "input": src, "output": conv, "voice": voice, "indexRate": job.index_rate }), long)?;
+    if r["cancelled"].as_bool() == Some(true) {
+        return Err("cancelled".into());
+    }
+    Ok(json!({ "music": music }))
+}
+
+/// The new voice (with the music, if it was split off) into the output: video keeps its picture.
+#[allow(clippy::too_many_arguments)]
+fn mix(info: &media::MediaInfo, job: &FileJob, conv: &Path, music: Option<&str>, out: &Path, stage: &dyn Fn(&str), cancel: &AtomicBool, pid: &Mutex<Option<u32>>) -> Result<(), String> {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    stage("mix");
+    let ext_o = ext(out);
+    let mut a = s(&["-y"]);
+    let music = music.map(str::to_string);
+    if info.has_video {
+        a.extend(s(&["-i"]));
+        a.push(job.input.clone());
+    }
+    a.extend(s(&["-i"]));
+    a.push(conv.to_string_lossy().into_owned());
+    if let Some(m) = &music {
+        a.extend(s(&["-i"]));
+        a.push(m.clone());
+    }
+    let vi = if info.has_video { 1 } else { 0 };
+    if music.is_some() {
+        // the new voice over the original music, both at full level
+        a.extend(s(&["-filter_complex", &format!("[{vi}:a][{}:a]amix=inputs=2:duration=longest:normalize=0[a]", vi + 1), "-map"]));
+        a.push("[a]".into());
+    } else {
+        a.extend(s(&["-map", &format!("{vi}:a")]));
+    }
+    if info.has_video {
+        a.extend(s(&["-map", "0:v:0", "-c:v", "copy"]));
+    }
+    a.extend(audio_codec(&ext_o).into_iter().map(String::from));
+    if ext_o == "mp4" || ext_o == "m4v" || ext_o == "mov" || ext_o == "m4a" {
+        a.extend(s(&["-movflags", "+faststart"]));
+    }
+    a.push(out.to_string_lossy().into_owned());
+    run_ffmpeg(a, cancel, pid)
 }
 
 /// Starts re-voicing a file; answers with the output's (already reserved) path. Ends with "voice-file-end".
@@ -1524,6 +1660,9 @@ pub fn voice_file_start(app: AppHandle, id: String, job: FileJob) -> Result<Stri
     }
     if !installed(&engine_dir(&app)?) {
         return Err("noEngine".into());
+    }
+    if which(&voice_path(&app, &job.voice)?) == Which::Seed && !crate::voice_seed::ready(&app) {
+        return Err("noSeed".into());
     }
     let input = PathBuf::from(&job.input);
     let info = media::probe(&job.input).map_err(|e| format!("failed: {e}"))?;
@@ -1550,7 +1689,7 @@ pub fn voice_file_start(app: AppHandle, id: String, job: FileJob) -> Result<Stri
                 let _ = std::fs::remove_file(&out);
                 end.cancelled = e == "cancelled" || cancel.load(Ordering::SeqCst);
                 let (code, detail) = e.split_once(": ").map(|(c, d)| (c.to_string(), d.to_string())).unwrap_or((e.clone(), String::new()));
-                end.code = if ["noAudio", "noEngine", "noModel", "noVoice", "engineDied"].contains(&code.as_str()) { code } else { "failed".into() };
+                end.code = if ["noAudio", "noEngine", "noModel", "noVoice", "engineDied", "noSeed"].contains(&code.as_str()) { code } else { "failed".into() };
                 end.error = if detail.is_empty() { e.clone() } else { detail };
                 if !end.cancelled {
                     crate::elog!("voice file {} → {}: {e}", job.input, job.voice);
@@ -1570,13 +1709,15 @@ pub fn voice_file_cancel(app: AppHandle, id: String) {
             kill(pid);
         }
     }
-    // the engine stops at its next step; its answer is thrown away
-    if ENGINE.lock().unwrap().is_none() {
-        return;
+    // the engine stops at its next step; its answer is thrown away (only an engine that runs is asked)
+    for w in [Which::Main, Which::Seed] {
+        if engine_addr(w).is_some() {
+            let (app, id) = (app.clone(), id.clone());
+            std::thread::spawn(move || {
+                let _ = engine_call(&app, w, "cancel", json!({ "job": id }), Duration::from_secs(5));
+            });
+        }
     }
-    std::thread::spawn(move || {
-        let _ = call(&app, "cancel", json!({ "job": id }), Duration::from_secs(5));
-    });
 }
 
 #[cfg(test)]
@@ -1588,6 +1729,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn instant_voices_run_on_seed_and_the_rest_on_the_main_engine() {
+        assert_eq!(which_kind("instant"), Which::Seed);
+        for k in ["rvc", "applio", "", "trained"] {
+            assert_eq!(which_kind(k), Which::Main);
+        }
+        let d = tmp("which");
+        assert_eq!(which(&d), Which::Main);
+        std::fs::write(d.join("voice.json"), r#"{"kind":"instant","source":"clone","pitch":0,"added":1}"#).unwrap();
+        assert_eq!(which(&d), Which::Seed);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_manifest_entry_for_the_same_file_is_replaced() {
+        let old = vec![json!({"file":"a","sha256":"1"}), json!({"file":"b","sha256":"2"})];
+        let add = vec![json!({"file":"b","sha256":"3"}), json!({"file":"c","sha256":"4"})];
+        let m = merge_files(old, add);
+        let names: Vec<_> = m.iter().map(|v| (v["file"].as_str().unwrap(), v["sha256"].as_str().unwrap())).collect();
+        assert_eq!(names, vec![("a", "1"), ("b", "3"), ("c", "4")]);
     }
 
     fn file(p: &Path, n: usize) {
@@ -1707,7 +1870,7 @@ mod tests {
         }
         e = spawn_in(&d).unwrap();
         let port = e.port;
-        *ENGINE.lock().unwrap() = Some(e);
+        ENGINE.put(e);
         stop();
         assert!(post(port, "", "status", &json!({}), Duration::from_secs(1)).is_err());
         std::fs::remove_dir_all(d).ok();

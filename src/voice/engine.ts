@@ -85,6 +85,41 @@ export const addCancel = () => invoke<void>("voice_add_cancel");
 export const sample = (id: string, text: string) => invoke<string>("voice_sample", { id, text });
 export const fileCancel = (id: string) => invoke<void>("voice_file_cancel", { id });
 
+// ------------------------------------------------------------ instant clones (Seed-VC, a separate GPL-3.0 download)
+export interface SeedInfo {
+  installed: boolean;
+  installing: boolean;
+  running: boolean;
+  bytes: number;
+  needBytes: number;
+  source: string;
+  license: string;
+  commit: string;
+}
+export interface Clip {
+  path: string;
+  /** seconds; 0 and 0 take the whole recording */
+  start: number;
+  end: number;
+}
+export interface ClonePlan {
+  name: string;
+  clips: Clip[];
+  separate: boolean;
+}
+/** The least speech a clone is made from, and the most that is kept (as in voice_seed.rs) */
+export const CLONE_MIN = 5;
+export const CLONE_MAX = 30;
+export const seedInfo = () => invoke<SeedInfo>("voice_seed_info");
+export const seedInstall = () => invoke<void>("voice_seed_install");
+export const seedRemove = () => invoke<void>("voice_seed_remove");
+export const cloneCancel = () => invoke<void>("voice_clone_cancel");
+export async function clone(plan: ClonePlan): Promise<Voice> {
+  const v = await invoke<Voice>("voice_clone", { plan });
+  await refresh();
+  return v;
+}
+
 // ------------------------------------------------------------ the library
 let voices: Voice[] = [];
 let loaded = false;
@@ -130,7 +165,7 @@ export const extOf = (p: string) => (/\.([^.\\/]+)$/.exec(p)?.[1] ?? "").toLower
 export function errMsg(e: unknown, from = "voice"): string {
   const s = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
   const code = /^([a-zA-Z]+)(?::|$)/.exec(s)?.[1] ?? "";
-  const known = ["noModel", "badLink", "badArchive", "offline", "disk", "hash", "noEngine", "noVoice", "noAudio", "engineDied", "badPicture", "notEmpty", "busy", "noSpeech", "download", "cancelled", "liveOn"];
+  const known = ["noModel", "badLink", "badArchive", "offline", "disk", "hash", "noEngine", "noVoice", "noAudio", "engineDied", "badPicture", "notEmpty", "busy", "noSpeech", "download", "cancelled", "liveOn", "noSeed", "tooShort"];
   if (code !== "cancelled") log("warn", from, s);
   return known.includes(code) ? t(`vc.err.${code}` as I18nKey) : t("vc.err.failed");
 }

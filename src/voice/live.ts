@@ -344,6 +344,11 @@ function sync(lists = true) {
     if (document.activeElement !== e.ranges[s]) e.ranges[s].value = String(opts[s]);
     e.vals[s].textContent = show(s, Number(e.ranges[s].value));
   }
+  // an instant clone speaks at its reference's own pitch: Seed-VC has no semitone shift
+  const instant = E.byId(opts.voice)?.kind === "instant";
+  e.ranges.pitch.disabled = instant;
+  e.ranges.pitch.title = instant ? tt("vc.instantPitch") : "";
+  if (instant) e.vals.pitch.textContent = "—";
   e.mon.checked = opts.monitor;
   if (lists) e.monDev.replaceChildren(h("option", { value: "" }, tt("vc.live.monDefault")), ...speakers.map((d) => h("option", { value: d.id, selected: d.id === opts.monitorDevice }, d.name)));
   e.monDev.disabled = e.ranges.monitorVolume.disabled = !opts.monitor;

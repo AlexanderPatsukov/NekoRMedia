@@ -1,0 +1,18 @@
+# The instant clone's own venv (engine\seedvc\venv): Seed-VC's code wants transformers 4 and numpy 1, which clash
+# with Applio's pins. torch is the RVC engine's build (cu128 or cpu, the same index), so uv links it from the cache.
+# Seed-VC's length regulator imports descript-audio-codec only for vector quantization, which neither model uses:
+# nv_seedvc.py stands in for that import, so dac and its long list (tensorboard, ipython, an old protobuf) stay out.
+torch==2.11.0
+torchaudio==2.11.0
+numpy==1.26.4
+numba==0.60.0
+scipy==1.14.1
+librosa==0.10.2
+soundfile==0.12.1
+transformers==4.46.3
+huggingface-hub==0.26.5
+munch==4.0.0
+einops==0.8.0
+pyyaml==6.0.2
+matplotlib==3.9.2
+tqdm==4.67.1

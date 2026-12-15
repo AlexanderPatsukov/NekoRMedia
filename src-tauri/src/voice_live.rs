@@ -81,6 +81,8 @@ pub struct Meter {
 struct Shared {
     opts: Mutex<Opts>,
     stop: AtomicBool,
+    /// the engine the voice runs on (an instant clone runs on Seed-VC's)
+    which: voice::Which,
 }
 
 struct Run {
@@ -330,7 +332,7 @@ fn run(app: AppHandle, sh: Arc<Shared>, block: usize, port: u16, token: String, 
         m = Meter { state: "off".into(), ..Default::default() };
     } else {
         // the engine let go of the card when it failed; this frees it if it is still there
-        if let Some((p, tok)) = voice::engine_addr() {
+        if let Some((p, tok)) = voice::engine_addr(sh.which) {
             let _ = voice::post(p, &tok, "live_stop", &json!({}), Duration::from_secs(5));
         }
     }
@@ -354,10 +356,17 @@ fn stop_loop() {
 /// Stops everything live, for Exit and before the engine goes: the loop, then the engine's live voice if it runs.
 pub fn halt() {
     stop_loop();
-    if let Some((p, tok)) = voice::engine_addr() {
-        let _ = voice::post(p, &tok, "live_stop", &json!({}), Duration::from_secs(5));
+    for w in [voice::Which::Main, voice::Which::Seed] {
+        engine_off(w);
     }
     *METER.lock().unwrap() = None;
+}
+
+/// Unloads the live voice from one engine, if it runs (the card is free for the other).
+fn engine_off(w: voice::Which) {
+    if let Some((p, tok)) = voice::engine_addr(w) {
+        let _ = voice::post(p, &tok, "live_stop", &json!({}), Duration::from_secs(5));
+    }
 }
 
 fn effect_ready() -> Result<(), String> {
@@ -379,10 +388,14 @@ fn start(app: &AppHandle, opts: Opts) -> Result<Value, String> {
     effect_ready()?;
     let dir = voice::voice_path(app, &opts.voice)?;
     stop_loop();
+    let which = voice::which(&dir);
+    // the other engine lets go of the card first
+    engine_off(if which == voice::Which::Main { voice::Which::Seed } else { voice::Which::Main });
     *LAST.lock().unwrap() = Some(opts.clone());
     publish(app, &Meter { state: "starting".into(), voice: opts.voice.clone(), ..Default::default() });
     let r = voice::engine_call(
         app,
+        which,
         "live_start",
         json!({
             "voice": dir.to_string_lossy(),
@@ -401,11 +414,11 @@ fn start(app: &AppHandle, opts: Opts) -> Result<Value, String> {
         }
     };
     let block = r["block"].as_u64().unwrap_or(0) as usize;
-    let (port, token) = voice::engine_addr().ok_or("engineDied")?;
+    let (port, token) = voice::engine_addr(which).ok_or("engineDied")?;
     if block == 0 {
         return Err("engineDied".into());
     }
-    let shared = Arc::new(Shared { opts: Mutex::new(opts), stop: AtomicBool::new(false) });
+    let shared = Arc::new(Shared { opts: Mutex::new(opts), stop: AtomicBool::new(false), which });
     let (a, s2, dev) = (app.clone(), shared.clone(), r["device"].as_str().unwrap_or("").to_string());
     let thread = std::thread::Builder::new().name("voice-live".into()).spawn(move || run(a, s2, block, port, token, dev)).map_err(err)?;
     *RUN.lock().unwrap() = Some(Run { shared, thread: Some(thread) });
@@ -466,7 +479,7 @@ pub async fn voice_live_set(app: AppHandle, opts: Value) -> Result<(), String> {
             e.then(|| json!({ "pitch": o.pitch, "indexRate": o.index_rate, "gateDb": o.gate_db }))
         };
         if let Some(args) = engine {
-            voice::engine_call(&app, "live_set", args, Duration::from_secs(10))?;
+            voice::engine_call(&app, sh.which, "live_set", args, Duration::from_secs(10))?;
         }
         Ok(())
     })
