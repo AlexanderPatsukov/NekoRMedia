@@ -21,6 +21,7 @@ mod voice;
 mod voice_live;
 mod voice_seed;
 mod voice_train;
+mod voicefx;
 mod files;
 mod fonts;
 mod media;

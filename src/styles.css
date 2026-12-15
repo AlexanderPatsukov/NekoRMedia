@@ -3062,3 +3062,9 @@ button.gb-check { padding: 0; cursor: default; }
 .vc-live-stats { color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .vc-live-stats.bad { color: var(--danger); }
 .vc-hk { width: 180px; }
+/* the live voice's effects (no model) */
+.vc-fx { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vc-fx .vc-head { flex-wrap: wrap; }
+.vc-fx h4 { margin: 0; font-size: 13px; font-weight: 600; }
+.vc-fx-presets { gap: 6px; }
+.vc-fx-presets .btn.on { color: #fff; background: var(--blue-dim); border-color: var(--blue); }

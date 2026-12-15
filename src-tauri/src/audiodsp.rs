@@ -32,20 +32,20 @@ fn coef(sr: f32, t_ms: f32) -> f32 {
 }
 
 /// a delay line with linear interpolation (reads `d` samples back, fractional)
-struct Line {
+pub(crate) struct Line {
     buf: Vec<f32>,
     at: usize,
 }
 
 impl Line {
-    fn new(len: usize) -> Self {
+    pub(crate) fn new(len: usize) -> Self {
         Line { buf: vec![0.0; len.max(2)], at: 0 }
     }
-    fn push(&mut self, v: f32) {
+    pub(crate) fn push(&mut self, v: f32) {
         self.at = (self.at + 1) % self.buf.len();
         self.buf[self.at] = v;
     }
-    fn read(&self, d: f32) -> f32 {
+    pub(crate) fn read(&self, d: f32) -> f32 {
         let n = self.buf.len();
         let d = d.clamp(0.0, (n - 2) as f32);
         let i = d.floor();
@@ -224,7 +224,7 @@ impl Allpass {
 }
 
 /// Freeverb (Jezar's public-domain design), tunings scaled from 44.1 kHz
-struct Reverb {
+pub(crate) struct Reverb {
     combs: [Vec<Comb>; 2],
     alls: [Vec<Allpass>; 2],
     pre: [Line; 2],
@@ -233,7 +233,7 @@ struct Reverb {
     damp: f32,
     wet1: f32,
     wet2: f32,
-    mix: f32,
+    pub(crate) mix: f32,
 }
 
 const COMBS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
@@ -241,7 +241,7 @@ const ALLS: [usize; 4] = [556, 441, 341, 225];
 const SPREAD: usize = 23;
 
 impl Reverb {
-    fn new(sr: f32, size: f32, damp: f32, width: f32, mix: f32, pre_ms: f32) -> Self {
+    pub(crate) fn new(sr: f32, size: f32, damp: f32, width: f32, mix: f32, pre_ms: f32) -> Self {
         let k = sr / 44100.0;
         let len = |n: usize, side: usize| (((n + side * SPREAD) as f32) * k).round().max(1.0) as usize;
         let combs = [0, 1].map(|s| COMBS.iter().map(|&n| Comb { buf: vec![0.0; len(n, s)], at: 0, store: 0.0 }).collect());
@@ -259,7 +259,7 @@ impl Reverb {
             mix,
         }
     }
-    fn run(&mut self, l: &mut f32, r: &mut f32) {
+    pub(crate) fn run(&mut self, l: &mut f32, r: &mut f32) {
         self.pre[0].push(*l);
         self.pre[1].push(*r);
         let x = (self.pre[0].read(self.pre_d) + self.pre[1].read(self.pre_d)) * 0.015;

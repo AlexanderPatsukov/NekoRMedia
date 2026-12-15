@@ -30,6 +30,8 @@ base64 = "0.22"
 png = "0.17"
 # capture: microphone and system sound (WASAPI loopback)
 cpal = "0.18"
+# the live voice's noise suppression and speech detection (RNNoise in Rust, its weights built in)
+nnnoiseless = { version = "0.5", default-features = false }
 # the neural networks (background removal, the render denoiser, the whole-body tracker) natively: ONNX Runtime with
 # DirectML on Windows, Core ML on macOS, its own threaded CPU otherwise (see src/ml.rs)
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
