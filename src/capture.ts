@@ -5,7 +5,7 @@
 // The work is done by src-tauri/src/capture.rs (one ffmpeg run) and capaudio.rs (the sound); capconfig.ts turns the
 // settings into a run, capscene.ts draws the HUD layers and handles the mouse; this is the panel and the glue.
 import { open } from "@tauri-apps/plugin-dialog";
-import { register as registerShortcut, unregisterAll as unregisterShortcuts } from "@tauri-apps/plugin-global-shortcut";
+import { register as registerShortcut, unregister as unregisterShortcuts } from "@tauri-apps/plugin-global-shortcut";
 import { api, isTauri, type CamMode, type CapAudioSrc, type CapDevices, type CapPoll, type CapWindow, type CaptureConfig } from "./backend";
 import {
   fpsOf,
@@ -2514,6 +2514,8 @@ function hotkeyField(s: CapSettings, a: HotkeyAction, label: string, redraw: () 
 
 let hkQueue: Promise<void> = Promise.resolve();
 let hkPaused = false;
+/** the combos set here (only these are let go: the Voice tab has its own) */
+let hkOwn: string[] = [];
 
 /** Lets the hotkeys go (while the settings are open) or sets them again. */
 function pauseHotkeys(v: boolean) {
@@ -2526,7 +2528,8 @@ function pauseHotkeys(v: boolean) {
 function syncHotkeys(report = false) {
   if (!isTauri()) return;
   hkQueue = hkQueue.then(async () => {
-    await unregisterShortcuts().catch(() => {});
+    if (hkOwn.length) await unregisterShortcuts(hkOwn).catch(() => {});
+    hkOwn = [];
     if (hkPaused) return;
     const failed: string[] = [];
     for (const [combo, a] of hotkeyList(cs)) {
@@ -2534,6 +2537,7 @@ function syncHotkeys(report = false) {
         await registerShortcut(combo, (e) => {
           if (e.state === "Pressed") runHotkey(a);
         });
+        hkOwn.push(combo);
       } catch {
         failed.push(comboLabel(combo));
       }

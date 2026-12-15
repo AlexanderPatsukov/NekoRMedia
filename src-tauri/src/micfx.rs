@@ -8,10 +8,15 @@
 // registers it, adds it to the microphone's effects (the old values kept, so "off" puts them back) and restarts the
 // Windows audio services (the microphone drops for a moment). The app itself keeps running.
 //
-// The music goes over through shared memory that the effect makes ("Global\NekoRMediaMicFx", the layout in
-// nv-micfx/src/shm.rs, kept the same here): the Player's Web Audio tap sends stereo float frames (`push`), written
-// into a ring the effect reads a little behind.
+// The sound goes over through shared memory that the effect makes ("Global\NekoRMediaMicFx2"; its layout and logic
+// are nv-micfx/src/ring.rs, included here): the Player's Web Audio tap sends stereo float frames (`push`), written
+// into a ring the effect reads a little behind; for the live voice (voice_live.rs) the effect sends the raw
+// microphone the other way and takes the changed voice in its place. An effect installed by an older app has only
+// the music ("Global\NekoRMediaMicFx", version 1): the music still works, the voice asks for the effect again.
 use serde::Serialize;
+
+#[path = "../nv-micfx/src/ring.rs"]
+pub(crate) mod ring;
 
 #[derive(Serialize, Clone)]
 pub struct Mic {
@@ -29,10 +34,14 @@ pub struct Status {
   pub on: Vec<String>,
   /// the effect ran in the last moment (some program is listening to such a microphone)
   pub live: bool,
+  /// the shared memory's version (0: none yet, 1: an old effect, music only; 2: music and voice)
+  pub version: u32,
+  /// the installed effect is not the one that came with this app (turning it on again updates it)
+  pub outdated: bool,
 }
 
 #[cfg(windows)]
-pub use imp::{elevated, gain, mics, push, set, status};
+pub use imp::{alive, elevated, gain, mics, push, push_voice, read_mic, set, set_mode, status};
 
 #[cfg(not(windows))]
 mod stub {
@@ -41,7 +50,7 @@ mod stub {
     Ok(Vec::new())
   }
   pub fn status() -> Status {
-    Status { supported: false, on: Vec::new(), live: false }
+    Status { supported: false, on: Vec::new(), live: false, version: 0, outdated: false }
   }
   pub fn set(_id: &str, _on: bool) -> Result<(), String> {
     Err("only on Windows".into())
@@ -51,9 +60,17 @@ mod stub {
   pub fn elevated() -> Option<i32> {
     None
   }
+  pub fn read_mic(_pos: &mut Option<u64>, _out: &mut Vec<f32>) -> u32 {
+    0
+  }
+  pub fn push_voice(_rate: u32, _data: &[f32], _lead: u32) {}
+  pub fn set_mode(_replace: bool) -> bool {
+    false
+  }
+  pub fn alive() {}
 }
 #[cfg(not(windows))]
-pub use stub::{elevated, gain, mics, push, set, status};
+pub use stub::{alive, elevated, gain, mics, push, push_voice, read_mic, set, set_mode, status};
 
 /// "{0.0.1.00000000}.{guid}" (a capture endpoint) → "{guid}"
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -90,7 +107,6 @@ fn to_multi_sz(list: &[String]) -> Vec<u16> {
 mod imp {
   use super::*;
   use std::path::{Path, PathBuf};
-  use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
   use std::sync::Mutex;
   use windows::core::{w, HSTRING, PCWSTR, PWSTR};
   use windows::Win32::Foundation::*;
@@ -264,12 +280,17 @@ mod imp {
   }
 
   pub fn status() -> Status {
-    let live = {
+    let (live, version) = {
       let mut w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
       w.reopen();
-      w.shm.as_ref().is_some_and(|s| tick().saturating_sub(s.header().apo_tick.load(Ordering::Relaxed)) < 1500)
+      match w.shm.as_ref() {
+        Some(s) => (tick().saturating_sub(s.view().header().apo_tick.load(Ordering::Relaxed)) < 1500, if s.v2 { 2 } else { 1 }),
+        None => (false, 0),
+      }
     };
-    Status { supported: true, on: installed(), live }
+    let on = installed();
+    let outdated = !on.is_empty() && shipped_dll().is_some_and(|d| std::fs::read(d).ok() != std::fs::read(installed_dll()).ok());
+    Status { supported: true, on, live, version, outdated }
   }
 
   // ---------------------------------------------------------------- turning it on or off (elevated)
@@ -649,50 +670,36 @@ mod imp {
 
   // ---------------------------------------------------------------- the music going over
 
-  // nv-micfx/src/shm.rs's layout
-  const MAGIC: u32 = 0x5846_4D4E;
-  const CAP: usize = 65536;
-  const HEADER: usize = 64;
-  const SIZE: usize = HEADER + CAP * 2 * 4;
+  use std::sync::atomic::Ordering;
 
-  #[repr(C)]
-  struct Header {
-    magic: AtomicU32,
-    version: AtomicU32,
-    cap: AtomicU32,
-    rate: AtomicU32,
-    write: AtomicU64,
-    gain: AtomicU32,
-    _pad: AtomicU32,
-    app_tick: AtomicU64,
-    apo_tick: AtomicU64,
-  }
-
+  /// the effect's shared memory: version 2 when the effect is new enough, else version 1 (music only)
   struct Shm {
     map: HANDLE,
     view: windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    v2: bool,
   }
   unsafe impl Send for Shm {}
 
   impl Shm {
     fn open() -> Option<Shm> {
+      Shm::open_as(ring::NAME, ring::SIZE, true).or_else(|| Shm::open_as(ring::NAME_V1, ring::SIZE_V1, false))
+    }
+    fn open_as(name: &str, size: usize, v2: bool) -> Option<Shm> {
       use windows::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE};
       unsafe {
-        let map = OpenFileMappingW((FILE_MAP_READ | FILE_MAP_WRITE).0, false, w!("Global\\NekoRMediaMicFx")).ok()?;
-        let view = MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, SIZE);
+        let map = OpenFileMappingW((FILE_MAP_READ | FILE_MAP_WRITE).0, false, &HSTRING::from(name)).ok()?;
+        let view = MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size);
         if view.Value.is_null() {
           let _ = CloseHandle(map);
           return None;
         }
-        let s = Shm { map, view };
-        (s.header().magic.load(Ordering::Acquire) == MAGIC && s.header().cap.load(Ordering::Relaxed) as usize == CAP).then_some(s)
+        let s = Shm { map, view, v2 };
+        s.view().valid().then_some(s)
       }
     }
-    fn header(&self) -> &Header {
-      unsafe { &*(self.view.Value as *const Header) }
-    }
-    fn data(&self) -> *mut f32 {
-      unsafe { (self.view.Value as *mut u8).add(HEADER) as *mut f32 }
+    fn view(&self) -> ring::View {
+      // SAFETY: mapped with the size of its version, page-aligned, lives as long as self
+      unsafe { ring::View::new(self.view.Value as *mut u8, self.v2) }
     }
   }
 
@@ -710,21 +717,30 @@ mod imp {
     /// when the memory was last looked for (it is there only once the effect has run)
     tried: u64,
     gain: f32,
+    /// the mode the voice wants (put back into a memory opened later)
+    replace: bool,
   }
 
   impl Writer {
     fn reopen(&mut self) {
-      if self.shm.is_none() && tick().saturating_sub(self.tried) > 500 {
+      // an old effect's memory is looked at again now and then: the new effect may have been put on since
+      let again = self.shm.as_ref().is_some_and(|s| !s.v2) && tick().saturating_sub(self.tried) > 3000;
+      if again {
+        self.shm = None;
+      }
+      if self.shm.is_none() && (again || tick().saturating_sub(self.tried) > 500) {
         self.tried = tick();
         self.shm = Shm::open();
         if let Some(s) = &self.shm {
-          s.header().gain.store(self.gain.to_bits(), Ordering::Relaxed);
+          let v = s.view();
+          v.header().gain.store(self.gain.to_bits(), Ordering::Relaxed);
+          v.set_mode(if self.replace { ring::MODE_REPLACE } else { ring::MODE_MIX });
         }
       }
     }
   }
 
-  static WRITER: Mutex<Writer> = Mutex::new(Writer { shm: None, tried: 0, gain: 0.7 });
+  static WRITER: Mutex<Writer> = Mutex::new(Writer { shm: None, tried: 0, gain: 0.7, replace: false });
 
   fn tick() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
@@ -735,21 +751,48 @@ mod imp {
     let mut w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     w.reopen();
     let Some(s) = w.shm.as_ref() else { return };
-    let h = s.header();
-    let frames = data.len() / 8;
-    let at = h.write.load(Ordering::Relaxed);
-    let ring = s.data();
-    for f in 0..frames {
-      let i = ((at + f as u64) % CAP as u64) as usize;
-      for c in 0..2 {
-        let o = f * 8 + c * 4;
-        let v = f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-        unsafe { ring.add(i * 2 + c).write_volatile(v) };
-      }
+    s.view().push_music(rate, data.chunks_exact(8).map(|c| [f32::from_le_bytes([c[0], c[1], c[2], c[3]]), f32::from_le_bytes([c[4], c[5], c[6], c[7]])]), tick());
+  }
+
+  /// The raw microphone since `pos` (mono, appended to `out`) and its rate; 0 when the effect has not run (or is
+  /// too old for the voice).
+  pub fn read_mic(pos: &mut Option<u64>, out: &mut Vec<f32>) -> u32 {
+    let mut w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    w.reopen();
+    w.shm.as_ref().map_or(0, |s| s.view().read_mic(pos, out))
+  }
+
+  /// The changed voice (mono at `rate`); `lead`: frames the effect stays behind.
+  pub fn push_voice(rate: u32, data: &[f32], lead: u32) {
+    let w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = w.shm.as_ref() {
+      s.view().push_voice(rate, data, lead, tick());
     }
-    h.rate.store(rate, Ordering::Relaxed);
-    h.write.store(at + frames as u64, Ordering::Release);
-    h.app_tick.store(tick(), Ordering::Relaxed);
+  }
+
+  /// The voice on (the effect gives the app's voice in place of the microphone) or off; false when the effect's
+  /// memory is not there or too old for it.
+  pub fn set_mode(replace: bool) -> bool {
+    let mut w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    w.replace = replace;
+    w.reopen();
+    match w.shm.as_ref() {
+      Some(s) if s.v2 => {
+        let v = s.view();
+        v.alive(tick());
+        v.set_mode(if replace { ring::MODE_REPLACE } else { ring::MODE_MIX });
+        true
+      }
+      _ => false,
+    }
+  }
+
+  /// The app is still there (between voice blocks, so the effect keeps sending the microphone over).
+  pub fn alive() {
+    let w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = w.shm.as_ref() {
+      s.view().alive(tick());
+    }
   }
 
   /// the music's loudness in the microphone (1 = as the Player plays it)
@@ -757,7 +800,7 @@ mod imp {
     let mut w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     w.gain = g.clamp(0.0, 2.0);
     if let Some(s) = &w.shm {
-      s.header().gain.store(w.gain.to_bits(), Ordering::Relaxed);
+      s.view().header().gain.store(w.gain.to_bits(), Ordering::Relaxed);
     }
   }
 }

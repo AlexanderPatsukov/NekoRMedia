@@ -3034,3 +3034,17 @@ button.gb-check { padding: 0; cursor: default; }
 .vc-audio { height: 30px; max-width: 320px; }
 .btn.vc-danger { color: var(--danger); }
 .btn.vc-danger:hover { border-color: var(--danger); }
+.vc-live-fx { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border-radius: 4px; background: var(--panel-2); }
+.vc-live-fx .vc-hint { flex: 1; min-width: 220px; color: var(--text); }
+.vc-live-sw { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel-2); color: var(--text-2); font-size: 12px; font-weight: 600; }
+.vc-live-sw:hover:not(:disabled) { border-color: var(--blue); }
+.vc-live-sw:disabled { opacity: 0.5; }
+.vc-live-knob { width: 22px; height: 22px; border-radius: 50%; background: var(--text-3); transition: background 0.15s; }
+.vc-live-sw.on { border-color: var(--blue); background: var(--blue-dim); color: var(--blue-hi); }
+.vc-live-sw.on .vc-live-knob { background: var(--blue); }
+.vc-live-meters { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 6px 14px; }
+.vc-meter { position: relative; height: 6px; overflow: hidden; border-radius: 3px; background: var(--panel-2); }
+.vc-meter i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--ok); transition: width 0.12s linear; }
+.vc-live-stats { color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.vc-live-stats.bad { color: var(--danger); }
+.vc-hk { width: 180px; }

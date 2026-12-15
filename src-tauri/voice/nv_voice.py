@@ -27,6 +27,13 @@ lock = threading.Lock()  # one model on the graphics card at a time
 jobs = {}  # id -> {"stage", "p", "cancel"}
 
 
+def gpu():
+    """The card for a file job; while the live voice holds it, say so rather than wait for it."""
+    if live["vc"] is not None:
+        raise RuntimeError("liveOn")
+    return lock
+
+
 class Cancelled(Exception):
     pass
 
@@ -96,7 +103,7 @@ def load_voice(args):
     model, index = voice_files(args["voice"])
     if not model:
         raise ValueError("noModel")
-    with lock:
+    with gpu():
         vc = converter()
         vc.get_vc(model, 0)
         info = {"sr": int(vc.tgt_sr or 0), "version": str(vc.version or ""), "f0": bool(vc.use_f0), "index": bool(index)}
@@ -109,7 +116,7 @@ def convert(j, src, dst, args):
     if not model:
         raise ValueError("noModel")
     step(j, "convert", 0.1)
-    with lock:
+    with gpu():
         vc = converter()
         vc.convert_audio(
             audio_input_path=src,
@@ -148,7 +155,7 @@ def separate_to(j, src, out_dir):
     """Splits a song into vocals.wav and music.wav in out_dir."""
     step(j, "separate", 0.05)
     os.makedirs(out_dir, exist_ok=True)
-    with lock:
+    with gpu():
         sep = separator()
         sep.output_dir = out_dir
         if getattr(sep, "model_instance", None) is not None:
@@ -205,6 +212,130 @@ def cancel(args):
     return {"ok": True}
 
 
+# ------------------------------------------------------------ live voice
+# The app sends the microphone in blocks (48 kHz mono f32) and plays back what comes out; Applio's realtime
+# VoiceChanger keeps the context between blocks and crossfades them itself. While it runs it holds the graphics card,
+# so file jobs are refused until it stops.
+
+live = {"vc": None, "voice": "", "opts": {}, "busy": threading.Lock()}
+
+
+def _live_opts(args, old=None):
+    o = dict(old or {"f0_up_key": 0, "index_rate": 0.5, "protect": 0.33, "volume_envelope": 1.0})
+    if "pitch" in args:
+        o["f0_up_key"] = int(max(-24, min(24, int(args["pitch"]))))
+    if "indexRate" in args:
+        o["index_rate"] = float(max(0.0, min(1.0, float(args["indexRate"]))))
+    if "protect" in args:
+        o["protect"] = float(max(0.0, min(0.5, float(args["protect"]))))
+    if "volume" in args:
+        o["volume_envelope"] = float(max(0.0, min(1.0, float(args["volume"]))))
+    return o
+
+
+def _gate(db):
+    return 10 ** (max(-90.0, min(0.0, float(db))) / 20)
+
+
+def live_start(args):
+    """Loads a voice for live use, warms it up and says the block size it settled on (it may grow on a slow card)."""
+    model, index = voice_files(args["voice"])
+    if not model:
+        raise ValueError("noModel")
+    live_stop({})
+    if not lock.acquire(timeout=1):
+        raise RuntimeError("busy")
+    try:
+        from rvc.realtime.core import AUDIO_SAMPLE_RATE, VoiceChanger
+
+        block = int(max(0.08, min(1.0, float(args.get("blockMs", 200)) / 1000)) * AUDIO_SAMPLE_RATE)
+        opts = _live_opts(args)
+        if not index:
+            opts["index_rate"] = 0.0
+        vc = VoiceChanger(
+            block_frame=block,
+            cross_fade_overlap_size=float(args.get("crossfade", 0.05)),
+            extra_convert_size=float(args.get("extra", 1.0)),
+            model_path=model,
+            index_path=index,
+            f0_method=args.get("f0", "rmvpe"),
+            embedder_model="contentvec",
+            embedder_model_custom=None,
+            silent_threshold=int(args.get("gateDb", -50)),
+            vad_enabled=False,
+            sid=0,
+        )
+        ms = vc.warmup(**opts)
+        # a card that needs more than about 2/3 of a block to convert one would fall behind: grow the block
+        if args.get("autoBlock", True):
+            for _ in range(3):
+                need = int(min(1000, max(100, -(-ms * 1.5 // 10) * 10)) * AUDIO_SAMPLE_RATE // 1000)
+                if need <= block:
+                    break
+                block = need
+                vc.block_frame = block
+                vc.vc_model.realloc(block, vc.extra_frame, vc.crossfade_frame, vc.sola_search_frame)
+                vc.generate_strength()
+                ms = vc.warmup(**opts)
+        live.update(vc=vc, voice=args["voice"], opts=opts)
+        return {"ok": True, "block": block, "rate": AUDIO_SAMPLE_RATE, "warmupMs": float(ms), "device": str(vc.device), "index": bool(index)}
+    except BaseException:
+        live.update(vc=None, voice="")
+        lock.release()
+        raise
+
+
+def live_set(args):
+    if live["vc"] is None:
+        raise RuntimeError("liveOff")
+    with live["busy"]:
+        live["opts"] = _live_opts(args, live["opts"])
+        if "gateDb" in args:
+            live["vc"].vc_model.input_sensitivity = _gate(args["gateDb"])
+    return {"ok": True}
+
+
+def live_chunk(data):
+    """One block in, one block out (raw f32 little-endian samples both ways), and how long it took."""
+    import numpy as np
+
+    vc = live["vc"]
+    if vc is None:
+        raise RuntimeError("liveOff")
+    x = np.frombuffer(data, dtype="<f4").astype(np.float32)
+    n = vc.block_frame
+    if x.shape[0] != n:
+        x = np.pad(x, (0, n - x.shape[0])) if x.shape[0] < n else x[:n]
+    with live["busy"]:
+        t = time.perf_counter()
+        out, vol = vc.process_audio(x, **live["opts"])
+        ms = (time.perf_counter() - t) * 1000
+    out = np.asarray(out, dtype="<f4")
+    return out.tobytes(), {"X-Ms": f"{ms:.1f}", "X-Vol": f"{float(vol):.5f}", "X-Block": str(n)}
+
+
+def live_stop(_args):
+    vc = live["vc"]
+    if vc is None:
+        return {"ok": True}
+    with live["busy"]:
+        live.update(vc=None, voice="")
+        del vc
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+    lock.release()
+    return {"ok": True}
+
+
+def live_state(_args):
+    return {"on": live["vc"] is not None, "voice": live["voice"], "block": live["vc"].block_frame if live["vc"] else 0}
+
+
 COMMANDS = {
     "health": health,
     "load_voice": load_voice,
@@ -212,6 +343,10 @@ COMMANDS = {
     "separate": separate,
     "status": status,
     "cancel": cancel,
+    "live_start": live_start,
+    "live_set": live_set,
+    "live_stop": live_stop,
+    "live_state": live_state,
 }
 
 
@@ -231,6 +366,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def chunk(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            data, headers = live_chunk(self.rfile.read(n))
+        except Exception as e:  # noqa: BLE001
+            return self.reply(500, {"error": str(e) or e.__class__.__name__, "kind": e.__class__.__name__})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
         if self.headers.get("X-Token", "") != Handler.token:
             return self.reply(403, {"error": "bad token"})
@@ -239,6 +388,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"ok": True})
             threading.Thread(target=lambda: (time.sleep(0.2), os._exit(0)), daemon=True).start()
             return
+        if name == "live_chunk":
+            return self.chunk()
         fn = COMMANDS.get(name)
         if fn is None:
             return self.reply(404, {"error": f"no command {name}"})

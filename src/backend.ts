@@ -33,6 +33,10 @@ export interface MicfxStatus {
   on: string[];
   /** the effect ran a moment ago (a program is listening to the microphone) */
   live: boolean;
+  /** the shared memory's version: 0 none yet, 1 an old effect (music only), 2 music and the live voice */
+  version: number;
+  /** the installed effect is not this app's (putting it on again updates it) */
+  outdated: boolean;
 }
 
 export interface PlayPlan {
