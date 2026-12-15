@@ -16,6 +16,7 @@ mod heic;
 mod imageio;
 mod lut;
 mod mcp;
+mod convert;
 mod files;
 mod fonts;
 mod media;
@@ -1045,6 +1046,13 @@ pub fn run() {
             mcp::mcp_stop,
             mcp::mcp_info,
             mcp::mcp_result,
+            convert::convert_start,
+            convert::convert_cancel,
+            convert::convert_free_path,
+            convert::convert_expand,
+            convert::convert_temp_dir,
+            convert::convert_drop_temp,
+            convert::convert_frame,
             applog::log_write,
             applog::log_read,
             applog::log_info,
@@ -1059,8 +1067,11 @@ pub fn run() {
                     let _ = w.destroy();
                 }
             }
-            // downloads (curl, yt-dlp) do not outlive the app
-            tauri::RunEvent::Exit => grab::cancel_all(),
+            // downloads (curl, yt-dlp) and conversions (ffmpeg) do not outlive the app
+            tauri::RunEvent::Exit => {
+                grab::cancel_all();
+                convert::cancel_all();
+            }
             _ => {}
         });
 }

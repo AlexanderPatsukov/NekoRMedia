@@ -1540,13 +1540,29 @@ const saveAs = () => saveTo(undefined);
 /** every slide, one to a page of the slide's own size */
 function printout(): string {
   endEdits();
-  const pages = deck.slides.filter((s) => !s.hidden).map((s) => `<div class="sl-page">${slideEl(s, "show").outerHTML}</div>`).join("");
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${(fileName || tt("sl.untitled")).replace(/</g, "&lt;")}</title><style>
+  return slidesHtml(deck.slides.filter((s) => !s.hidden).map((s) => slideEl(s, "show").outerHTML), fileName || tt("sl.untitled"));
+}
+function slidesHtml(slides: string[], title: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title.replace(/</g, "&lt;")}</title><style>
 @page { size: ${pt(deck.w)} ${pt(deck.h)}; margin: 0; }
 html, body { margin: 0; }
 .sl-page { width: ${pt(deck.w)}; height: ${pt(deck.h)}; overflow: hidden; break-after: page; position: relative; }
 ${SLIDE_CSS}
-</style></head><body>${pages}</body></html>`;
+</style></head><body>${slides.map((x) => `<div class="sl-page">${x}</div>`).join("")}</body></html>`;
+}
+/**
+ * For the Converter: a deck's shown slides as one printout (a page each), and each slide's own markup with the CSS
+ * that draws it (for a picture of it), without opening the deck here; the open deck is put back.
+ */
+export function deckPages(d: Deck, title: string): { html: string; slides: string[]; css: string; w: number; h: number } {
+  const keep = deck;
+  deck = d;
+  try {
+    const slides = d.slides.filter((s) => !s.hidden).map((s) => slideEl(s, "show").outerHTML);
+    return { html: slidesHtml(slides, title), slides, css: SLIDE_CSS, w: d.w, h: d.h };
+  } finally {
+    deck = keep;
+  }
 }
 const print = () => printHtml(printout());
 async function pdf() {

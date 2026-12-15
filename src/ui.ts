@@ -34,7 +34,7 @@ import {
   Filter, ArrowDownAZ, Sigma, Percent, Snowflake, StickyNote, MonitorPlay, Rows3, Columns3, ListFilter, TableProperties,
   AlignVerticalJustifyStart, AlignVerticalJustifyCenter, AlignVerticalJustifyEnd, ArrowDownZA, SquareFunction, BetweenHorizontalStart,
   BetweenVerticalStart, AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal,
-  AlignHorizontalDistributeCenter, AlignVerticalDistributeCenter, Group, Ungroup, BringToFront, SendToBack, TableCellsMerge, LayoutDashboard,
+  AlignHorizontalDistributeCenter, AlignVerticalDistributeCenter, Group, Ungroup, BringToFront, SendToBack, TableCellsMerge, LayoutDashboard, ArrowRightLeft,
 } from "lucide";
 
 const ICONS = {
@@ -89,7 +89,7 @@ const ICONS = {
   vTop: AlignVerticalJustifyStart, vMid: AlignVerticalJustifyCenter, vBot: AlignVerticalJustifyEnd, sortZa: ArrowDownZA, fn: SquareFunction,
   insRow: BetweenHorizontalStart, insCol: BetweenVerticalStart, alLeft: AlignStartVertical, alCenterH: AlignCenterVertical, alRight: AlignEndVertical,
   alTop: AlignStartHorizontal, alMid: AlignCenterHorizontal, alBottom: AlignEndHorizontal, distH: AlignHorizontalDistributeCenter,
-  distV: AlignVerticalDistributeCenter, group: Group, ungroup: Ungroup, toFront: BringToFront, toBack: SendToBack, cellMerge: TableCellsMerge, layout: LayoutDashboard,
+  distV: AlignVerticalDistributeCenter, group: Group, ungroup: Ungroup, toFront: BringToFront, toBack: SendToBack, cellMerge: TableCellsMerge, layout: LayoutDashboard, convert: ArrowRightLeft,
 } satisfies Record<string, IconNode>;
 export type IconName = keyof typeof ICONS;
 
