@@ -356,7 +356,6 @@ body.dragging, body.dragging * { cursor: grabbing !important; }
 body.picking, body.picking * { cursor: crosshair !important; }
 
 /* ---------------------------------------------------------- thumbnail editor */
-.p-thumb .panel-body { padding: 0; }
 .thn-head { display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 8px; border-bottom: 1px solid var(--line); flex: none; }
 .thn-head .sel { height: 24px; }
 .thn-tools { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--line); flex: none; flex-wrap: wrap; }
@@ -380,7 +379,6 @@ body.picking, body.picking * { cursor: crosshair !important; }
 .thn-layout:hover .ic { color: var(--blue-hi); }
 .thn-layout.mine .ic { color: var(--still); }
 /* a thumbnail is one still frame: no transport or scrubber */
-body.thumb-mode .mon-bar-c, body.thumb-mode .mon-scrub, body.thumb-mode .mon-bar-r, body.thumb-mode .mon-bar-l .tc { visibility: hidden; }
 .ws-tab .ic { margin-right: 5px; vertical-align: -2px; color: #e5534b; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1791,7 +1789,8 @@ button.gb-check { padding: 0; cursor: default; }
 
 /* cards */
 .mp-cards { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); align-content: start; gap: 24px 16px; padding: 8px 24px 28px; }
-.mp-cards[hidden], .mp-web[hidden] { display: none; }
+/* !important: .mp-web.watching sets a display of its own and would show the watched video under every view */
+.mp-cards[hidden], .mp-web[hidden] { display: none !important; }
 .mp-cards > .mp-empty { grid-column: 1 / -1; }
 .mp-cards.in-web { flex: none; overflow: visible; padding: 0; }
 .mp-card { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 4px; min-width: 0; cursor: default; outline: 0; }

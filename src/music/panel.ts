@@ -3478,8 +3478,10 @@ function watch(hit: Hit) {
 function closeWatch() {
   webWatch = null;
   webStream = "";
-  watchEl = null;
   dropWebPlayer();
+  // out of the page at once: a hidden iframe would go on playing (a track started from another view closes it)
+  watchEl?.remove();
+  watchEl = null;
   renderBar();
   if (view === "web") {
     renderList();
@@ -3529,8 +3531,10 @@ function watchBlock(hit: Hit): HTMLElement {
 const isYtEmbed = (emb: string) => /^https:\/\/www\.youtube(-nocookie)?\.com\/embed\//.test(emb);
 
 function dropWebPlayer() {
+  webYt?.pause();
   webYt?.dispose();
   webYt = null;
+  webVid?.pause();
   webVid = null;
 }
 

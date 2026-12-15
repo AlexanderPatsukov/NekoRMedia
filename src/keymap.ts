@@ -11,7 +11,7 @@ export type Cmd =
   | "undo" | "redo" | "copy" | "cut" | "paste" | "selectAll" | "deselect"
   | "save" | "saveAs" | "open" | "new" | "import" | "export"
   | "snap" | "linkedSel" | "zoomIn" | "zoomOut" | "zoomFit"
-  | "ease" | "easeIn" | "easeOut" | "help" | "addText" | "addTransition" | "grabFrame"
+  | "ease" | "easeIn" | "easeOut" | "help" | "addText" | "addTransition"
   | "addMarker" | "prevMarker" | "nextMarker" | "freeze";
 
 interface Bind {
@@ -64,7 +64,6 @@ const COMMON: [Cmd, string][] = [
   ["easeIn", "Shift+F9"],
   ["easeOut", "Ctrl+Shift+F9"],
   ["help", "F1"],
-  ["grabFrame", "Ctrl+Shift+KeyE"],
   ["addMarker", "KeyM"],
   ["prevMarker", "Shift+ArrowUp"],
   ["nextMarker", "Shift+ArrowDown"],
@@ -304,7 +303,6 @@ export const CMD_INFO: Record<Cmd, [CmdGroup, string, string]> = {
   new: ["file", "New project", "Новый проект"],
   import: ["file", "Import (linked by path)", "Импорт (ссылкой на файл)"],
   export: ["file", "Export", "Экспорт"],
-  grabFrame: ["file", "Grab frame into the thumbnail", "Кадр в превью"],
   snap: ["view", "Snapping", "Привязка"],
   linkedSel: ["view", "Linked selection", "Связанное выделение"],
   zoomIn: ["view", "Zoom timeline in", "Приблизить таймлайн"],

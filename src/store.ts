@@ -316,27 +316,8 @@ function swapHistory(fromKey: string, toKey: string) {
   redoStack = next.redo;
 }
 
+/** Projects saved before the thumbnail editor was removed may still hold thumbs; none is opened any more. */
 let editTime = 0;
-/** Opens thumbnail `i` of the project for editing in the monitor. */
-export function enterThumb(i: number) {
-  exitNest(0);
-  const root = rootProject();
-  if (!root.thumbs?.[i]) return;
-  if (S.mode === "edit") {
-    editTime = S.time;
-    swapHistory("edit", `thumb${i}`);
-  } else swapHistory(`thumb${S.thumbIdx}`, `thumb${i}`);
-  S.root = root;
-  S.mode = "thumb";
-  S.thumbIdx = i;
-  S.project = root.thumbs[i];
-  S.time = 0;
-  S.selClips.clear();
-  S.selKeys = [];
-  S.selTx = null;
-  emit("mode", "project", "selection", "time", "media", "view", "status");
-}
-
 export function exitThumb() {
   if (S.mode !== "thumb" || !S.root) return;
   swapHistory(`thumb${S.thumbIdx}`, "edit");
@@ -348,6 +329,3 @@ export function exitThumb() {
   S.selKeys = [];
   emit("mode", "project", "selection", "time", "media", "view", "status");
 }
-
-/** Playhead of the timeline while a thumbnail is open (for "frame from video"). */
-export const editTimeOf = () => (S.mode === "thumb" ? editTime : S.time);
