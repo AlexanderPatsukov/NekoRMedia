@@ -1,8 +1,9 @@
 // «Таблиці»: a spreadsheet in the manner of Excel, drawn on a canvas. Opens and saves .xlsx and .csv, works out
 // formulas as typed in a Ukrainian Excel (";" and СУМ/СУММ), writes amounts in words, prints.
 import { getLang } from "../i18n";
-import { closeMenu, h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
-import { Book, key, keyC, keyR, newSheet, type Border, type BorderStyle, type Cell, type CellStyle, type Merge } from "./book";
+import { closeMenu, dialog, h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
+import { Book, cloneSheet, key, keyC, keyR, newSheet, type Border, type BorderStyle, type Cell, type CellStyle, type CfLook, type CfRule, type Chart, type ChartKind, type Merge, type Rect } from "./book";
+import { cfPrepare, chartData, chartSvg, filterBlock, filterExtent, filterHidden, type CfOut } from "./sheetx";
 import { askSave, baseName, extOf, pickFile, printHtml, readPath, saveBytes, savePdf, type Opened } from "./files";
 import { cellName, colName, E, FErr, formulaRefs, localFormula, normalizeFormula, parseCell, shiftFormula, toNumber, FUNCTION_NAMES, type Val } from "./formula";
 import { tt } from "./l10n";
@@ -36,6 +37,11 @@ let editing: { r: number; c: number; orig: string; viaBar: boolean } | null = nu
 let pointRef: { start: number; end: number; r: number; c: number } | null = null;
 let clip: { si: number; r0: number; c0: number; r1: number; c1: number; cells: (Cell | undefined)[][]; text: string; cut: boolean } | null = null;
 let raf = 0;
+/** what the conditional rules do to a cell of the active sheet, worked out afresh each frame */
+let cfAt: (r: number, c: number) => CfOut | null = () => null;
+let chartLayer: HTMLElement;
+const chartEls = new Map<Chart, { el: HTMLElement; body: HTMLElement; key: string }>();
+let selChart: Chart | null = null;
 
 const sheet = () => book.sheets[book.active];
 const loc = () => (getLang() === "en" ? LOC_EN : LOC_RU);
@@ -136,6 +142,7 @@ function schedule() {
 
 function render() {
   if (!shown || !g) return;
+  cfAt = cfPrepare(book, book.active);
   const dpr = devicePixelRatio || 1;
   const W = view.clientWidth, H = view.clientHeight;
   if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
@@ -191,6 +198,7 @@ function render() {
     g.stroke();
   }
   placeEditor();
+  drawCharts();
 }
 
 function drawCells(r0: number, r1: number, c0: number, c1: number) {
@@ -218,16 +226,21 @@ function drawCells(r0: number, r1: number, c0: number, c1: number) {
     for (let c = c0; c <= c1; c++) {
       if (inMerge(r, c)) continue;
       const cell = s.cells.get(key(r, c));
-      const fill = cell && book.style(cell.st).fill;
+      if (!cell) continue;
+      const cf = cfAt(r, c);
+      const fill = cf?.look?.fill ?? cf?.scale ?? book.style(cell.st).fill;
       if (fill) {
         g.fillStyle = fill;
         g.fillRect(sx(c), sy(r), colPos[c + 1] - colPos[c] + 1, rowPos[r + 1] - rowPos[r] + 1);
       }
+      if (cf?.bar) dataBar(cf.bar, sx(c), sy(r), colPos[c + 1] - colPos[c], rowPos[r + 1] - rowPos[r]);
     }
   for (const m of merges) {
     const cell = s.cells.get(key(m.r0, m.c0));
-    g.fillStyle = (cell && book.style(cell.st).fill) || "#ffffff";
+    const cf = cell ? cfAt(m.r0, m.c0) : null;
+    g.fillStyle = cf?.look?.fill ?? cf?.scale ?? ((cell && book.style(cell.st).fill) || "#ffffff");
     g.fillRect(sx(m.c0) + 1, sy(m.r0) + 1, colPos[m.c1 + 1] - colPos[m.c0] - 1, rowPos[m.r1 + 1] - rowPos[m.r0] - 1);
+    if (cf?.bar) dataBar(cf.bar, sx(m.c0), sy(m.r0), colPos[m.c1 + 1] - colPos[m.c0], rowPos[m.r1 + 1] - rowPos[m.r0]);
   }
   // text: a few columns more on the left, whose text may run into view
   const busy = (r: number, c: number) => {
@@ -260,6 +273,53 @@ function drawCells(r0: number, r1: number, c0: number, c1: number) {
       edge(st.bl, x, y, x, y + hh);
       edge(st.br, x + w, y, x + w, y + hh);
     }
+  // the autofilter's buttons on its heading row
+  const f = s.filter;
+  if (f && f.r0 >= r0 && f.r0 <= r1)
+    for (let c = Math.max(c0, f.c0); c <= Math.min(c1, f.c1); c++) {
+      if (!book.colWidth(si, c)) continue;
+      const b = filterBtnRect(f.r0, c);
+      const on = f.show.has(c);
+      g.fillStyle = on ? "#dbe7f7" : "#ffffff";
+      g.fillRect(b.x, b.y, b.s, b.s);
+      g.strokeStyle = on ? "#2f6fd0" : "#a6a6a6";
+      g.lineWidth = 1;
+      g.strokeRect(b.x + 0.5, b.y + 0.5, b.s - 1, b.s - 1);
+      g.fillStyle = on ? "#2f6fd0" : "#595959";
+      const m = b.x + b.s / 2, t = b.y + b.s * 0.4, k = b.s * 0.22;
+      g.beginPath();
+      if (on) {
+        // a funnel: the column is filtered
+        g.moveTo(m - k * 1.3, t - k * 0.4);
+        g.lineTo(m + k * 1.3, t - k * 0.4);
+        g.lineTo(m + k * 0.3, t + k * 0.8);
+        g.lineTo(m + k * 0.3, t + k * 2);
+        g.lineTo(m - k * 0.3, t + k * 1.6);
+        g.lineTo(m - k * 0.3, t + k * 0.8);
+      } else {
+        g.moveTo(m - k, t);
+        g.lineTo(m + k, t);
+        g.lineTo(m, t + k);
+      }
+      g.closePath();
+      g.fill();
+    }
+}
+function filterBtnRect(r: number, c: number) {
+  const s = Math.round(16 * z);
+  return { x: sx(c + 1) - s - 2, y: sy(r + 1) - s - 2, s };
+}
+function dataBar(bar: { frac: number; color: string }, x: number, y: number, w: number, hh: number) {
+  const bw = Math.max(0, (w - 4) * bar.frac);
+  if (bw < 1) return;
+  const gr = g.createLinearGradient(x + 2, 0, x + 2 + bw, 0);
+  gr.addColorStop(0, bar.color);
+  gr.addColorStop(1, bar.color + "33");
+  g.fillStyle = gr;
+  g.fillRect(x + 2, y + 2, bw, hh - 4);
+  g.strokeStyle = bar.color;
+  g.lineWidth = 1;
+  g.strokeRect(x + 2.5, y + 2.5, bw - 1, hh - 5);
 }
 function edge(b: Border | undefined, x0: number, y0: number, x1: number, y1: number) {
   if (!b) return;
@@ -289,9 +349,10 @@ function drawText(si: number, r: number, c: number, x: number, y: number, w: num
   if (editing && editing.r === r && editing.c === c) return;
   const d = display(si, r, c);
   if (!d.text) return;
-  const st = d.st;
+  const look = si === book.active ? cfAt(r, c)?.look : undefined;
+  const st = look?.b ? { ...d.st, b: true } : d.st;
   g.font = fontOf(st);
-  g.fillStyle = d.color ?? st.color ?? "#000000";
+  g.fillStyle = look?.color ?? d.color ?? st.color ?? "#000000";
   const isNum = typeof d.v === "number";
   const align = st.h ?? (isNum ? "right" : typeof d.v === "boolean" || d.v instanceof FErr ? "center" : "left");
   const pad = 3 * z + (st.indent ?? 0) * 9 * z;
@@ -1024,6 +1085,14 @@ function parseTsv(text: string): string[][] {
 // ------------------------------------------------------------------ keys
 function onKey(e: KeyboardEvent) {
   e.stopPropagation();
+  if (selChart && (e.key === "Delete" || e.key === "Backspace")) {
+    e.preventDefault();
+    return removeChart(selChart);
+  }
+  if (selChart && e.key === "Escape") {
+    selChart = null;
+    return schedule();
+  }
   const ctrl = e.ctrlKey || e.metaKey;
   if (ctrl && !e.altKey) {
     const k = e.code;
@@ -1039,6 +1108,7 @@ function onKey(e: KeyboardEvent) {
       KeyN: () => void newBook(),
       KeyP: () => print(),
       KeyF: () => openFind(false),
+      KeyL: () => void (e.shiftKey && toggleFilter()),
       KeyH: () => openFind(true),
       KeyA: () => {
         const ext = book.extent(book.active);
@@ -1216,6 +1286,17 @@ function onDown(e: MouseEvent) {
   // past the scrollbars
   if (x > scroller.clientWidth || y > scroller.clientHeight) return;
   closeMenu();
+  closeFilter();
+  if (selChart) {
+    selChart = null;
+    schedule();
+  }
+  const fb = filterButtonAt(x, y);
+  if (fb !== null && e.button === 0) {
+    e.preventDefault();
+    commitEdit(null);
+    return void openFilter(fb);
+  }
   const hh = hitHeader(x, y);
   if (hh && e.button === 0) {
     e.preventDefault();
@@ -1492,8 +1573,8 @@ function askSize(kind: "colw" | "rowh") {
     else for (let r = rg.r0; r <= rg.r1; r++) sheet().rowH.set(r, px);
   });
 }
-function sortRange(dir: 1 | -1) {
-  let { r0, c0, r1, c1 } = range();
+function sortRange(dir: 1 | -1, rg = range(), kc = sel.ac) {
+  let { r0, c0, r1, c1 } = rg;
   const ext = book.extent(book.active);
   r1 = Math.min(r1, ext.rows - 1);
   c1 = Math.min(c1, ext.cols - 1);
@@ -1503,7 +1584,7 @@ function sortRange(dir: 1 | -1) {
   for (let r = r0; r <= r1; r++) {
     const cells: (Cell | undefined)[] = [];
     for (let c = c0; c <= c1; c++) cells.push(s.cells.get(key(r, c)));
-    rows.push({ cells, v: book.value(book.active, r, sel.ac) });
+    rows.push({ cells, v: book.value(book.active, r, kc) });
   }
   const rank = (v: Val) => (v === null || v === "" ? 3 : typeof v === "number" ? 0 : typeof v === "string" ? 1 : 2);
   rows.sort((a, b) => {
@@ -1517,6 +1598,392 @@ function sortRange(dir: 1 | -1) {
     const src = cell?.f !== undefined ? { ...cell, f: shiftFormula(cell.f, r - (r0 + rows.indexOf(row)), 0) } : cell;
     book.setCell(book.active, r, c, src ?? null);
   })));
+}
+
+// ------------------------------------------------------------------ autofilter
+let filterPop: HTMLElement | null = null;
+function closeFilter() {
+  filterPop?.remove();
+  filterPop = null;
+}
+function filterButtonAt(x: number, y: number): number | null {
+  const f = sheet().filter;
+  if (!f || x < headW || y < HEAD_H) return null;
+  const c = colAt(x);
+  if (c < f.c0 || c > f.c1 || rowAt(y) !== f.r0) return null;
+  const b = filterBtnRect(f.r0, c);
+  return x >= b.x && x <= b.x + b.s && y >= b.y && y <= b.y + b.s ? c : null;
+}
+const cellText = (si: number, r: number, c: number) => display(si, r, c).text;
+/** the filter's rows shown or hidden again after its criteria or its data changed */
+function refilter() {
+  const s = sheet(), f = s.filter;
+  if (!f) return;
+  f.r1 = filterExtent(book, book.active, f);
+  const hide = filterHidden(f, (r, c) => cellText(book.active, r, c));
+  for (let r = f.r0 + 1; r <= f.r1; r++) {
+    if (hide.has(r)) s.hiddenRows.add(r);
+    else s.hiddenRows.delete(r);
+  }
+}
+function toggleFilter() {
+  commitEdit(null);
+  const s = sheet();
+  if (s.filter) {
+    const f = s.filter;
+    apply(() => {
+      for (let r = f.r0 + 1; r <= f.r1; r++) s.hiddenRows.delete(r);
+      s.filter = undefined;
+    });
+    return;
+  }
+  const b = filterBlock(book, book.active, range());
+  if (b.r1 <= b.r0 && !book.value(book.active, b.r0, b.c0)) return toast(tt("sh.filterEmpty"));
+  apply(() => {
+    s.filter = { ...b, show: new Map() };
+    s.filter.r1 = filterExtent(book, book.active, s.filter);
+  });
+}
+function clearFilter() {
+  const f = sheet().filter;
+  if (!f?.show.size) return;
+  apply(() => {
+    f.show.clear();
+    refilter();
+  });
+}
+function openFilter(c: number) {
+  closeFilter();
+  const s = sheet(), f = s.filter!;
+  f.r1 = filterExtent(book, book.active, f);
+  // values of the rows the other columns let through
+  const others = { ...f, show: new Map([...f.show].filter(([k]) => k !== c)) };
+  const hidden = filterHidden(others, (r, cc) => cellText(book.active, r, cc));
+  const vals = new Map<string, Val>();
+  for (let r = f.r0 + 1; r <= f.r1; r++) if (!hidden.has(r)) {
+    const t = cellText(book.active, r, c);
+    if (!vals.has(t)) vals.set(t, book.value(book.active, r, c));
+  }
+  const list = [...vals].sort(([a, va], [b, vb]) => {
+    if (a === "" || b === "") return a === "" ? 1 : -1;
+    if (typeof va === "number" && typeof vb === "number") return va - vb;
+    return a.localeCompare(b, "uk", { numeric: true });
+  }).map(([t]) => t);
+  const cur = f.show.get(c);
+  const on = new Set(cur ? cur.filter((t) => vals.has(t)) : list);
+  const boxes: { t: string; cb: HTMLInputElement; row: HTMLElement }[] = [];
+  const all = h("input", { type: "checkbox" }) as HTMLInputElement;
+  const syncAll = () => {
+    const vis = boxes.filter((b) => !b.row.hidden);
+    all.checked = vis.every((b) => b.cb.checked);
+    all.indeterminate = !all.checked && vis.some((b) => b.cb.checked);
+  };
+  all.addEventListener("change", () => {
+    for (const b of boxes) if (!b.row.hidden) b.cb.checked = all.checked;
+  });
+  for (const t of list) {
+    const cb = h("input", { type: "checkbox" }) as HTMLInputElement;
+    cb.checked = on.has(t);
+    cb.addEventListener("change", syncAll);
+    const row = h("label", { class: "sh-fitem" }, cb, h("span", {}, t === "" ? tt("sh.blanks") : t));
+    boxes.push({ t, cb, row });
+  }
+  const search = h("input", { class: "inp", type: "search", placeholder: tt("of.findPh") }) as HTMLInputElement;
+  search.addEventListener("input", () => {
+    const q = search.value.toLowerCase();
+    for (const b of boxes) {
+      b.row.hidden = !!q && !b.t.toLowerCase().includes(q);
+      // a search keeps only what it finds, as Excel does
+      if (q) b.cb.checked = !b.row.hidden;
+    }
+    syncAll();
+  });
+  const body = { r0: f.r0 + 1, c0: f.c0, r1: f.r1, c1: f.c1 };
+  const sortBtn = (dir: 1 | -1, ic: IconName, label: string) =>
+    h("button", { class: "sh-fsort", onclick: () => { closeFilter(); sortRange(dir, body, c); apply(refilter); } }, icon(ic, 15), label);
+  const ok = () => {
+    const keep = boxes.filter((b) => b.cb.checked).map((b) => b.t);
+    closeFilter();
+    apply(() => {
+      if (keep.length === list.length && !search.value) f.show.delete(c);
+      else f.show.set(c, keep);
+      refilter();
+    });
+  };
+  syncAll();
+  filterPop = h(
+    "div",
+    { class: "sh-fpop", onmousedown: (e: MouseEvent) => e.stopPropagation() },
+    sortBtn(1, "sortAz", tt("sh.sortAsc")),
+    sortBtn(-1, "sortZa", tt("sh.sortDesc")),
+    h("button", { class: "sh-fsort", disabled: !cur, onclick: () => { closeFilter(); apply(() => { f.show.delete(c); refilter(); }); } }, icon("listFilter", 15), tt("sh.filterClearCol")),
+    h("div", { class: "sh-fsep" }),
+    search,
+    h("div", { class: "sh-flist" }, h("label", { class: "sh-fitem sh-fall" }, all, h("span", {}, tt("sh.selectAll"))), ...boxes.map((b) => b.row)),
+    h("div", { class: "sh-fbtns" }, h("button", { class: "btn primary", onclick: ok }, "OK"), h("button", { class: "btn", onclick: closeFilter }, tt("of.cancel"))),
+  );
+  const b = filterBtnRect(f.r0, c);
+  const vb = view.getBoundingClientRect();
+  filterPop.style.left = `${Math.max(4, Math.min(vb.left + b.x + b.s - 250, innerWidth - 260))}px`;
+  filterPop.style.top = `${vb.top + b.y + b.s + 2}px`;
+  filterPop.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") closeFilter();
+    if (e.key === "Enter") ok();
+  });
+  document.body.append(filterPop);
+  search.focus();
+}
+
+// ------------------------------------------------------------------ conditional formatting
+const LOOKS: { key: "sh.cfRed" | "sh.cfYellow" | "sh.cfGreen" | "sh.cfRedText" | "sh.cfBold"; look: CfLook }[] = [
+  { key: "sh.cfRed", look: { fill: "#ffc7ce", color: "#9c0006" } },
+  { key: "sh.cfYellow", look: { fill: "#ffeb9c", color: "#9c5700" } },
+  { key: "sh.cfGreen", look: { fill: "#c6efce", color: "#006100" } },
+  { key: "sh.cfRedText", look: { color: "#c00000" } },
+  { key: "sh.cfBold", look: { b: true } },
+];
+function addRule(rule: CfRule) {
+  const rg = range();
+  const ext = book.extent(book.active);
+  // a whole column or row selected reaches only as far as the data
+  const r1 = rg.r1 - rg.r0 > 5000 ? Math.max(rg.r0, ext.rows - 1) : rg.r1;
+  const c1 = rg.c1 - rg.c0 > 500 ? Math.max(rg.c0, ext.cols - 1) : rg.c1;
+  apply(() => {
+    const s = sheet();
+    s.cf = [{ ranges: [{ r0: rg.r0, c0: rg.c0, r1, c1 }], rule }, ...(s.cf ?? [])];
+  });
+}
+/** asks the value (or two) a rule compares with and the look it gives */
+function ruleDialog(kind: "gt" | "lt" | "between" | "eq" | "text" | "top" | "bottom" | "dup") {
+  const title = { gt: "sh.cfGt", lt: "sh.cfLt", between: "sh.cfBetween", eq: "sh.cfEq", text: "sh.cfText", top: "sh.cfTop", bottom: "sh.cfBottom", dup: "sh.cfDup" }[kind] as "sh.cfGt";
+  const v0 = book.value(book.active, sel.ar, sel.ac);
+  const inp = (v: string) => h("input", { class: "inp", value: v }) as HTMLInputElement;
+  const a = inp(kind === "top" || kind === "bottom" ? "10" : v0 === null || v0 instanceof FErr ? "" : String(v0));
+  const b = inp("");
+  const lookSel = h("select", { class: "inp" }, ...LOOKS.map((l, i) => h("option", { value: String(i) }, tt(l.key)))) as HTMLSelectElement;
+  const row = (label: string, el: HTMLElement) => h("label", { class: "dx-field" }, h("span", {}, label), el);
+  const body = h(
+    "div",
+    { class: "dx-dlg" },
+    kind === "dup" ? null : row(kind === "top" || kind === "bottom" ? tt("sh.cfCount") : kind === "between" ? tt("sh.cfFrom") : tt("sh.cfValue"), a),
+    kind === "between" ? row(tt("sh.cfTo"), b) : null,
+    row(tt("sh.cfLook"), lookSel),
+  );
+  const parse = (t: string): number | string => {
+    const n = toNumber(t.trim().replace(/\s/g, "").replace(",", "."));
+    return t.trim() !== "" && typeof n === "number" && isFinite(n) ? n : t.trim();
+  };
+  const d = dialog(tt(title), body, [
+    h("button", { class: "btn", onclick: () => d.close() }, tt("of.cancel")),
+    h("button", {
+      class: "btn primary",
+      onclick: () => {
+        const look = LOOKS[+lookSel.value].look;
+        let rule: CfRule;
+        if (kind === "dup") rule = { type: "dup", look };
+        else if (kind === "text") rule = { type: "text", text: a.value, look };
+        else if (kind === "top" || kind === "bottom") rule = { type: "top", n: Math.max(1, Math.round(+a.value || 10)), bottom: kind === "bottom" || undefined, look };
+        else rule = { type: "cell", op: kind, a: parse(a.value), b: kind === "between" ? parse(b.value) : undefined, look };
+        d.close();
+        addRule(rule);
+      },
+    }, "OK"),
+  ]);
+  setTimeout(() => a.focus(), 0);
+}
+const BAR_COLORS: [string, "sh.cBlue" | "sh.cGreen" | "sh.cRed" | "sh.cOrange"][] = [["#638ec6", "sh.cBlue"], ["#63be7b", "sh.cGreen"], ["#f8696b", "sh.cRed"], ["#ffb628", "sh.cOrange"]];
+const SCALES: [string[], "sh.sGYR" | "sh.sRYG" | "sh.sWG" | "sh.sWR"][] = [
+  [["#63be7b", "#ffeb84", "#f8696b"], "sh.sGYR"],
+  [["#f8696b", "#ffeb84", "#63be7b"], "sh.sRYG"],
+  [["#ffffff", "#63be7b"], "sh.sWG"],
+  [["#ffffff", "#f8696b"], "sh.sWR"],
+];
+function cfItems(): MenuItem[] {
+  const rg = range();
+  const hit = (x: Rect) => x.r0 <= rg.r1 && x.r1 >= rg.r0 && x.c0 <= rg.c1 && x.c1 >= rg.c0;
+  return [
+    {
+      label: tt("sh.cfHighlight"),
+      sub: () => [
+        { label: tt("sh.cfGt") + "…", run: () => ruleDialog("gt") },
+        { label: tt("sh.cfLt") + "…", run: () => ruleDialog("lt") },
+        { label: tt("sh.cfBetween") + "…", run: () => ruleDialog("between") },
+        { label: tt("sh.cfEq") + "…", run: () => ruleDialog("eq") },
+        { label: tt("sh.cfText") + "…", run: () => ruleDialog("text") },
+        { label: tt("sh.cfDup") + "…", run: () => ruleDialog("dup") },
+      ],
+    },
+    { label: tt("sh.cfTopBottom"), sub: () => [{ label: tt("sh.cfTop") + "…", run: () => ruleDialog("top") }, { label: tt("sh.cfBottom") + "…", run: () => ruleDialog("bottom") }] },
+    { label: tt("sh.cfBars"), sub: () => BAR_COLORS.map(([c, k]) => ({ label: tt(k), run: () => addRule({ type: "bar", color: c }) })) },
+    { label: tt("sh.cfScales"), sub: () => SCALES.map(([cs, k]) => ({ label: tt(k), run: () => addRule({ type: "scale", colors: cs }) })) },
+    { sep: true },
+    {
+      label: tt("sh.cfClearSel"),
+      disabled: !sheet().cf?.some((x) => x.ranges.some(hit)),
+      run: () => apply(() => {
+        const s = sheet();
+        s.cf = (s.cf ?? []).filter((x) => !x.ranges.some(hit));
+      }),
+    },
+    { label: tt("sh.cfClearAll"), disabled: !sheet().cf?.length, run: () => apply(() => (sheet().cf = [])) },
+  ];
+}
+
+// ------------------------------------------------------------------ charts
+function insertChart(kind: ChartKind) {
+  commitEdit(null);
+  let rg = range();
+  // one cell picked: the block of data around it
+  if (rg.r0 === rg.r1 && rg.c0 === rg.c1) {
+    const b = filterBlock(book, book.active, rg);
+    rg = { ...b, r1: Math.min(b.r1, book.extent(book.active).rows - 1) };
+  }
+  const ext = book.extent(book.active);
+  rg = { ...rg, r1: Math.min(rg.r1, ext.rows - 1), c1: Math.min(rg.c1, ext.cols - 1) };
+  let any = false;
+  for (let r = rg.r0; r <= rg.r1 && !any; r++) for (let c = rg.c0; c <= rg.c1; c++) if (typeof book.value(book.active, r, c) === "number") { any = true; break; }
+  if (!any) return toast(tt("sh.chartNoData"));
+  // beside the data, as Excel puts a new chart
+  let x = 0, y = 0;
+  for (let c = 0; c <= rg.c1 + 1; c++) x += book.colWidth(book.active, c);
+  for (let r = 0; r < rg.r0; r++) y += book.rowHeight(book.active, r);
+  const ch: Chart = { kind, ref: rg, x: x + 12, y, w: 480, h: 290 };
+  apply(() => {
+    const s = sheet();
+    s.charts = [...(s.charts ?? []), ch];
+  });
+  selChart = ch;
+  revealChart(ch);
+}
+function revealChart(ch: Chart) {
+  const W = scroller.clientWidth - headW, H = scroller.clientHeight - HEAD_H;
+  if (ch.x * z + ch.w * z > scroller.scrollLeft + W) scroller.scrollLeft = ch.x * z + ch.w * z - W + 20;
+  if (ch.y * z + ch.h * z > scroller.scrollTop + H) scroller.scrollTop = Math.min(ch.y * z, ch.y * z + ch.h * z - H + 20);
+  schedule();
+}
+function removeChart(ch: Chart) {
+  apply(() => {
+    const s = sheet();
+    s.charts = (s.charts ?? []).filter((x) => x !== ch);
+  });
+  selChart = null;
+  kb.focus();
+}
+/** the charts of the active sheet as boxes over the grid; a box is rebuilt only when its data or look changed */
+function drawCharts() {
+  if (!chartLayer) return;
+  const list = sheet().charts ?? [];
+  chartLayer.style.left = `${headW}px`;
+  chartLayer.style.top = `${HEAD_H}px`;
+  chartLayer.style.width = `${Math.max(0, scroller.clientWidth - headW)}px`;
+  chartLayer.style.height = `${Math.max(0, scroller.clientHeight - HEAD_H)}px`;
+  for (const [ch, it] of chartEls) if (!list.includes(ch)) {
+    it.el.remove();
+    chartEls.delete(ch);
+  }
+  for (const ch of list) {
+    let it = chartEls.get(ch);
+    if (!it) {
+      const body = h("div", { class: "sh-chbody" });
+      const el = h("div", { class: "sh-chart" }, body, h("div", { class: "sh-chgrip" }));
+      el.addEventListener("mousedown", (e) => chartDown(e, ch));
+      el.addEventListener("dblclick", () => chartTitle(ch));
+      el.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        selChart = ch;
+        schedule();
+        showMenu(e.clientX, e.clientY, chartItems(ch));
+      });
+      it = { el, body, key: "" };
+      chartEls.set(ch, it);
+      chartLayer.append(el);
+    }
+    const w = Math.round(ch.w * z), hh = Math.round(ch.h * z);
+    it.el.style.left = `${Math.round(ch.x * z - scroller.scrollLeft)}px`;
+    it.el.style.top = `${Math.round(ch.y * z - scroller.scrollTop)}px`;
+    it.el.style.width = `${w}px`;
+    it.el.style.height = `${hh}px`;
+    it.el.classList.toggle("sel", ch === selChart);
+    const d = chartData(book, book.active, ch, cellText);
+    const k = JSON.stringify([d, ch.kind, ch.title, ch.legend, ch.w, ch.h]);
+    if (k !== it.key) {
+      it.key = k;
+      it.body.innerHTML = chartSvg(ch, d, ch.w, ch.h);
+    }
+    const svg = it.body.firstElementChild as SVGElement | null;
+    if (svg) {
+      svg.setAttribute("width", String(w));
+      svg.setAttribute("height", String(hh));
+    }
+  }
+}
+let chartDrag: { ch: Chart; mode: "move" | "size"; x: number; y: number; ox: number; oy: number; ow: number; oh: number; started: boolean } | null = null;
+function chartDown(e: MouseEvent, ch: Chart) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  commitEdit(null);
+  closeMenu();
+  closeFilter();
+  selChart = ch;
+  const size = (e.target as HTMLElement).classList.contains("sh-chgrip");
+  chartDrag = { ch, mode: size ? "size" : "move", x: e.clientX, y: e.clientY, ox: ch.x, oy: ch.y, ow: ch.w, oh: ch.h, started: false };
+  kb.focus();
+  schedule();
+  const move = (ev: MouseEvent) => {
+    const d = chartDrag;
+    if (!d) return;
+    const dx = (ev.clientX - d.x) / z, dy = (ev.clientY - d.y) / z;
+    if (!d.started) {
+      if (Math.abs(dx) + Math.abs(dy) < 3) return;
+      // the whole drag is one undo step
+      book.begin();
+      d.started = true;
+    }
+    if (d.mode === "move") {
+      d.ch.x = Math.max(0, Math.round(d.ox + dx));
+      d.ch.y = Math.max(0, Math.round(d.oy + dy));
+    } else {
+      d.ch.w = Math.max(160, Math.round(d.ow + dx));
+      d.ch.h = Math.max(110, Math.round(d.oh + dy));
+    }
+    schedule();
+  };
+  const up = () => {
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", up);
+    if (chartDrag?.started) changed();
+    chartDrag = null;
+  };
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
+}
+/** a chart changed in place; the undo step comes first, on the same object the sheet holds after it */
+function chartEdit(ch: Chart, fn: (c: Chart) => void) {
+  apply(() => fn(ch));
+}
+function chartTitle(ch: Chart) {
+  const t = prompt(tt("sh.chartTitleAsk"), ch.title ?? "");
+  if (t === null) return;
+  chartEdit(ch, (c) => (c.title = t.trim() || undefined));
+}
+const CHART_KINDS: [ChartKind, IconName, "sh.chCol" | "sh.chBar" | "sh.chLine" | "sh.chPie"][] = [
+  ["col", "chartCol", "sh.chCol"],
+  ["bar", "chartBar", "sh.chBar"],
+  ["line", "chartLine", "sh.chLine"],
+  ["pie", "chartPie", "sh.chPie"],
+];
+function chartItems(ch: Chart): MenuItem[] {
+  return [
+    { label: tt("sh.chartType"), sub: () => CHART_KINDS.map(([k, , l]) => ({ label: tt(l), checked: ch.kind === k, run: () => chartEdit(ch, (c) => (c.kind = k)) })) },
+    { label: tt("sh.chartTitle") + "…", run: () => chartTitle(ch) },
+    { label: tt("sh.chartLegend"), checked: ch.legend !== false, run: () => chartEdit(ch, (c) => (c.legend = c.legend === false ? undefined : false)) },
+    { label: tt("sh.chartSwap"), disabled: ch.kind === "pie", run: () => chartEdit(ch, (c) => (c.byRow = !(c.byRow ?? c.ref.c1 - c.ref.c0 > c.ref.r1 - c.ref.r0))) },
+    { label: tt("sh.chartData"), run: () => chartEdit(ch, (c) => (c.ref = range())) },
+    { sep: true },
+    { label: tt("sl.delete"), shortcut: "Delete", run: () => removeChart(ch) },
+  ];
 }
 
 // ------------------------------------------------------------------ sheets (tabs at the bottom)
@@ -1591,7 +2058,7 @@ function renameSheet(i: number) {
 function dupSheet(i: number) {
   apply(() => {
     const s = book.sheets[i];
-    const c = { ...s, name: uniqueName(s.name + " "), cells: new Map(s.cells), colW: new Map(s.colW), rowH: new Map(s.rowH), hiddenCols: new Set(s.hiddenCols), hiddenRows: new Set(s.hiddenRows), merges: s.merges.map((m) => ({ ...m })), freeze: { ...s.freeze } };
+    const c = { ...cloneSheet(s), name: uniqueName(s.name + " ") };
     book.sheets.splice(i + 1, 0, c);
     book.active = i + 1;
   });
@@ -1952,12 +2419,14 @@ function printout(): string | null {
   const ext = book.extent(si);
   const { r0, c0, r1, c1 } = range();
   // a selection of more than one cell prints alone
+  const whole = !(r1 > r0 || c1 > c0);
   const part = r1 > r0 || c1 > c0 ? { r0, c0, r1: Math.min(r1, ext.rows - 1), c1: Math.min(c1, ext.cols - 1) } : { r0: 0, c0: 0, r1: ext.rows - 1, c1: ext.cols - 1 };
   if (part.r1 < part.r0) {
     toast(tt("sh.nothingToPrint"));
     return null;
   }
   const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  cfAt = cfPrepare(book, si);
   const bcss = (b?: Border) => (b ? `${b.style === "medium" ? 2 : b.style === "thick" ? 3 : b.style === "double" ? 3 : 1}px ${b.style === "double" ? "double" : b.style === "dashed" ? "dashed" : b.style === "dotted" || b.style === "hair" ? "dotted" : "solid"} ${b.color ?? "#000"}` : "");
   let width = 0;
   const cols: string[] = [];
@@ -1976,8 +2445,11 @@ function printout(): string | null {
       if (m && (m.r0 !== r || m.c0 !== c)) continue;
       if (!book.colWidth(si, c)) continue;
       const d = display(si, r, c);
-      const st = d.st;
+      const cf = cfAt(r, c);
+      const st = cf?.look?.b ? { ...d.st, b: true } : d.st;
       const isNum = typeof d.v === "number";
+      const fill = cf?.look?.fill ?? cf?.scale ?? st.fill;
+      const bar = cf?.bar ? `background-image:linear-gradient(90deg, ${cf.bar.color} ${Math.round(cf.bar.frac * 100)}%, transparent ${Math.round(cf.bar.frac * 100)}%)` : "";
       const css = [
         `text-align:${st.h ?? (isNum ? "right" : "left")}`,
         `vertical-align:${st.v === "middle" ? "middle" : st.v ?? "bottom"}`,
@@ -1986,8 +2458,9 @@ function printout(): string | null {
         st.u || st.s ? `text-decoration:${st.u ? "underline" : ""} ${st.s ? "line-through" : ""}` : "",
         st.size ? `font-size:${st.size}pt` : "",
         st.font ? `font-family:'${st.font}'` : "",
-        d.color ?? st.color ? `color:${d.color ?? st.color}` : "",
-        st.fill ? `background:${st.fill}` : "",
+        cf?.look?.color ?? d.color ?? st.color ? `color:${cf?.look?.color ?? d.color ?? st.color}` : "",
+        fill ? `background-color:${fill}` : "",
+        bar,
         st.wrap ? "white-space:pre-wrap" : "white-space:nowrap",
         st.bt ? `border-top:${bcss(st.bt)}` : "",
         st.bb ? `border-bottom:${bcss(st.bb)}` : "",
@@ -2006,7 +2479,10 @@ function printout(): string | null {
 body { margin: 0; font: ${book.defaultSize}pt '${book.defaultFont}', Calibri, Arial, sans-serif; }
 table { border-collapse: collapse; table-layout: fixed; width: ${width}px; zoom: ${scale}; }
 td { padding: 1px 3px; overflow: hidden; }
-</style></head><body><table>${cols.join("")}${rows}</table></body></html>`;
+.charts { margin-top: 12px; zoom: ${scale}; }
+.charts svg { display: block; margin: 0 0 12px; break-inside: avoid; border: 1px solid #d0d3d8; }
+* { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+</style></head><body><table>${cols.join("")}${rows}</table>${whole && s.charts?.length ? `<div class="charts">${s.charts.map((ch) => chartSvg(ch, chartData(book, si, ch, cellText), ch.w, ch.h)).join("")}</div>` : ""}</body></html>`;
 }
 function print() {
   const html = printout();
@@ -2145,6 +2621,7 @@ export function buildSheets(): HTMLElement {
               nb("of-txt", tt("sh.decLess"), () => decimals(-1), ",0−"),
             ],
           )] },
+          { label: tt("rb.gStyles"), items: [bigMenu("palette", tt("sh.cf"), tt("sh.cfHint"), cfItems)] },
           { label: tt("rb.gCells"), items: [
             big("insRow", tt("sh.insRow"), tt("sh.insRowAbove"), () => insertRows(true)),
             big("insCol", tt("sh.insCol"), tt("sh.insColLeft"), () => insertCols(true)),
@@ -2152,6 +2629,7 @@ export function buildSheets(): HTMLElement {
           ] },
           { label: tt("rb.gEdit"), items: [
             big("sigma", tt("sh.sum"), tt("sh.autosum"), autoSum),
+            big("filter", tt("sh.filter"), tt("sh.filterHint") + " (Ctrl+Shift+L)", toggleFilter),
             rows(
               [nb("of-wide", tt("sh.sortAsc"), () => sortRange(1), icon("sortAz", 15), "А→Я"), nb("of-wide", tt("of.find") + " (Ctrl+F)", () => openFind(false), icon("search", 15), tt("of.find"))],
               [nb("of-wide", tt("sh.sortDesc"), () => sortRange(-1), icon("sortZa", 15), "Я→А"), h("button", { class: "of-btn of-wide", title: tt("sh.clearAll"), onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: menuAt(clearItems) }, icon("eraser", 15), tt("sh.clearAll"), icon("chevronDown", 11))],
@@ -2167,6 +2645,7 @@ export function buildSheets(): HTMLElement {
             big("insRow", tt("sh.insRow"), tt("sh.insRowAbove"), () => insertRows(true)),
             big("insCol", tt("sh.insCol"), tt("sh.insColLeft"), () => insertCols(true)),
           ] },
+          { label: tt("rb.gCharts"), items: CHART_KINDS.map(([k, ic, l]) => big(ic, tt(l), tt("sh.chartHint"), () => insertChart(k))) },
           { label: tt("rb.gFunc"), items: [
             big("fn", tt("sh.function"), tt("sh.fnHelp"), () => fnHelp()),
             big("sigma", tt("sh.sum"), tt("sh.autosum"), autoSum),
@@ -2186,7 +2665,12 @@ export function buildSheets(): HTMLElement {
         id: "data",
         label: tt("rb.data"),
         groups: [
-          { label: tt("rb.gSort"), items: [big("sortAz", "А → Я", tt("sh.sortAsc"), () => sortRange(1)), big("sortZa", "Я → А", tt("sh.sortDesc"), () => sortRange(-1))] },
+          { label: tt("rb.gSort"), items: [
+            big("sortAz", "А → Я", tt("sh.sortAsc"), () => sortRange(1)),
+            big("sortZa", "Я → А", tt("sh.sortDesc"), () => sortRange(-1)),
+            big("filter", tt("sh.filter"), tt("sh.filterHint") + " (Ctrl+Shift+L)", toggleFilter),
+            big("listFilter", tt("sh.filterClear"), tt("sh.filterClear"), clearFilter),
+          ] },
           { label: tt("rb.gEdit"), items: [big("search", tt("of.find"), tt("of.find") + " (Ctrl+F)", () => openFind(false)), big("patch", tt("of.replace"), tt("of.replace") + " (Ctrl+H)", () => openFind(true))] },
         ],
       },
@@ -2269,7 +2753,12 @@ export function buildSheets(): HTMLElement {
   kb.addEventListener("copy", (e) => copy(false, e));
   kb.addEventListener("cut", (e) => copy(true, e));
   kb.addEventListener("paste", paste);
-  view = h("div", { class: "sh-view" }, cv, scroller, editor, kb);
+  chartLayer = h("div", { class: "sh-charts" });
+  chartLayer.addEventListener("wheel", (e) => {
+    if (e.ctrlKey) return;
+    scroller.scrollBy(e.deltaX, e.deltaY);
+  }, { passive: true });
+  view = h("div", { class: "sh-view" }, cv, scroller, chartLayer, editor, kb);
   scroller.addEventListener("scroll", () => schedule());
   scroller.addEventListener("mousedown", (e) => {
     onDown(e);

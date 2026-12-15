@@ -38,6 +38,49 @@ export interface Merge {
   r1: number;
   c1: number;
 }
+export interface Rect {
+  r0: number;
+  c0: number;
+  r1: number;
+  c1: number;
+}
+/** an autofilter: its block (the first row holds the headings) and, for each filtered column, the texts it shows */
+export interface AutoFilter extends Rect {
+  show: Map<number, string[]>;
+}
+/** the look a conditional rule gives a cell */
+export interface CfLook {
+  fill?: string;
+  color?: string;
+  b?: boolean;
+}
+export type CfRule =
+  | { type: "cell"; op: "gt" | "lt" | "ge" | "le" | "eq" | "ne" | "between"; a: number | string; b?: number | string; look: CfLook }
+  | { type: "text"; text: string; look: CfLook }
+  | { type: "dup"; look: CfLook }
+  | { type: "top"; n: number; bottom?: boolean; look: CfLook }
+  | { type: "scale"; colors: string[] }
+  | { type: "bar"; color: string };
+export interface CondFmt {
+  ranges: Rect[];
+  rule: CfRule;
+}
+export type ChartKind = "col" | "bar" | "line" | "pie";
+/** a chart floating over the sheet: where it sits (pixels at 100% from A1's corner) and the block of data it draws */
+export interface Chart {
+  kind: ChartKind;
+  title?: string;
+  /** the data's sheet when it is not this one */
+  sheet?: string;
+  ref: Rect;
+  /** series run along rows rather than down columns */
+  byRow?: boolean;
+  legend?: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 export interface Sheet {
   name: string;
   cells: Map<number, Cell>;
@@ -51,6 +94,9 @@ export interface Sheet {
   defRowH: number;
   landscape: boolean;
   hidden?: boolean;
+  filter?: AutoFilter;
+  cf?: CondFmt[];
+  charts?: Chart[];
 }
 
 export const MAXC = 16384;
@@ -63,8 +109,12 @@ export const DEF_SIZE = 11;
 export function newSheet(name: string): Sheet {
   return { name, cells: new Map(), colW: new Map(), rowH: new Map(), hiddenCols: new Set(), hiddenRows: new Set(), merges: [], freeze: { r: 0, c: 0 }, defColW: 64, defRowH: 20, landscape: false };
 }
-function cloneSheet(s: Sheet): Sheet {
-  return { ...s, cells: new Map(s.cells), colW: new Map(s.colW), rowH: new Map(s.rowH), hiddenCols: new Set(s.hiddenCols), hiddenRows: new Set(s.hiddenRows), merges: s.merges.map((m) => ({ ...m })), freeze: { ...s.freeze } };
+export function cloneSheet(s: Sheet): Sheet {
+  return { ...s, cells: new Map(s.cells), colW: new Map(s.colW), rowH: new Map(s.rowH), hiddenCols: new Set(s.hiddenCols), hiddenRows: new Set(s.hiddenRows), merges: s.merges.map((m) => ({ ...m })), freeze: { ...s.freeze },
+    filter: s.filter && { ...s.filter, show: new Map(s.filter.show) },
+    cf: s.cf?.map((x) => ({ ranges: x.ranges.map((r) => ({ ...r })), rule: x.rule })),
+    charts: s.charts?.map((ch) => ({ ...ch, ref: { ...ch.ref } })),
+  };
 }
 
 const styleKey = (s: CellStyle) => JSON.stringify(Object.keys(s).sort().filter((k) => (s as any)[k] !== undefined && (s as any)[k] !== false).map((k) => [k, (s as any)[k]]));
@@ -245,22 +295,35 @@ export class Book {
       s.colW = shiftMap(s.colW);
       s.hiddenCols = shiftSet(s.hiddenCols);
     }
-    s.merges = s.merges
-      .map((m) => {
-        const a0 = axis === "r" ? m.r0 : m.c0, a1 = axis === "r" ? m.r1 : m.c1;
-        let b0 = a0, b1 = a1;
-        if (n > 0) {
-          if (a0 >= at) b0 += n;
-          if (a1 >= at) b1 += n;
-        } else {
-          const d0 = at, d1 = at - n - 1;
-          const cut = (x: number, end: boolean) => (x > d1 ? x + n : x >= d0 ? (end ? d0 - 1 : d0) : x);
-          b0 = cut(a0, false);
-          b1 = cut(a1, true);
-        }
-        return axis === "r" ? { ...m, r0: b0, r1: b1 } : { ...m, c0: b0, c1: b1 };
-      })
-      .filter((m) => m.r1 >= m.r0 && m.c1 >= m.c0 && (m.r1 > m.r0 || m.c1 > m.c0));
+    const moveRect = <T extends Rect>(m: T): T => {
+      const a0 = axis === "r" ? m.r0 : m.c0, a1 = axis === "r" ? m.r1 : m.c1;
+      let b0 = a0, b1 = a1;
+      if (n > 0) {
+        if (a0 >= at) b0 += n;
+        if (a1 >= at) b1 += n;
+      } else {
+        const d0 = at, d1 = at - n - 1;
+        const cut = (x: number, end: boolean) => (x > d1 ? x + n : x >= d0 ? (end ? d0 - 1 : d0) : x);
+        b0 = cut(a0, false);
+        b1 = cut(a1, true);
+      }
+      return axis === "r" ? { ...m, r0: b0, r1: b1 } : { ...m, c0: b0, c1: b1 };
+    };
+    const live = (m: Rect) => m.r1 >= m.r0 && m.c1 >= m.c0;
+    s.merges = s.merges.map(moveRect).filter((m) => live(m) && (m.r1 > m.r0 || m.c1 > m.c0));
+    if (s.filter) {
+      const f = moveRect(s.filter);
+      if (axis === "c") {
+        // the filtered columns follow their column
+        const show = new Map<number, string[]>();
+        for (const [c, v] of f.show) if (!(n < 0 && c >= at && c < at - n)) show.set(c >= at ? c + n : c, v);
+        f.show = show;
+      }
+      s.filter = live(f) ? f : undefined;
+    }
+    if (s.cf) s.cf = s.cf.map((x) => ({ ...x, ranges: x.ranges.map(moveRect).filter(live) })).filter((x) => x.ranges.length);
+    for (const sh of this.sheets)
+      if (sh.charts) sh.charts = sh.charts.map((ch) => ((ch.sheet ?? sh.name) === s.name ? { ...ch, ref: moveRect(ch.ref) } : ch)).filter((ch) => live(ch.ref));
     for (const sh of this.sheets)
       for (const [k, cell] of sh.cells) if (cell.f !== undefined) {
         const f = adjustFormula(cell.f, sh.name, s.name, axis, at, n);
@@ -273,6 +336,7 @@ export class Book {
     this.sheets[si].name = name;
     for (const sh of this.sheets)
       for (const [k, cell] of sh.cells) if (cell.f !== undefined && cell.f.includes(old)) sh.cells.set(k, { ...cell, f: renameSheetInFormula(cell.f, old, name) });
+    for (const sh of this.sheets) for (const ch of sh.charts ?? []) if (ch.sheet === old) ch.sheet = name;
   }
 
   mergeAt(si: number, r: number, c: number): Merge | undefined {

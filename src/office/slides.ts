@@ -1,10 +1,10 @@
 // «Презентації»: a slide editor for .pptx. Slides on the left, the slide on a stage, shapes moved and sized with
 // the mouse, text typed in place, and a full-screen show. Reading and writing the file is pptx.ts; this is the window.
-import { h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
+import { dialog, h, icon, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { askSave, baseName, extOf, pickFile, readPath, saveBytes, savePdf, printHtml, type Opened } from "./files";
 import { big, bigMenu, ribbon, rows } from "./ribbon";
 import { tt, type I18nOff } from "./l10n";
-import { DESIGNS, copyShape, newPackage, newSlide, parasHtml, presetPath, readPkg, readPptx, solidOf, writePptx, type Deck, type Para, type Run, type Shape, type Slide } from "./pptx";
+import { DESIGNS, TRANSITIONS, copyShape, isTable, newPackage, newSlide, newTable, parasHtml, presetPath, readPkg, readPptx, refreshTable, scaleTable, setCellText, solidOf, tableMerged, tableOp, writePptx, type Deck, type Para, type Run, type Shape, type Slide, type TableOp, type Transition } from "./pptx";
 import { isCfb } from "./cfb";
 
 let root: HTMLElement | null = null;
@@ -22,6 +22,18 @@ let panelEl: HTMLElement, stageEl: HTMLElement, statusEl: HTMLElement, titleEl: 
 let fontSel: HTMLSelectElement, sizeSel: HTMLSelectElement;
 const btns = new Map<string, HTMLButtonElement>();
 let clip: Shape[] = [];
+/** shapes selected with Shift besides `sel`; they count only while `of` is still the selected one */
+let more: { of: Shape | null; list: Shape[] } = { of: null, list: [] };
+/** a table whose cells are being typed in */
+let tblEdit: { shape: Shape; el: HTMLElement; before: Snapshot } | null = null;
+let tblCell = { r: 0, c: 0 };
+let notesEl: HTMLTextAreaElement, notesBox: HTMLElement;
+let notesBefore: Snapshot | null = null;
+/** everything selected, the main shape first */
+function selection(): Shape[] {
+  if (!sel || !deck || !slide().shapes.includes(sel)) return [];
+  return [sel, ...(more.of === sel ? more.list.filter((x) => x !== sel && slide().shapes.includes(x)) : [])];
+}
 
 export const slidesActive = () => shown;
 export const slidesDirty = () => dirty;
@@ -35,28 +47,35 @@ interface Snapshot {
 }
 const undoStack: Snapshot[] = [];
 const redoStack: Snapshot[] = [];
-const cloneShape = (s: Shape): Shape => ({ ...s, paras: s.paras ? structuredClone(s.paras) : null, kids: s.kids?.map(cloneShape), mod: s.mod ? { ...s.mod } : undefined, crop: s.crop ? [...s.crop] as Shape["crop"] : undefined });
+const cloneShape = (s: Shape): Shape => ({ ...s, tbl: s.tbl ? structuredClone(s.tbl) : undefined, paras: s.paras ? structuredClone(s.paras) : null, kids: s.kids?.map(cloneShape), mod: s.mod ? { ...s.mod } : undefined, crop: s.crop ? [...s.crop] as Shape["crop"] : undefined });
 const snap = (): Snapshot => ({ slides: deck.slides.map((s) => ({ ...s, shapes: s.shapes.map(cloneShape) })), cur });
+
 function push(s: Snapshot = snap()) {
   undoStack.push(s);
   if (undoStack.length > 80) undoStack.shift();
   redoStack.length = 0;
 }
 function restore(s: Snapshot) {
+  tblEdit = null;
   deck.slides = s.slides;
   cur = Math.min(s.cur, deck.slides.length - 1);
   sel = null;
   changed(true);
 }
+/** text being typed, in a shape or a table, goes in */
+function endEdits() {
+  if (editing) commitEdit();
+  if (tblEdit) commitTable();
+}
 function undo() {
-  if (editing) return void document.execCommand("undo");
+  if (editing || tblEdit) return void document.execCommand("undo");
   const s = undoStack.pop();
   if (!s) return;
   redoStack.push(snap());
   restore(s);
 }
 function redo() {
-  if (editing) return void document.execCommand("redo");
+  if (editing || tblEdit) return void document.execCommand("redo");
   const s = redoStack.pop();
   if (!s) return;
   undoStack.push(snap());
@@ -177,7 +196,8 @@ function fitZoom() {
 }
 function renderStage() {
   if (!root || !deck) return;
-  if (editing) return; // the slide being typed in stays as it is
+  if (editing || tblEdit) return; // the slide being typed in stays as it is
+  if (notesEl && document.activeElement !== notesEl) notesEl.value = slide().notes ?? "";
   fitZoom();
   const sl = slide();
   slideNode = slideEl(sl, "edit");
@@ -192,12 +212,13 @@ function renderStage() {
 function drawSel() {
   selBox?.remove();
   selBox = null;
+  slideNode?.querySelectorAll(".sl-more").forEach((x) => x.remove());
   if (!sel || !slideNode || !slide().shapes.includes(sel)) return;
   const s = sel;
   const b = h("div", { class: "sl-sel" });
   Object.assign(b.style, { left: pt(s.x), top: pt(s.y), width: pt(Math.max(s.w, 0.5)), height: pt(Math.max(s.h, 0.5)) });
   if (s.rot) b.style.transform = `rotate(${s.rot}deg)`;
-  if (!editing) {
+  if (!editing && !tblEdit) {
     for (const [hx, hy] of [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]]) {
       const k = h("div", { class: "sl-hd", "data-hx": hx, "data-hy": hy });
       Object.assign(k.style, { left: `${(hx + 1) * 50}%`, top: `${(hy + 1) * 50}%`, cursor: cursorFor(hx, hy, s.rot) });
@@ -207,6 +228,12 @@ function drawSel() {
   } else b.classList.add("sl-editing");
   slideNode.append(b);
   selBox = b;
+  for (const o of selection().slice(1)) {
+    const x = h("div", { class: "sl-sel sl-more" });
+    Object.assign(x.style, { left: pt(o.x), top: pt(o.y), width: pt(Math.max(o.w, 0.5)), height: pt(Math.max(o.h, 0.5)) });
+    if (o.rot) x.style.transform = `rotate(${o.rot}deg)`;
+    b.before(x);
+  }
 }
 function cursorFor(hx: number, hy: number, rot: number) {
   const a = (((Math.atan2(hy, hx) * 180) / Math.PI + rot + 360 + 22.5) % 180) / 45;
@@ -224,21 +251,45 @@ function shapeAt(e: MouseEvent): Shape | null {
 }
 function select(s: Shape | null) {
   if (editing && editing.shape !== s) commitEdit();
+  if (tblEdit && tblEdit.shape !== s) commitTable();
   sel = s;
+  more = { of: null, list: [] };
   drawSel();
   refresh();
 }
 function onStageDown(e: MouseEvent) {
   if (e.button !== 0) return;
   if (editing && editing.body.contains(e.target as Node)) return;
+  if (tblEdit) {
+    if (tblEdit.el.contains(e.target as Node)) return;
+    // the shape under the mouse is found before the table's edit redraws the slide
+    const hit = shapeAt(e);
+    commitTable();
+    select(hit);
+    if (hit) {
+      e.preventDefault();
+      dragMove(e, hit);
+    }
+    return;
+  }
   const hd = (e.target as HTMLElement).closest?.(".sl-hd, .sl-rot") as HTMLElement | null;
   if (hd && sel) {
     e.preventDefault();
     return hd.classList.contains("sl-rot") ? dragRotate(e, sel) : dragResize(e, sel, +hd.dataset.hx!, +hd.dataset.hy!);
   }
   const s = shapeAt(e);
-  if (editing) commitEdit();
-  select(s);
+  endEdits();
+  if (e.shiftKey && s && sel && sel !== s) {
+    // Shift adds a shape to the selection, or takes it out
+    e.preventDefault();
+    const list = selection().slice(1);
+    more = { of: sel, list: list.includes(s) ? list.filter((x) => x !== s) : [...list, s] };
+    drawSel();
+    refresh();
+    if (more.list.includes(s)) dragMove(e, s);
+    return;
+  }
+  if (!selection().includes(s!)) select(s);
   if (!s) return;
   e.preventDefault();
   stageEl.focus({ preventScroll: true });
@@ -270,8 +321,9 @@ function track(e0: MouseEvent, move: (dx: number, dy: number, e: MouseEvent) => 
 /** where the other shapes' edges and the slide's middle are, for snapping */
 function guides(s: Shape) {
   const xs = [0, deck.w / 2, deck.w], ys = [0, deck.h / 2, deck.h];
+  const moving = selection().includes(s) ? selection() : [s];
   for (const o of slide().shapes) {
-    if (o === s || o.ghost) continue;
+    if (moving.includes(o) || o.ghost) continue;
     xs.push(o.x, o.x + o.w / 2, o.x + o.w);
     ys.push(o.y, o.y + o.h / 2, o.y + o.h);
   }
@@ -288,6 +340,7 @@ function snapTo(v: number[], lines: number[], tol: number): number {
 function dragMove(e0: MouseEvent, s: Shape) {
   const x0 = s.x, y0 = s.y;
   const g = guides(s);
+  const others = selection().filter((o) => o !== s).map((o) => ({ o, x: o.x, y: o.y }));
   track(e0, (dx, dy, e) => {
     let x = x0 + dx, y = y0 + dy;
     if (e.shiftKey) Math.abs(dx) > Math.abs(dy) ? (y = y0) : (x = x0);
@@ -299,6 +352,11 @@ function dragMove(e0: MouseEvent, s: Shape) {
     s.x = x;
     s.y = y;
     s.mod = { ...s.mod, xfrm: true };
+    for (const k of others) {
+      k.o.x = k.x + x - x0;
+      k.o.y = k.y + y - y0;
+      k.o.mod = { ...k.o.mod, xfrm: true };
+    }
   });
 }
 function dragResize(e0: MouseEvent, s: Shape, hx: number, hy: number) {
@@ -334,6 +392,11 @@ function dragResize(e0: MouseEvent, s: Shape, hx: number, hy: number) {
       s.kids.forEach((k, i) => Object.assign(k, { x: kids0[i].x * fx, y: kids0[i].y * fy, w: kids0[i].w * fx, h: kids0[i].h * fy }));
     }
     s.mod = { ...s.mod, xfrm: true };
+  }, (moved) => {
+    if (!moved || !isTable(s) || !o.w || !o.h) return;
+    scaleTable(s, s.w / o.w, s.h / o.h);
+    refreshTable(deck, slide(), s);
+    changed();
   });
 }
 function dragRotate(e0: MouseEvent, s: Shape) {
@@ -350,8 +413,9 @@ function dragRotate(e0: MouseEvent, s: Shape) {
 
 // ------------------------------------------------------------------ text editing
 function startEdit(s: Shape, at?: MouseEvent) {
+  if (isTable(s)) return startTableEdit(s, at);
   if (s.kind !== "sp" || !s.paras) return;
-  if (editing) commitEdit();
+  endEdits();
   sel = s;
   renderStage();
   const i = slide().shapes.indexOf(s);
@@ -658,7 +722,7 @@ function para(text: string, size: number, color: string, align: Para["align"] = 
   return { runs: text ? [{ t: text, size, font: deck.fonts.minor, color }] : [], align, bu: "", lvl: 0, marL: 0, indent: 0, line: 1, before: 0, after: 0, size, font: deck.fonts.minor, color };
 }
 function addShape(geom: string) {
-  if (editing) commitEdit();
+  endEdits();
   push();
   const line = geom === "line" || geom === "arrow";
   const w = line ? 216 : geom === "textBox" ? 360 : 180, hh = line ? 0 : geom === "textBox" ? 40 : 110;
@@ -676,7 +740,7 @@ function addShape(geom: string) {
   if (geom === "textBox") startEdit(s);
 }
 async function addImage(file?: { bytes: Uint8Array; name: string }) {
-  if (editing) commitEdit();
+  endEdits();
   const f = file ?? (await pickFile(tt("sl.images"), ["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"]));
   if (!f) return;
   let ext = extOf(f.name);
@@ -707,14 +771,15 @@ async function addImage(file?: { bytes: Uint8Array; name: string }) {
 function removeSel() {
   if (!sel) return;
   push();
-  slide().shapes.splice(slide().shapes.indexOf(sel), 1);
+  const gone = selection();
+  slide().shapes = slide().shapes.filter((x) => !gone.includes(x));
   slide().changed = true;
   sel = null;
   changed();
 }
 function copySel(cut = false) {
   if (!sel) return;
-  clip = [cloneShape(sel)];
+  clip = selection().map(cloneShape);
   if (cut) removeSel();
 }
 function paste() {
@@ -729,7 +794,8 @@ function paste() {
     return s;
   });
   slide().shapes.push(...out);
-  sel = out[out.length - 1];
+  sel = out[0];
+  more = { of: sel, list: out.slice(1) };
   changed();
 }
 function dupSel() {
@@ -737,33 +803,249 @@ function dupSel() {
   copySel();
   paste();
 }
-/** the selected shape against the slide's edges or middle; a rotated shape goes by its own box */
+/** the box around shapes */
+function boxOf(list: Shape[]) {
+  const x = Math.min(...list.map((s) => s.x)), y = Math.min(...list.map((s) => s.y));
+  return { x, y, w: Math.max(...list.map((s) => s.x + s.w)) - x, h: Math.max(...list.map((s) => s.y + s.h)) - y };
+}
+/** one shape against the slide's edges or middle; several against the box around them; a rotated shape goes by its own box */
 function alignToSlide(how: "l" | "c" | "r" | "t" | "m" | "b") {
-  if (!sel) return;
+  const all = selection();
+  if (!all.length) return;
   push();
-  if (how === "l") sel.x = 0;
-  else if (how === "c") sel.x = (deck.w - sel.w) / 2;
-  else if (how === "r") sel.x = deck.w - sel.w;
-  else if (how === "t") sel.y = 0;
-  else if (how === "m") sel.y = (deck.h - sel.h) / 2;
-  else sel.y = deck.h - sel.h;
-  sel.mod = { ...sel.mod, xfrm: true };
+  const b = all.length > 1 ? boxOf(all) : { x: 0, y: 0, w: deck.w, h: deck.h };
+  for (const s of all) {
+    if (how === "l") s.x = b.x;
+    else if (how === "c") s.x = b.x + (b.w - s.w) / 2;
+    else if (how === "r") s.x = b.x + b.w - s.w;
+    else if (how === "t") s.y = b.y;
+    else if (how === "m") s.y = b.y + (b.h - s.h) / 2;
+    else s.y = b.y + b.h - s.h;
+    s.mod = { ...s.mod, xfrm: true };
+  }
+  changed();
+}
+/** three or more shapes spaced evenly between the outer two */
+function distribute(dir: "h" | "v") {
+  const all = selection();
+  if (all.length < 3) return toast(tt("sl.distNeed"));
+  push();
+  const k = dir === "h" ? (["x", "w"] as const) : (["y", "h"] as const);
+  const list = [...all].sort((a, b) => a[k[0]] - b[k[0]]);
+  const first = list[0], last = list[list.length - 1];
+  const room = last[k[0]] + last[k[1]] - first[k[0]] - list.reduce((a, s) => a + s[k[1]], 0);
+  const gap = room / (list.length - 1);
+  let at = first[k[0]];
+  for (const s of list) {
+    s[k[0]] = at;
+    at += s[k[1]] + gap;
+    s.mod = { ...s.mod, xfrm: true };
+  }
   changed();
 }
 function nudge(dx: number, dy: number) {
   if (!sel) return;
   push();
-  sel.x += dx;
-  sel.y += dy;
-  sel.mod = { ...sel.mod, xfrm: true };
+  for (const s of selection()) {
+    s.x += dx;
+    s.y += dy;
+    s.mod = { ...s.mod, xfrm: true };
+  }
   changed();
 }
+function selectAll() {
+  const list = slide().shapes.filter((s) => !s.ghost);
+  if (!list.length) return;
+  select(list[0]);
+  more = { of: sel, list: list.slice(1) };
+  drawSel();
+  refresh();
+}
+/** the selected shapes in one group, kept in their place in the drawing order */
+function groupSel() {
+  const all = selection();
+  if (all.length < 2) return toast(tt("sl.groupNeed"));
+  if (all.some((s) => s.ph || s.kind === "other")) return toast(tt("sl.noGroupPh"));
+  push();
+  const list = slide().shapes;
+  const ord = [...all].sort((a, b) => list.indexOf(a) - list.indexOf(b));
+  const b = boxOf(ord);
+  const g: Shape = {
+    id: nextId(), kind: "grp", name: `Group ${nextId()}`, geom: "rect", ...b, rot: 0, fill: null, line: null, lineW: 0, paras: null, anchor: "t", inset: [0, 0, 0, 0], wrap: true,
+    kids: ord.map((s) => ({ ...s, x: s.x - b.x, y: s.y - b.y, mod: { ...s.mod, xfrm: true } })),
+  };
+  const at = list.indexOf(ord[ord.length - 1]);
+  list.splice(at + 1, 0, g);
+  slide().shapes = list.filter((s) => !ord.includes(s));
+  slide().changed = true;
+  select(g);
+  changed();
+}
+function ungroupSel() {
+  const g = sel;
+  if (!g || g.kind !== "grp" || !g.kids?.length) return;
+  if (g.rot) return toast(tt("sl.ungroupRot"));
+  push();
+  const list = slide().shapes;
+  const out = g.kids.map((k) => ({ ...cloneShape(k), x: g.x + k.x, y: g.y + k.y, mod: { ...k.mod, xfrm: true } }));
+  list.splice(list.indexOf(g), 1, ...out);
+  slide().changed = true;
+  select(out[0]);
+  more = { of: sel, list: out.slice(1) };
+  changed();
+}
+// ------------------------------------------------------------------ tables
+function startTableEdit(s: Shape, at?: MouseEvent) {
+  endEdits();
+  if (tblEdit) commitTable();
+  sel = s;
+  more = { of: null, list: [] };
+  renderStage();
+  const i = slide().shapes.indexOf(s);
+  const el = slideNode!.querySelector<HTMLElement>(`.sl-sh[data-i="${i}"] .sl-frame`);
+  if (!el) return;
+  tblEdit = { shape: s, el, before: snap() };
+  el.closest(".sl-sh")!.classList.add("sl-editing-sh");
+  for (const td of el.querySelectorAll<HTMLElement>("td[data-r]")) {
+    td.contentEditable = "true";
+    td.spellcheck = true;
+    td.lang = "uk";
+  }
+  el.addEventListener("focusin", (e) => {
+    const td = (e.target as HTMLElement).closest?.("td[data-r]") as HTMLElement | null;
+    if (td) tblCell = { r: +td.dataset.r!, c: +td.dataset.c! };
+  });
+  el.addEventListener("input", () => {
+    dirty = true;
+    refreshTitle();
+  });
+  const hit = at ? (document.elementFromPoint(at.clientX, at.clientY) as HTMLElement | null)?.closest?.("td[data-r]") : null;
+  const td = (hit && el.contains(hit) ? hit : el.querySelector(`td[data-r="${tblCell.r}"][data-c="${tblCell.c}"]`) ?? el.querySelector("td[data-r]")) as HTMLElement | null;
+  td?.focus({ preventScroll: true });
+  if (td) {
+    const r = at ? document.caretRangeFromPoint?.(at.clientX, at.clientY) : null;
+    const range = r && td.contains(r.startContainer) ? r : document.createRange();
+    if (!(r && td.contains(r.startContainer))) {
+      range.selectNodeContents(td);
+      range.collapse(false);
+    }
+    getSelection()?.removeAllRanges();
+    getSelection()?.addRange(range);
+  }
+  drawSel();
+  refresh();
+}
+/** what was typed in the cells goes into the table */
+function commitTable() {
+  if (!tblEdit) return;
+  const { shape: s, el, before } = tblEdit;
+  tblEdit = null;
+  let ch = false;
+  for (const td of el.querySelectorAll<HTMLElement>("td[data-r]")) {
+    const t = td.innerText.replace(/\u00a0/g, " ").replace(/\n+$/, "");
+    if (setCellText(s, +td.dataset.r!, +td.dataset.c!, t)) ch = true;
+  }
+  if (ch) {
+    push(before);
+    refreshTable(deck, slide(), s);
+    changed();
+  } else renderStage();
+}
+/** Tab and Shift+Tab move between cells */
+function tableTab(back: boolean) {
+  if (!tblEdit) return;
+  const cells = [...tblEdit.el.querySelectorAll<HTMLElement>("td[data-r]")];
+  const i = cells.findIndex((c) => c.contains(getSelection()?.anchorNode ?? null));
+  const next = cells[(i + (back ? cells.length - 1 : 1)) % cells.length];
+  if (!next) return;
+  next.focus({ preventScroll: true });
+  const r = document.createRange();
+  r.selectNodeContents(next);
+  getSelection()?.removeAllRanges();
+  getSelection()?.addRange(r);
+}
+function insertTable(rows: number, cols: number) {
+  endEdits();
+  if (tblEdit) commitTable();
+  push();
+  const t = newTable(deck, slide(), nextId(), Math.max(1, Math.min(50, rows)), Math.max(1, Math.min(20, cols)));
+  slide().shapes.push(t);
+  tblCell = { r: 0, c: 0 };
+  select(t);
+  changed();
+  startTableEdit(t);
+}
+function tableDialog() {
+  const inp = (v: string) => h("input", { class: "inp", type: "number", min: "1", max: "50", value: v }) as HTMLInputElement;
+  const r = inp("3"), c = inp("4");
+  const row = (label: string, el: HTMLElement) => h("label", { class: "dx-field" }, h("span", {}, label), el);
+  const d = dialog(tt("sl.tableSize"), h("div", { class: "dx-dlg" }, row(tt("sl.tblRows"), r), row(tt("sl.tblCols"), c)), [
+    h("button", { class: "btn", onclick: () => d.close() }, tt("of.cancel")),
+    h("button", { class: "btn primary", onclick: () => {
+      d.close();
+      insertTable(+r.value || 3, +c.value || 4);
+    } }, "OK"),
+  ]);
+  setTimeout(() => r.focus(), 0);
+}
+function tableItems(): MenuItem[] {
+  const sizes: [number, number][] = [[2, 2], [3, 3], [3, 4], [4, 4], [5, 3], [6, 5]];
+  return [...sizes.map(([r, c]) => ({ label: `${r} × ${c}`, run: () => insertTable(r, c) })), { sep: true }, { label: tt("sl.tblMore"), run: tableDialog }];
+}
+const curTable = () => (sel && isTable(sel) ? sel : null);
+function tableEditOp(op: TableOp) {
+  const t = curTable();
+  if (!t) return toast(tt("sl.tblPick"));
+  const again = !!tblEdit;
+  if (tblEdit) commitTable();
+  if (tableMerged(t)) return toast(tt("sl.tblMerged"));
+  push();
+  const at = tableOp(t, op, tblCell.r, tblCell.c);
+  if (!at) {
+    undoStack.pop();
+    return;
+  }
+  tblCell = at;
+  refreshTable(deck, slide(), t);
+  changed();
+  if (again) startTableEdit(t);
+}
+
+// ------------------------------------------------------------------ transitions
+const TRANS_KEYS: Record<Transition, I18nOff> = { fade: "sl.trFade", push: "sl.trPush", wipe: "sl.trWipe", cover: "sl.trCover", split: "sl.trSplit", zoom: "sl.trZoom" };
+const TRANS_ICONS: Record<Transition, IconName> = { fade: "eclipse", push: "arrowRight", wipe: "rectH", cover: "layers2", split: "cols3", zoom: "expand" };
+function setTransition(t: Transition | undefined, all = false) {
+  push();
+  for (const sl of all ? deck.slides : [slide()]) {
+    sl.transition = t;
+    sl.transMod = true;
+  }
+  dirty = true;
+  refreshTitle();
+  renderPanel();
+  refresh();
+  if (t && !all) preview();
+}
+/** the slide comes in on the stage as it will in the show */
+function preview() {
+  const t = slide().transition;
+  if (!t || !slideHost) return;
+  slideHost.classList.remove(...TRANSITIONS.map((x) => `slt-${x}`));
+  void slideHost.offsetWidth;
+  stageEl.classList.add("sl-previewing");
+  slideHost.classList.add(`slt-${t}`);
+  slideHost.addEventListener("animationend", () => {
+    slideHost.classList.remove(`slt-${t}`);
+    stageEl.classList.remove("sl-previewing");
+  }, { once: true });
+}
+
 const LAYOUT_KEYS: Record<string, I18nOff> = { title: "sl.lTitle", obj: "sl.lObj", secHead: "sl.lSec", twoObj: "sl.lTwo", titleOnly: "sl.lTitleOnly", blank: "sl.lBlank", tx: "sl.lObj", twoTxTwoObj: "sl.lCompare", objTx: "sl.lObjTx", picTx: "sl.lPicTx" };
 function layoutName(l: Deck["layouts"][number]) {
   return LAYOUT_KEYS[l.type] ? tt(LAYOUT_KEYS[l.type]) : l.name || l.type;
 }
 function addSlide(layout?: string) {
-  if (editing) commitEdit();
+  endEdits();
   const lays = deck.layouts;
   const lp = layout ?? (lays.find((l) => l.type === "obj") ?? lays.find((l) => l.type !== "title") ?? lays[0])?.path;
   if (!lp) return;
@@ -776,7 +1058,7 @@ function addSlide(layout?: string) {
   scrollThumb();
 }
 function dupSlide(i = cur) {
-  if (editing) commitEdit();
+  endEdits();
   push();
   const o = deck.slides[i];
   const s: Slide = { ...o, path: undefined, changed: true, shapes: o.shapes.map((x) => ({ ...cloneShape(x), mod: x.mod ? { ...x.mod } : undefined })) };
@@ -788,7 +1070,7 @@ function dupSlide(i = cur) {
 }
 function delSlide(i = cur) {
   if (deck.slides.length <= 1) return toast(tt("sl.lastSlide"));
-  if (editing) commitEdit();
+  endEdits();
   push();
   deck.slides.splice(i, 1);
   cur = Math.min(cur, deck.slides.length - 1);
@@ -811,7 +1093,7 @@ function hideSlide(i = cur) {
   changed(true);
 }
 function go(i: number) {
-  if (editing) commitEdit();
+  endEdits();
   if (i < 0 || i >= deck.slides.length) return;
   cur = i;
   sel = null;
@@ -888,12 +1170,14 @@ function slideMenu(i: number): MenuItem[] {
     { label: tt("sl.down"), disabled: i === deck.slides.length - 1, run: () => moveSlide(i, i + 1) },
   ];
 }
+const TABLE_OPS: [TableOp, I18nOff, IconName][] = [["rowAbove", "sl.rowAbove", "insRow"], ["rowBelow", "sl.rowBelow", "insRow"], ["colLeft", "sl.colLeft", "insCol"], ["colRight", "sl.colRight", "insCol"], ["delRow", "sl.delRow", "trash"], ["delCol", "sl.delCol", "trash"]];
+const tableOpItems = (): MenuItem[] => TABLE_OPS.map(([op, key]) => ({ label: tt(key), run: () => tableEditOp(op) }));
 const layoutItems = (): MenuItem[] => deck.layouts.map((l) => ({ label: layoutName(l), run: () => addSlide(l.path) }));
 
 // ------------------------------------------------------------------ slide show
 let show: { el: HTMLElement; i: number; end: boolean; idle: number } | null = null;
 function startShow(from = 0) {
-  if (editing) commitEdit();
+  endEdits();
   const vis = deck.slides.map((s, i) => (s.hidden ? -1 : i)).filter((i) => i >= 0);
   if (!vis.length) return;
   const el = h("div", { class: "sl-show", tabindex: "-1" });
@@ -918,7 +1202,7 @@ function startShow(from = 0) {
 function onFsChange() {
   if (show && !document.fullscreenElement) endShow();
 }
-function drawShow() {
+function drawShow(from = -1) {
   if (!show) return;
   const el = show.el;
   if (show.end) {
@@ -930,7 +1214,18 @@ function drawShow() {
   s.style.transform = `scale(${k})`;
   const box = h("div", { class: "sl-showbox" }, s);
   Object.assign(box.style, { width: `${deck.w * PX * k}px`, height: `${deck.h * PX * k}px` });
-  el.replaceChildren(box);
+  const t = from >= 0 && from < show.i ? deck.slides[show.i].transition : undefined;
+  const old = el.querySelector<HTMLElement>(".sl-showbox:not(.out)");
+  if (t && old) {
+    // the slide before stays under the new one while it comes in (a push takes it along)
+    el.querySelectorAll(".sl-showbox.out").forEach((x) => x.remove());
+    old.classList.add("out");
+    if (t === "push") old.classList.add("slt-pushout");
+    box.classList.add(`slt-${t}`);
+    for (const c of [...el.children]) if (c !== old) c.remove();
+    el.append(box);
+    box.addEventListener("animationend", () => old.remove(), { once: true });
+  } else el.replaceChildren(box);
 }
 function step(d: number) {
   if (!show) return;
@@ -941,9 +1236,10 @@ function step(d: number) {
   }
   let i = show.i + d;
   while (i >= 0 && i < deck.slides.length && deck.slides[i].hidden) i += d;
+  const from = show.i;
   if (i >= deck.slides.length) show.end = true;
   else if (i >= 0) show.i = i;
-  drawShow();
+  drawShow(from);
 }
 function endShow() {
   if (!show) return;
@@ -998,6 +1294,15 @@ function onKey(e: KeyboardEvent) {
   if (ctrl && k === "o") return run(() => void openDialog());
   if (ctrl && k === "m") return run(() => addSlide());
   if (ctrl && k === "p") return run(print);
+  if (tblEdit) {
+    if (e.key === "Escape") return run(() => {
+      const s = tblEdit!.shape;
+      commitTable();
+      select(s);
+    });
+    if (e.key === "Tab") return run(() => tableTab(e.shiftKey));
+    return;
+  }
   if (editing) {
     if (e.key === "Escape") return run(() => {
       const s = editing!.shape;
@@ -1032,6 +1337,8 @@ function onKey(e: KeyboardEvent) {
   if (ctrl && k === "x") return run(() => copySel(true));
   if (ctrl && k === "v" && clip.length) return run(paste);
   if (ctrl && k === "d") return run(() => (sel ? dupSel() : dupSlide()));
+  if (ctrl && k === "a") return run(selectAll);
+  if (ctrl && k === "g") return run(e.shiftKey ? ungroupSel : groupSel);
   if (ctrl && k === "n") return run(() => void newDeck(0));
   if (ctrl && (k === "b" || k === "i" || k === "u")) return run(() => toggle(k as "b" | "i" | "u"));
   if (ctrl && (k === "=" || k === "+")) return run(() => zoomTo(zoom * 1.15));
@@ -1048,7 +1355,7 @@ function onKey(e: KeyboardEvent) {
     if (e.key === "ArrowUp") return run(() => nudge(0, -d));
     if (e.key === "ArrowDown") return run(() => nudge(0, d));
     if (e.key === "Escape") return run(() => select(null));
-    if ((e.key === "Enter" || e.key === "F2") && sel.paras) return run(() => startEdit(sel!));
+    if ((e.key === "Enter" || e.key === "F2") && (sel.paras || isTable(sel))) return run(() => startEdit(sel!));
     if (e.key === "Tab") return run(() => {
       const list = slide().shapes.filter((s) => !s.ghost);
       const i = list.indexOf(sel!);
@@ -1131,6 +1438,18 @@ function refresh() {
     const b = btns.get(id);
     if (b) b.disabled = !shp;
   }
+  const many = selection().length;
+  for (const [id, on] of [["grp", many > 1], ["ungrp", sel?.kind === "grp"], ["distH", many > 2], ["distV", many > 2]] as const) {
+    const b = btns.get(id);
+    if (b) b.disabled = !on;
+  }
+  const tb = !!(sel && isTable(sel));
+  for (const [op] of TABLE_OPS) {
+    const b = btns.get("t-" + op);
+    if (b) b.disabled = !tb;
+  }
+  const tr = slide()?.transition;
+  for (const t of [undefined, ...TRANSITIONS]) btns.get("tr-" + (t ?? "none"))?.classList.toggle("on", tr === t);
   btns.get("undo")!.disabled = !editing && !undoStack.length;
   btns.get("redo")!.disabled = !editing && !redoStack.length;
   renderStatus();
@@ -1139,7 +1458,7 @@ function renderStatus() {
   if (!statusEl || !deck) return;
   const hid = slide()?.hidden;
   statusEl.replaceChildren(
-    h("span", {}, tt("sl.slideOf", { n: cur + 1, m: deck.slides.length }) + (hid ? ` · ${tt("sl.hidden")}` : "")),
+    h("span", {}, tt("sl.slideOf", { n: cur + 1, m: deck.slides.length }) + (hid ? ` · ${tt("sl.hidden")}` : "") + (slide()?.transition ? ` · ${tt(TRANS_KEYS[slide().transition!])}` : "")),
     h("span", {}, `${deck.w / deck.h > 1.5 ? "16:9" : deck.w / deck.h > 1.2 ? "4:3" : ""}`),
     h("span", { class: "dx-zoom" }, `${Math.round(zoom * PX * 75)}%`),
   );
@@ -1150,7 +1469,7 @@ function refreshTitle() {
 
 // ------------------------------------------------------------------ files
 async function confirmClose(): Promise<boolean> {
-  if (editing) commitEdit();
+  endEdits();
   if (!dirty) return true;
   const a = await askSave(fileName || tt("sl.untitled"));
   if (a === "cancel") return false;
@@ -1197,7 +1516,7 @@ async function load(f: Opened) {
   }
 }
 async function saveTo(path: string | null | undefined): Promise<boolean> {
-  if (editing) commitEdit();
+  endEdits();
   try {
     const name = fileName || `${tt("sl.untitled")}.pptx`;
     const bytes = await writePptx(deck);
@@ -1220,7 +1539,7 @@ const saveFile = () => saveTo(filePath ?? undefined);
 const saveAs = () => saveTo(undefined);
 /** every slide, one to a page of the slide's own size */
 function printout(): string {
-  if (editing) commitEdit();
+  endEdits();
   const pages = deck.slides.filter((s) => !s.hidden).map((s) => `<div class="sl-page">${slideEl(s, "show").outerHTML}</div>`).join("");
   return `<!doctype html><html><head><meta charset="utf-8"><title>${(fileName || tt("sl.untitled")).replace(/</g, "&lt;")}</title><style>
 @page { size: ${pt(deck.w)} ${pt(deck.h)}; margin: 0; }
@@ -1263,6 +1582,12 @@ const FONTS = ["Calibri", "Calibri Light", "Arial", "Segoe UI", "Times New Roman
 const SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 44, 48, 54, 60, 72, 96];
 function btn(id: string, ic: IconName, title: string, run: () => void): HTMLButtonElement {
   const b = h("button", { class: "of-btn", title, "aria-label": title, onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: run }, icon(ic, 15)) as HTMLButtonElement;
+  btns.set(id, b);
+  return b;
+}
+/** a big ribbon button the toolbar state can find */
+function bigId(id: string, ic: IconName, label: string, run: () => void, keys = ""): HTMLButtonElement {
+  const b = big(ic, label, label + keys, run);
   btns.set(id, b);
   return b;
 }
@@ -1347,6 +1672,9 @@ export function buildSlides(): HTMLElement {
     { label: tt("of.top"), run: () => alignToSlide("t") },
     { label: tt("of.middle"), run: () => alignToSlide("m") },
     { label: tt("of.bottom"), run: () => alignToSlide("b") },
+    { sep: true },
+    { label: tt("sl.distH"), disabled: selection().length < 3, run: () => distribute("h") },
+    { label: tt("sl.distV"), disabled: selection().length < 3, run: () => distribute("v") },
   ];
   const fileItems = (): MenuItem[] => [
     { label: tt("of.new"), sub: newItems },
@@ -1419,6 +1747,7 @@ export function buildSlides(): HTMLElement {
         label: tt("rb.insert"),
         groups: [
           { label: tt("rb.gSlides"), items: [bigMenu("plus", tt("sl.slideShort"), tt("sl.newSlide") + " (Ctrl+M)", slideItems)] },
+          { label: tt("sl.table"), items: [bigMenu("table", tt("sl.table"), tt("sl.table"), tableItems)] },
           { label: tt("rb.gIllus"), items: [big("imagePlus", tt("sl.image"), tt("sl.image"), () => void addImage()), bigMenu("shapes", tt("sl.shape"), tt("sl.shape"), shapeItems)] },
           { label: tt("rb.gText"), items: [big("type", tt("sl.textBox"), tt("sl.textBox"), () => addShape("textBox"))] },
         ],
@@ -1429,6 +1758,32 @@ export function buildSlides(): HTMLElement {
         groups: [
           { label: tt("rb.gDesigns"), items: DESIGNS.map((d, i) => big("palette", tt(d.key as I18nOff).replace(/^[^:]*:\s*/, ""), tt(d.key as I18nOff), () => void newDeck(i))) },
           { label: tt("sl.bg"), items: [bigMenu("bucket", tt("sl.bg"), tt("sl.bg"), () => colorItems((c) => c && setBg(c)))] },
+        ],
+      },
+      {
+        id: "trans",
+        label: tt("sl.transitions"),
+        groups: [
+          { label: tt("sl.gTransition"), items: [
+            bigId("tr-none", "off", tt("sl.trNone"), () => setTransition(undefined)),
+            ...TRANSITIONS.map((t) => bigId("tr-" + t, TRANS_ICONS[t], tt(TRANS_KEYS[t]), () => setTransition(t))),
+          ] },
+          { label: tt("rb.gShow"), items: [
+            big("copy", tt("sl.trAll"), tt("sl.trAll"), () => setTransition(slide().transition, true)),
+            big("playAction", tt("sl.trPreview"), tt("sl.trPreview"), preview),
+          ] },
+        ],
+      },
+      {
+        id: "table",
+        label: tt("sl.table"),
+        groups: [
+          { label: tt("rb.insert"), items: [bigMenu("table", tt("sl.table"), tt("sl.table"), tableItems)] },
+          { label: tt("sl.gRowsCols"), items: [rows(
+            TABLE_OPS.slice(0, 2).map(([op, key, ic]) => btn("t-" + op, ic, tt(key), () => tableEditOp(op))),
+            TABLE_OPS.slice(2, 4).map(([op, key, ic]) => btn("t-" + op, ic, tt(key), () => tableEditOp(op))),
+            TABLE_OPS.slice(4).map(([op, key, ic]) => btn("t-" + op, ic, tt(key), () => tableEditOp(op))),
+          )] },
         ],
       },
       {
@@ -1443,7 +1798,14 @@ export function buildSlides(): HTMLElement {
           { label: tt("rb.gAlign"), items: [rows(
             [btn("al", "alLeft", tt("of.alignLeft"), () => alignToSlide("l")), btn("ac", "alCenterH", tt("of.alignCenter"), () => alignToSlide("c")), btn("ar", "alRight", tt("of.alignRight"), () => alignToSlide("r"))],
             [btn("at", "alTop", tt("of.top"), () => alignToSlide("t")), btn("am", "alMid", tt("of.middle"), () => alignToSlide("m")), btn("ab", "alBottom", tt("of.bottom"), () => alignToSlide("b"))],
-          ), bigMenu("layout", tt("rb.gAlign"), tt("rb.gAlign"), alignItems)] },
+          ), bigMenu("layout", tt("rb.gAlign"), tt("rb.gAlign"), alignItems), rows(
+            [btn("distH", "distH", tt("sl.distH"), () => distribute("h"))],
+            [btn("distV", "distV", tt("sl.distV"), () => distribute("v"))],
+          )] },
+          { label: tt("sl.group"), items: [
+            bigId("grp", "group", tt("sl.group"), groupSel, " (Ctrl+G)"),
+            bigId("ungrp", "ungroup", tt("sl.ungroup"), ungroupSel, " (Ctrl+Shift+G)"),
+          ] },
         ],
       },
       {
@@ -1468,6 +1830,10 @@ export function buildSlides(): HTMLElement {
             big("zoomIn", "100%", "100%", () => zoomTo(1)),
             rows([btn("zin", "plus", tt("of.zoomIn") + " (Ctrl+wheel)", () => zoomTo(zoom * 1.15))], [btn("zout", "line", tt("of.zoomOut") + " (Ctrl+wheel)", () => zoomTo(zoom / 1.15))]),
           ] },
+          { label: tt("sl.notes"), items: [big("notes", tt("sl.notes"), tt("sl.notes"), () => {
+            notesBox.hidden = !notesBox.hidden;
+            if (!notesBox.hidden) notesEl.focus();
+          })] },
         ],
       },
     ],
@@ -1478,13 +1844,14 @@ export function buildSlides(): HTMLElement {
   stageEl.addEventListener("mousedown", onStageDown);
   stageEl.addEventListener("dblclick", (e) => {
     const s = shapeAt(e);
-    if (s && !editing) startEdit(s, e);
+    if (s && !editing && !tblEdit) startEdit(s, e);
   });
   stageEl.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    if (editing) return;
+    if (editing || tblEdit) return;
     const s = shapeAt(e);
-    select(s);
+    if (!s || !selection().includes(s)) select(s);
+    const many = selection().length > 1;
     const items: MenuItem[] = s
       ? [
           { label: tt("sl.cut"), shortcut: "Ctrl+X", run: () => copySel(true) },
@@ -1494,7 +1861,11 @@ export function buildSlides(): HTMLElement {
           { label: tt("sl.delete"), shortcut: "Delete", run: removeSel },
           { sep: true },
           ...orderItems(),
-          ...(s.paras ? [{ sep: true }, { label: tt("sl.editText"), shortcut: "F2", run: () => startEdit(s) }] : []),
+          { sep: true },
+          ...(many ? [{ label: tt("sl.group"), shortcut: "Ctrl+G", run: groupSel }] : []),
+          ...(s.kind === "grp" ? [{ label: tt("sl.ungroup"), shortcut: "Ctrl+Shift+G", run: ungroupSel }] : []),
+          ...(isTable(s) ? [{ label: tt("sl.editTable"), shortcut: "F2", run: () => startEdit(s) }, ...tableOpItems()] : []),
+          ...(s.paras ? [{ label: tt("sl.editText"), shortcut: "F2", run: () => startEdit(s) }] : []),
         ]
       : [{ label: tt("sl.paste"), shortcut: "Ctrl+V", disabled: !clip.length, run: paste }, { sep: true }, ...slideMenu(cur)];
     showMenu(e.clientX, e.clientY, items);
@@ -1542,7 +1913,24 @@ export function buildSlides(): HTMLElement {
     if (shown && editing) refresh();
   });
   statusEl = h("div", { class: "dx-status" });
-  root = h("div", { class: "office slides", hidden: true, style: "--tint: #f08c00" }, bar, h("div", { class: "sl-main" }, panelEl, stageEl), statusEl, h("style", {}, SLIDE_CSS));
+  notesEl = h("textarea", { class: "sl-notesin", placeholder: tt("sl.notesHint"), spellcheck: "true", lang: "uk" }) as HTMLTextAreaElement;
+  notesEl.addEventListener("focus", () => {
+    endEdits();
+    notesBefore = snap();
+  });
+  notesEl.addEventListener("input", () => {
+    slide().notes = notesEl.value;
+    slide().notesMod = true;
+    dirty = true;
+    refreshTitle();
+  });
+  notesEl.addEventListener("blur", () => {
+    if (notesBefore && (notesBefore.slides[cur]?.notes ?? "") !== (slide().notes ?? "")) push(notesBefore);
+    notesBefore = null;
+    refresh();
+  });
+  notesBox = h("div", { class: "sl-notes" }, notesEl);
+  root = h("div", { class: "office slides", hidden: true, style: "--tint: #f08c00" }, bar, h("div", { class: "sl-main" }, panelEl, h("div", { class: "sl-center" }, stageEl, notesBox)), statusEl, h("style", {}, SLIDE_CSS));
   new ResizeObserver(() => {
     if (shown && fit && !editing) renderStage();
   }).observe(stageEl);
@@ -1559,7 +1947,7 @@ export function showSlides(v: boolean) {
     renderStage();
     refresh();
     refreshTitle();
-  } else if (editing) commitEdit();
+  } else endEdits();
 }
 
 /** files dropped on the program: a presentation opens, pictures go onto the slide */
