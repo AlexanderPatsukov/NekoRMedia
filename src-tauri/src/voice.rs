@@ -151,7 +151,7 @@ pub(crate) fn engine_env(cmd: &mut Command, engine: &Path) {
     let tmp = engine.join("tmp");
     let _ = std::fs::create_dir_all(&cache);
     let _ = std::fs::create_dir_all(&tmp);
-    let pairs: [(&str, PathBuf); 16] = [
+    let pairs: [(&str, PathBuf); 18] = [
         ("UV_CACHE_DIR", cache.join("uv")),
         ("UV_PYTHON_INSTALL_DIR", engine.join("python")),
         ("UV_PYTHON_BIN_DIR", engine.join("python").join("bin")),
@@ -165,6 +165,9 @@ pub(crate) fn engine_env(cmd: &mut Command, engine: &Path) {
         ("NUMBA_CACHE_DIR", cache.join("numba")),
         ("TRITON_CACHE_DIR", cache.join("triton")),
         ("TORCHINDUCTOR_CACHE_DIR", cache.join("inductor")),
+        ("TORCH_EXTENSIONS_DIR", cache.join("torch-extensions")),
+        // the driver's compiled-kernel cache, else %APPDATA%\NVIDIA\ComputeCache
+        ("CUDA_CACHE_PATH", cache.join("cuda")),
         ("APPLIO_LOGS_DIR", engine.join("applio-logs")),
         ("TEMP", tmp.clone()),
         ("TMP", tmp.clone()),
@@ -1878,6 +1881,8 @@ mod tests {
         assert!(not_a_voice("G_23333.pth") && not_a_voice("f0D48k.pth") && !not_a_voice("Gojo_v2.pth"));
     }
 
+    // a real python3 to stand in for the engine's venv: only on Linux and macOS
+    #[cfg(unix)]
     #[test]
     fn engine_process_answers_and_ends_with_us() {
         let py = PathBuf::from("/usr/bin/python3");
