@@ -29,7 +29,6 @@ import { addMarkerAtPlayhead, chaptersDialog, gotoMarker } from "./markers";
 import { duckDialog, silenceDialog } from "./silence";
 import { freezeFrame, speedRampDialog } from "./timefx";
 import { buildTemplates } from "./templates";
-import { buildThumbPanel, exportThumb, grabToThumbnail, openThumbnails } from "./thumbs";
 import type { MediaItem } from "./model";
 import { clipEnd, sequenceDuration } from "./model";
 import { addTrack, importPaths, makeAdjustClip, makeSolidClip, makeTextClip } from "./media";
@@ -40,7 +39,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { queueDialog, queueSize } from "./exportqueue";
 import { relinkDialog } from "./relink";
 import { parityCheck } from "./parity";
-import { S, canRedo, canUndo, commit, edit, emit, exitThumb, on, redo, selectedClips, setTime, snapshot, trackById, undo, type Tool } from "./store";
+import { S, canRedo, canUndo, commit, edit, emit, on, redo, selectedClips, setTime, snapshot, trackById, undo, type Tool } from "./store";
 import { buildTimeline, externalDrop, externalLeave, timelineRect, zoomBy, zoomToFit } from "./timeline";
 import { nestSelection } from "./nest";
 import { closeMenu, h, icon, isTyping, showMenu, toast, type IconName, type MenuItem } from "./ui";
@@ -92,7 +91,7 @@ const app = document.getElementById("app")!;
 const menubar = h("nav", { class: "menubar", "aria-label": "Main menu" });
 const projName = h("span", { class: "proj-name" });
 const autoNote = h("button", { class: "auto-note", hidden: true, onclick: () => settingsDialog() });
-const exportBtn = h("button", { class: "btn primary export-btn", onclick: () => (S.mode === "thumb" ? exportThumb() : exportDialog()) }, icon("download", 14), h("span", {}, t("export")));
+const exportBtn = h("button", { class: "btn primary export-btn", onclick: () => exportDialog() }, icon("download", 14), h("span", {}, t("export")));
 const settingsBtn = h("button", { class: "ibtn", title: t("file.settings"), "aria-label": t("file.settings"), onclick: () => settingsDialog() }, icon("settings"));
 const wsTabs = h("div", { class: "ws-tabs", role: "tablist", "aria-label": "Workspaces" });
 const topbar = h(
@@ -118,13 +117,11 @@ const pBin = { el: pLeft.el, body: pLeft.body("project") };
 const pMon = panel("panel.program", "p-mon");
 const pFx = panel("panel.effects", "p-fx");
 const pTl = panel("panel.timeline", "p-tl");
-const pThumb = panel("panel.thumb", "p-thumb");
-pThumb.el.hidden = true;
 const splitV1 = h("div", { class: "split split-v", "data-k": "bin" });
 const splitV2 = h("div", { class: "split split-v", "data-k": "fx" });
 const splitH = h("div", { class: "split split-h", "data-k": "row" });
 const top = h("div", { class: "row-top" }, pBin.el, splitV1, pMon.el, splitV2, pFx.el);
-const ws = h("main", { class: "workspace" }, top, splitH, pTl.el, pThumb.el);
+const ws = h("main", { class: "workspace" }, top, splitH, pTl.el);
 const dropOverlay = h("div", { class: "drop-overlay", hidden: true });
 const homeEl = h("main", { class: "home", hidden: true });
 app.append(topbar, ws, homeEl, dropOverlay);
@@ -138,7 +135,7 @@ const sizes = (() => {
   }
 })();
 // workspaces: panel-size presets, like Premiere's Editing / Effects / Audio
-type WsId = "home" | "edit" | "effects" | "audio" | "thumb" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab" | "docs" | "sheets" | "slides";
+type WsId = "home" | "edit" | "effects" | "audio" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab" | "docs" | "sheets" | "slides";
 /** tabs that take the whole window in place of the editing panels */
 const fullTab = (id: WsId) => id === "home" || id === "paint" || id === "model3d" || id === "motion" || id === "capture" || id === "vtuber" || id === "music" || id === "grab" || id === "docs" || id === "sheets" || id === "slides";
 const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: number }> = {
@@ -147,8 +144,6 @@ const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: num
   edit: { key: "ws.edit", bin: 290, fx: 460, row: 0.56 },
   effects: { key: "ws.effects", bin: 270, fx: 540, row: 0.66 },
   audio: { key: "ws.audio", bin: 260, fx: 400, row: 0.42 },
-  // the thumbnail workspace swaps the timeline for the layer panel and gives the monitor more room
-  thumb: { key: "ws.thumb", bin: 270, fx: 440, row: 0.7 },
   // a raster editor in place of the editing panels (paint/editor.ts)
   paint: { key: "ws.paint", bin: 290, fx: 460, row: 0.56 },
   // modelling, animation and rendering (scene3d/editor.ts)
@@ -173,7 +168,7 @@ const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: num
 // the first time it is shown (or another one needs it), so the ones not used never load.
 type AppId = "video" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab" | "docs" | "sheets" | "slides";
 const APPS: { id: AppId; key: I18nKey; desc: I18nKey; icon: IconName; tint: string; ws: WsId[] }[] = [
-  { id: "video", key: "ws.edit", desc: "app.video.d", icon: "clapper", tint: "#4d8df7", ws: ["edit", "effects", "audio", "thumb"] },
+  { id: "video", key: "ws.edit", desc: "app.video.d", icon: "clapper", tint: "#4d8df7", ws: ["edit", "effects", "audio"] },
   { id: "paint", key: "ws.paint", desc: "app.paint.d", icon: "paint", tint: "#e5534b", ws: ["paint"] },
   { id: "model3d", key: "ws.3d", desc: "app.3d.d", icon: "box", tint: "#f0883e", ws: ["model3d"] },
   { id: "motion", key: "ws.motion", desc: "app.motion.d", icon: "layers", tint: "#a371f7", ws: ["motion"] },
@@ -221,7 +216,6 @@ function closeApp(a: AppId) {
   openApps = openApps.filter((x) => x !== a);
   saveApps();
   if (appOf(activeWs) === a) {
-    if (a === "video" && S.mode === "thumb") exitThumb();
     const next = APPS.find((x) => openApps.includes(x.id));
     setWorkspace(next ? (next.id === "video" ? editWs : next.ws[0]) : "home");
   } else buildWsTabs();
@@ -231,8 +225,8 @@ const LAST_KEY = "nv.ws";
 let activeWs: WsId = (() => {
   try {
     const v = localStorage.getItem(LAST_KEY) as WsId | null;
-    // the thumbnail tab needs a thumbnail opened: the editing tab instead
-    const id = v === "thumb" ? "edit" : v;
+    // "thumb" was the thumbnail editor's tab, gone since: the editing tab instead
+    const id = (v as string) === "thumb" ? "edit" : v;
     if (id && id in WORKSPACES && id !== "home" && openApps.includes(appOf(id)!)) return id;
   } catch {}
   return "home";
@@ -250,7 +244,7 @@ function wsTab(id: WsId, closable: AppId | null) {
         if (e.button === 1 && closable) closeApp(closable);
       },
     },
-    id === "home" ? icon("layoutGrid", 14) : id === "thumb" ? icon("youtube", 13) : id === "paint" ? icon("paint", 13) : id === "model3d" ? icon("box", 13) : id === "motion" ? icon("layers", 13) : id === "capture" ? icon("circle", 13) : id === "vtuber" ? icon("subject", 13) : id === "music" ? icon("headphones", 13) : id === "grab" ? icon("cloudDown", 13) : null,
+    id === "home" ? icon("layoutGrid", 14) : id === "paint" ? icon("paint", 13) : id === "model3d" ? icon("box", 13) : id === "motion" ? icon("layers", 13) : id === "capture" ? icon("circle", 13) : id === "vtuber" ? icon("subject", 13) : id === "music" ? icon("headphones", 13) : id === "grab" ? icon("cloudDown", 13) : null,
     id === "home" ? null : t(WORKSPACES[id].key),
   );
   if (closable) {
@@ -322,12 +316,7 @@ function setWorkspace(id: WsId) {
     applyWorkspace(id);
     return;
   }
-  if (id === "thumb") {
-    if (S.mode !== "thumb") openThumbnails(S.thumbIdx);
-    return; // the "mode" handler applies the layout
-  }
   editWs = id;
-  if (S.mode === "thumb") exitThumb();
   applyWorkspace(id);
 }
 function applyWorkspace(id: WsId) {
@@ -361,16 +350,6 @@ function applyWorkspace(id: WsId) {
   } catch {}
   buildWsTabs();
 }
-on("mode", () => {
-  const thumb = S.mode === "thumb";
-  pTl.el.hidden = thumb;
-  pThumb.el.hidden = !thumb;
-  document.body.classList.toggle("thumb-mode", thumb);
-  exportBtn.lastElementChild!.textContent = thumb ? t("thumb.export") : t("export");
-  if (thumb && activeWs !== "thumb") applyWorkspace("thumb");
-  // leaving thumbnails as the video editor closes: home, not the editor again
-  if (!thumb && activeWs === "thumb") applyWorkspace(openApps.includes("video") ? editWs : "home");
-});
 // another program needs this one made, without showing it (the Record tab's avatar, its hotkeys)
 document.addEventListener("nv:needApp", (e) => {
   const a = (e as CustomEvent<string>).detail as AppId;
@@ -559,7 +538,6 @@ const MENUS: MenuDef[] = [
       { sep: true },
       { label: t("file.import"), shortcut: keyLabel("import"), run: importDialog },
       { label: t("file.export"), shortcut: keyLabel("export"), run: exportDialog },
-      { label: t("thumb.export"), run: () => (S.mode === "thumb" ? exportThumb() : openThumbnails(S.thumbIdx)) },
       { label: queueSize() ? `${t("queue.title")} (${queueSize()})` : t("queue.title"), run: queueDialog },
       { sep: true },
       { label: t("relink.menu"), run: relinkDialog },
@@ -608,7 +586,6 @@ const MENUS: MenuDef[] = [
       { label: t("ramp.menu"), run: speedRampDialog },
       { label: t("sil.menu"), run: silenceDialog },
       { label: t("duck.menu"), run: duckDialog },
-      { label: t("seq.grabFrame"), shortcut: keyLabel("grabFrame"), run: () => void grabToThumbnail() },
       { sep: true },
       { label: t("seq.addText"), shortcut: keyLabel("addText"), run: addText },
       { label: t("seq.addAdjust"), run: () => edit(() => { const c = makeAdjustClip(S.time); S.selClips = new Set([c.id]); }) },
@@ -673,7 +650,7 @@ function buildMenubar() {
 }
 on("lang", () => {
   buildMenubar();
-  exportBtn.lastElementChild!.textContent = S.mode === "thumb" ? t("thumb.export") : t("export");
+  exportBtn.lastElementChild!.textContent = t("export");
 });
 on("status", () => {
   const name = S.path ? S.path.split(/[\\/]/).pop()!.replace(/\.nekov$/i, "") : t("untitled");
@@ -763,7 +740,6 @@ const COMMANDS: Record<Cmd, () => void> = {
   help: shortcutsDialog,
   addText,
   addTransition: addTransitionAtPlayhead,
-  grabFrame: () => void grabToThumbnail(),
   addMarker: addMarkerAtPlayhead,
   prevMarker: () => gotoMarker(-1),
   nextMarker: () => gotoMarker(1),
@@ -777,9 +753,6 @@ function textPickedInDialog(): boolean {
   const at = (n: Node | null) => (n instanceof Element ? n : n?.parentElement)?.closest("dialog[open]");
   return !!at(s.anchorNode) || !!at(s.focusNode);
 }
-
-/** A thumbnail is a single still frame: timeline-only commands do nothing there. */
-const THUMB_CMDS = new Set<Cmd>(["undo", "redo", "copy", "cut", "paste", "selectAll", "deselect", "save", "saveAs", "open", "new", "import", "export", "lift", "rippleDelete", "help", "grabFrame"]);
 
 document.addEventListener("keydown", (e) => {
   // the office programs take their keys in their own page and grid
@@ -844,8 +817,6 @@ document.addEventListener("keydown", (e) => {
   if (document.querySelector("dialog[open]") && !(e.ctrlKey || e.metaKey)) return;
   if (isTyping(e) && cmd !== "save" && cmd !== "export") return;
   e.preventDefault();
-  if (S.mode === "thumb" && !THUMB_CMDS.has(cmd)) return;
-  if (cmd === "export" && S.mode === "thumb") return void exportThumb();
   COMMANDS[cmd]();
 });
 
@@ -964,7 +935,6 @@ buildLibrary(pLeft.body("effects"));
 buildTemplates(pLeft.body("templates"));
 buildEffects(pFx.body);
 buildTimeline(pTl.body);
-buildThumbPanel(pThumb.body);
 startLoop();
 installColorInputs();
 // AI apps (MCP, src/mcp): what they need from the shell

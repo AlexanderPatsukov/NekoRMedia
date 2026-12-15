@@ -126,8 +126,8 @@ export const TOOLS: Tool[] = [
   {
     name: "open_app",
     title: "Show a program",
-    description: "Opens a program and brings it to the front. app is one of the ids that app_state lists (video, paint, model3d, motion, capture, vtuber, music, grab, docs, sheets, slides) or home. For the video editor, tab can be edit, effects, audio or thumb.",
-    inputSchema: obj({ app: str("program id, or home"), tab: str("video editor only: edit, effects, audio or thumb") }, ["app"]),
+    description: "Opens a program and brings it to the front. app is one of the ids that app_state lists (video, paint, model3d, motion, capture, vtuber, music, grab, docs, sheets, slides) or home. For the video editor, tab can be edit, effects or audio.",
+    inputSchema: obj({ app: str("program id, or home"), tab: str("video editor only: edit, effects or audio") }, ["app"]),
     async run(a) {
       mcpHost().show(need(optStr(a, "app"), "app"), optStr(a, "tab"));
       await settle();
