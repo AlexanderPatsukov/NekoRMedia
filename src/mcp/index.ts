@@ -3,7 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isTauri } from "../backend";
-import { t } from "../i18n";
+import { t, type I18nKey } from "../i18n";
 import { dialog, field, h, icon, select, toast } from "../ui";
 import { mcpHost } from "./host";
 import { INSTRUCTIONS, TOOLS, toolList, type Ctx, type Mode } from "./tools";
@@ -82,7 +82,7 @@ async function run(name: string, args: Record<string, unknown>) {
         await new Promise((r) => setTimeout(r, 120));
       }
     }
-    activity(tool.title);
+    activity(t(`mcp.tool.${tool.name}` as I18nKey) === `mcp.tool.${tool.name}` ? tool.title : t(`mcp.tool.${tool.name}` as I18nKey));
     const ctx: Ctx = { mode, ask };
     return { content: [{ type: "text", text: text(await tool.run(args, ctx)) }], isError: false };
   } catch (e) {
@@ -208,5 +208,6 @@ export async function mcpDialog() {
     field(t("mcp.port"), port),
     details,
   );
-  const d = dialog(t("mcp.title"), body, [h("button", { class: "btn primary", onclick: () => d.close() }, t("dlg.close"))]);
+  // the person's own say over AI apps: MCP can neither see nor touch this dialog (see mcp/ui.ts, OWN)
+  const d = dialog(t("mcp.title"), body, [h("button", { class: "btn primary", onclick: () => d.close() }, t("dlg.close"))], undefined, { cls: "mcp-own" });
 }

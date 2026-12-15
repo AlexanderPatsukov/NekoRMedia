@@ -28,8 +28,14 @@ async fn run(app: &AppHandle, n: u32, file: &std::path::Path, path: String, w_in
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tx_load = tx.clone();
-    WebviewWindowBuilder::new(app, format!("pdf{n}"), WebviewUrl::External(url))
-        .visible(false)
+    // the same browser arguments as the main window (tauri.conf.json): WebView2 windows sharing a profile must start
+    // with the same ones, or the window is not made at all (0x8007139F)
+    let args = app.config().app.windows.iter().find(|w| w.label == "main").and_then(|w| w.additional_browser_args.clone());
+    let mut b = WebviewWindowBuilder::new(app, format!("pdf{n}"), WebviewUrl::External(url));
+    if let Some(a) = args {
+        b = b.additional_browser_args(&a);
+    }
+    b.visible(false)
         .skip_taskbar(true)
         .inner_size(800.0, 1100.0)
         .on_page_load(move |w, p| {

@@ -2117,7 +2117,7 @@ export const slidesMcp = {
   },
   go: (n: number) => go(slideAt(n)),
   newDeck(design = 0) {
-    if (!DESIGNS[design]) throw new Error(`designs are 0 to ${DESIGNS.length - 1}`);
+    if (!DESIGNS[design]) throw new Error(`design is 1 to ${DESIGNS.length}`);
     return newDeck(design);
   },
   async open(path: string): Promise<boolean> {

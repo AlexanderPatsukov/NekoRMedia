@@ -653,6 +653,8 @@ function onPlayError(path: string) {
 }
 
 function togglePlay() {
+  // a web video on screen: the bar works its player
+  if (webPlaying()) return webToggle();
   if (!audio.src) {
     const list = rows.length ? rows : rowsOfView();
     if (S.last && list.some((t) => t.path === S.last!.path)) {
@@ -675,10 +677,12 @@ function togglePlay() {
 }
 
 function next() {
+  if (webPlaying()) return stepWatch(1);
   void playPath(queue.next(false));
 }
 
 function prev() {
+  if (webPlaying()) return stepWatch(-1);
   // like every player: back to the start first, the track before only near its start
   if (audio.currentTime > 3) {
     audio.currentTime = startAfterCuts(cutsFor(queue.current() ?? ""), 0);
@@ -707,6 +711,7 @@ function setVolume(v: number) {
   S.muted = false;
   if (!fade) audio.volume = S.volume;
   for (const el of els) el.muted = false;
+  webVolume();
   save();
   renderBar();
 }
@@ -714,6 +719,7 @@ function setVolume(v: number) {
 function setMuted(m: boolean) {
   S.muted = m;
   for (const el of els) el.muted = m;
+  webVolume();
   save();
   renderBar();
 }
@@ -931,7 +937,8 @@ const FLAT = 0.22;
 function drawWave() {
   if (!seekBox) return;
   // the same bars before the waveform is known (or where there is none: ffmpeg missing, a browser): even ones
-  seekBox.classList.toggle("flat", !wave.peaks);
+  const web = webPlaying();
+  seekBox.classList.toggle("flat", web || !wave.peaks);
   const w = waveCv.clientWidth;
   const hh = waveCv.clientHeight;
   if (!w || !hh) return;
@@ -948,16 +955,19 @@ function drawWave() {
   const g = waveCv.getContext("2d")!;
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, hh);
-  const frac = seekDrag ? Number(seek.value) / 1000 : audio.duration ? audio.currentTime / audio.duration : 0;
+  const wd = web ? webDur() : 0;
+  const frac = seekDrag ? Number(seek.value) / 1000 : web ? (wd ? webT() / wd : 0) : audio.duration ? audio.currentTime / audio.duration : 0;
   const played = frac * n;
+  // a web video has no waveform here: even bars
+  const bars = web ? new Float32Array(n).fill(FLAT) : wave.bars;
   const css = getComputedStyle(waveCv);
   const on = css.getPropertyValue("--wave-on").trim() || "#2d8ceb";
   const off = css.getPropertyValue("--wave-off").trim() || "#4a4a4a";
   // what is cut shows faint
-  const cs = cutsFor(wave.path);
+  const cs = web ? [] : cutsFor(wave.path);
   const dur = audio.duration || 0;
   for (let i = 0; i < n; i++) {
-    const v = Math.max(0.06, wave.bars[i]);
+    const v = Math.max(0.06, bars[i]);
     const bh = Math.max(2, v * hh);
     const tm = ((i + 0.5) / n) * dur;
     g.globalAlpha = dur && cs.some(([a, b]) => tm >= a && tm < b) ? 0.25 : 1;
@@ -3453,12 +3463,16 @@ function webCard(hit: Hit): HTMLElement {
 /** Watches a web result in its site's player at the top of the results (a track playing here stops). */
 function watch(hit: Hit) {
   if (!audio.paused) audio.pause();
-  if (webWatch !== hit) webEnded = null;
+  if (webWatch !== hit) {
+    webEnded = null;
+    lastWebState = -2;
+  }
   if (!webWatch) webTop = view === "web" ? webEl.scrollTop : 0;
   webWatch = hit;
   webStream = "";
   if (view !== "web") go("web");
   else renderWeb();
+  renderBar();
 }
 
 function closeWatch() {
@@ -3466,7 +3480,7 @@ function closeWatch() {
   webStream = "";
   watchEl = null;
   dropWebPlayer();
-  pushState();
+  renderBar();
   if (view === "web") {
     renderList();
     webEl.scrollTop = webTop;
@@ -3484,7 +3498,9 @@ function watchBlock(hit: Hit): HTMLElement {
   let player: HTMLElement;
   if (webStream) {
     const v = (webVid = h("video", { src: webStream, controls: true, autoplay: true, playsInline: true }) as HTMLVideoElement);
-    for (const ev of ["play", "pause", "seeked", "loadedmetadata"]) v.addEventListener(ev, pushState);
+    for (const ev of ["play", "pause", "seeked", "loadedmetadata"]) v.addEventListener(ev, renderBar);
+    v.addEventListener("timeupdate", webTick);
+    v.addEventListener("loadedmetadata", webVolume);
     v.addEventListener("ended", () => webEnd(hit));
     player = v;
   } else if (emb) {
@@ -3523,9 +3539,37 @@ let lastWebState = -2;
 function webInfo(hit: Hit, i: YtInfo) {
   if (i.state === 0) webEnd(hit);
   if (i.state !== lastWebState) {
+    // the player's first word: it plays at the Player's volume (one volume for all that plays here)
+    if (lastWebState === -2) webVolume();
     lastWebState = i.state;
-    pushState();
-  }
+    renderBar();
+  } else webTick();
+}
+
+/** The web video's place, length and whether it plays (the file's player, or YouTube's). */
+const webT = () => (webVid?.isConnected ? webVid.currentTime : (webYt?.time() ?? 0));
+const webDur = () => (webVid?.isConnected ? webVid.duration : webYt?.info.dur) || webWatch?.duration || 0;
+const webOn = () => (webVid?.isConnected ? !webVid.paused : !!webYt?.playing);
+
+function webToggle() {
+  if (webVid) void (webVid.paused ? webVid.play().catch(() => {}) : webVid.pause());
+  else webYt?.toggle();
+  window.setTimeout(renderBar, 150);
+}
+/** The web video to a time, as it is (playing or paused). */
+function webSeekTo(t: number) {
+  if (webVid) webVid.currentTime = t;
+  else webYt?.seek(t);
+}
+
+/** The bar's time while a web video plays. */
+function webTick() {
+  if (!webPlaying() || !curTime || seekDrag) return;
+  const d = webDur();
+  curTime.textContent = fmtTime(webT());
+  durTime.textContent = fmtTime(d);
+  seek.value = String(d ? (webT() / d) * 1000 : 0);
+  drawWave();
 }
 
 function webEnd(hit: Hit) {
@@ -4119,11 +4163,12 @@ function renderBar() {
   if (!barEl) return;
   const qn = sideEl?.querySelectorAll(".mp-nav-n")[1];
   if (qn) qn.textContent = String(queue.order.length);
-  const cur = queue.current();
+  const web = webPlaying() ? webWatch : null;
+  const cur = web ? null : queue.current();
   const tr = cur ? trackOf(cur) : null;
-  nowTitle.textContent = tr?.title ?? tt("mp.nothing");
-  nowArtist.textContent = [tr?.artist, tr?.album].filter(Boolean).join(" — ") || (tr ? baseName(tr.folder) : "");
-  const art = coverUrl(tr?.art);
+  nowTitle.textContent = web?.title ?? tr?.title ?? tt("mp.nothing");
+  nowArtist.textContent = web ? (web.author ?? "") : [tr?.artist, tr?.album].filter(Boolean).join(" — ") || (tr ? baseName(tr.folder) : "");
+  const art = web ? (web.thumb ?? "") : coverUrl(tr?.art);
   const shownArt = artPic.querySelector("img")?.getAttribute("src");
   // only the picture's own box: the video box beside it must not leave the page (that would pause it)
   if (art !== shownArt) artPic.replaceChildren(art ? h("img", { src: art, alt: "", draggable: false }) : icon("disc", 22));
@@ -4133,14 +4178,16 @@ function renderBar() {
   rateBtn.textContent = rateText(S.rate);
   rateBtn.classList.toggle("on", S.rate !== 1);
   rateBtn.title = rateBtn.ariaLabel = tt("mp.rateTip", { rate: rateText(S.rate) });
-  playBtn.replaceChildren(icon(audio.paused ? "play" : "pause", 18));
-  playBtn.title = playBtn.ariaLabel = audio.paused ? tt("mp.playKey") : tt("mp.pauseKey");
+  const paused = web ? !webOn() : audio.paused;
+  playBtn.replaceChildren(icon(paused ? "play" : "pause", 18));
+  playBtn.title = playBtn.ariaLabel = paused ? tt("mp.playKey") : tt("mp.pauseKey");
   shufBtn.classList.toggle("on", S.shuffle);
   repBtn.classList.toggle("on", S.repeat !== "off");
   repBtn.replaceChildren(icon(S.repeat === "one" ? "repeatOne" : "repeat", 16));
   repBtn.title = tt(`mp.repeat.${S.repeat}`);
-  durTime.textContent = fmtTime(audio.duration || tr?.duration || 0);
-  if (!seekDrag) curTime.textContent = fmtTime(audio.currentTime);
+  durTime.textContent = fmtTime(web ? webDur() : audio.duration || tr?.duration || 0);
+  if (!seekDrag) curTime.textContent = fmtTime(web ? webT() : audio.currentTime);
+  if (web && !seekDrag) seek.value = String(webDur() ? (webT() / webDur()) * 1000 : 0);
   volIn.value = String(Math.round((S.muted ? 0 : S.volume) * 100));
   muteBtn.replaceChildren(icon(S.muted || S.volume === 0 ? "mute" : "volume", 16));
   soundBtn.classList.toggle("on", S.eq.on || S.xfade > 0);
@@ -4183,16 +4230,19 @@ function buildBar(): HTMLElement {
   let scrubFrame = 0;
   seek.addEventListener("input", () => {
     seekDrag = true;
-    curTime.textContent = fmtTime((Number(seek.value) / 1000) * (audio.duration || 0));
+    curTime.textContent = fmtTime((Number(seek.value) / 1000) * ((webPlaying() ? webDur() : audio.duration) || 0));
     drawWave();
-    if (audio.videoWidth > 0 && audio.duration && !scrubFrame)
+    if (!webPlaying() && audio.videoWidth > 0 && audio.duration && !scrubFrame)
       scrubFrame = requestAnimationFrame(() => {
         scrubFrame = 0;
         if (seekDrag) audio.currentTime = (Number(seek.value) / 1000) * audio.duration;
       });
   });
   seek.addEventListener("change", () => {
-    if (audio.duration) audio.currentTime = (Number(seek.value) / 1000) * audio.duration;
+    if (webPlaying()) {
+      const d = webDur();
+      if (d) webSeekTo((Number(seek.value) / 1000) * d);
+    } else if (audio.duration) audio.currentTime = (Number(seek.value) / 1000) * audio.duration;
     seekDrag = false;
     drawWave();
   });
@@ -4888,8 +4938,7 @@ function widgetCmd(c: WidgetCmd) {
 function webCmd(c: WidgetCmd): boolean {
   switch (c.cmd) {
     case "toggle":
-      if (webVid) void (webVid.paused ? webVid.play().catch(() => {}) : webVid.pause());
-      else webYt?.toggle();
+      webToggle();
       break;
     case "next":
       stepWatch(1);
@@ -4898,8 +4947,7 @@ function webCmd(c: WidgetCmd): boolean {
       stepWatch(-1);
       break;
     case "seek":
-      if (webVid) webVid.currentTime = c.t;
-      else webYt?.seek(c.t);
+      webSeekTo(c.t);
       break;
     default:
       return false;

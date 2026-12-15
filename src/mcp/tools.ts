@@ -2,12 +2,13 @@
 // the general ones work every program the way a person does (the controls on screen, keys, a picture of the window),
 // so nothing is out of reach; the data ones read and write a program's document directly, which is faster and exact.
 import { api, isTauri } from "../backend";
+import { getLang, t } from "../i18n";
 import { CMD_INFO, type Cmd } from "../keymap";
 import { importPaths } from "../media";
 import { clipEnd, sequenceDuration } from "../model";
-import { S, edit, emit, setTime } from "../store";
+import { S, edit, emit, linkedOf, setTime } from "../store";
 import { mcpHost } from "./host";
-import { click, controlsText, drag, elementOf, labelOf, listControls, pressKeys, screenText, setValue, typeText } from "./ui";
+import { click, controlsText, drag, elementOf, labelOf, listControls, pressKeys, reachable, screenText, setValue, typeText } from "./ui";
 
 export type Mode = "read" | "ask" | "free";
 export interface Ctx {
@@ -52,7 +53,7 @@ async function mayWrite(ctx: Ctx, path: string | undefined, own: string | null) 
   if (!path || !isTauri() || ctx.mode === "free") return;
   if (own && norm(own) === norm(path)) return;
   const [there] = await api.filesExist([path]);
-  if (there && !(await ctx.ask(`Overwrite ${path}?`))) throw new Error("the person said no: the file was not overwritten");
+  if (there && !(await ctx.ask(t("mcp.q.overwrite", { path })))) throw new Error("the person said no: the file was not overwritten");
 }
 const withExt = (p: string | undefined, ext: string) => (p === undefined ? undefined : new RegExp(`\\.${ext}$`, "i").test(p) ? p : `${p}.${ext}`);
 const ownPath = (info: { path: string | null }) => info.path;
@@ -64,6 +65,17 @@ const slides = async () => (await import("../office/slides")).slidesMcp;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** after a click, a key or a typed word: a frame for the page to answer */
 const settle = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)));
+
+/** the app's short messages (toasts) on screen now */
+const toastEls = () => [...document.querySelectorAll<HTMLElement>(".toasts .toast")];
+/** what the app said with a toast since `before`: a refusal or a "done" the AI would not see otherwise */
+function heard(before: HTMLElement[]): string {
+  const said = toastEls()
+    .filter((e) => !before.includes(e))
+    .map((e) => `${e.classList.contains("error") ? "error: " : ""}${e.innerText.replace(/\s+/g, " ").trim()}`)
+    .filter((x) => x && x !== "error: ");
+  return said.length ? `\nthe app said: ${said.join(" | ")}` : "";
+}
 
 // ------------------------------------------------------------------ the video editor
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
@@ -92,6 +104,13 @@ function project(clipsToo: boolean, limit = 400) {
 }
 const CMDS = Object.keys(CMD_INFO) as Cmd[];
 const cmdList = CMDS.map((c) => `${c} (${CMD_INFO[c][1]})`).join("; ");
+
+/** the longest a clip can be: what is left of its video or sound after its start in the file */
+function room(c: { kind: string; mediaId?: string; in: number; speed: number }) {
+  const m = c.mediaId ? S.project.media.find((x) => x.id === c.mediaId) : undefined;
+  if (!m || !(m.duration > 0) || (c.kind !== "video" && c.kind !== "audio")) return Infinity;
+  return Math.max(0, m.duration - c.in) / (c.speed || 1);
+}
 
 // ------------------------------------------------------------------ the tools
 export const TOOLS: Tool[] = [
@@ -137,7 +156,7 @@ export const TOOLS: Tool[] = [
     description: "The text the window shows now, or only what one control (#id from ui_list) holds, such as a panel or a dialog.",
     inputSchema: obj({ id: int("a control from ui_list; none for the whole window"), max: int("most characters (20000)") }),
     read: true,
-    run: (a) => screenText(optNum(a, "id") !== undefined ? elementOf(a.id as number) : undefined, optNum(a, "max") ?? 20000),
+    run: (a) => screenText(optNum(a, "id") !== undefined ? elementOf(a.id as number) : undefined, optNum(a, "max") ?? 20000) + (optNum(a, "id") === undefined ? heard([]) : ""),
   },
   {
     name: "ui_click",
@@ -147,12 +166,13 @@ export const TOOLS: Tool[] = [
     inputSchema: obj({ id: int("the control's #id"), x: num("from its left edge"), y: num("from its top edge"), button: str("left or right", { enum: ["left", "right"] }), double: bool("a double click"), modifiers: { type: "array", items: { type: "string", enum: ["ctrl", "shift", "alt", "meta"] } } }, ["id"]),
     destructive: true,
     async run(a, ctx) {
-      const el = elementOf(need(optNum(a, "id"), "id"));
+      const el = reachable(elementOf(need(optNum(a, "id"), "id")));
       const label = labelOf(el);
-      if (ctx.mode !== "free" && RISKY.test(label) && !(await ctx.ask(`Press "${label}"?`))) throw new Error("the person said no: not pressed");
+      if (ctx.mode !== "free" && RISKY.test(label) && !(await ctx.ask(t("mcp.q.press", { label })))) throw new Error("the person said no: not pressed");
+      const before = toastEls();
       click(el, { x: optNum(a, "x"), y: optNum(a, "y"), button: a.button === "right" ? "right" : "left", double: a.double === true, modifiers: Array.isArray(a.modifiers) ? (a.modifiers as string[]) : [] });
       await settle();
-      return `pressed "${label}"`;
+      return `pressed "${label}"${heard(before)}`;
     },
   },
   {
@@ -161,9 +181,10 @@ export const TOOLS: Tool[] = [
     description: "Sets a field, slider, check box, switch or list from ui_list to a value, as if the person typed or picked it (a list takes an option's value or its text; a check box true or false).",
     inputSchema: obj({ id: int("the control's #id"), value: { type: ["string", "number", "boolean"], description: "the new value" } }, ["id", "value"]),
     async run(a) {
-      const v = setValue(elementOf(need(optNum(a, "id"), "id")), a.value as string | number | boolean);
+      const before = toastEls();
+      const v = setValue(reachable(elementOf(need(optNum(a, "id"), "id"))), a.value as string | number | boolean);
       await settle();
-      return `now ${JSON.stringify(v)}`;
+      return `now ${JSON.stringify(v)}${heard(before)}`;
     },
   },
   {
@@ -172,9 +193,10 @@ export const TOOLS: Tool[] = [
     description: "Types text where the cursor is, or into the control #id (it is focused first): into a field, a document page, a cell being edited, a slide's text.",
     inputSchema: obj({ text: str("what to type"), id: int("a control to type into") }, ["text"]),
     async run(a) {
-      typeText(need(optStr(a, "text"), "text"), optNum(a, "id") !== undefined ? elementOf(a.id as number) : undefined);
+      const before = toastEls();
+      typeText(need(optStr(a, "text"), "text"), optNum(a, "id") !== undefined ? reachable(elementOf(a.id as number)) : undefined);
       await settle();
-      return "typed";
+      return "typed" + heard(before);
     },
   },
   {
@@ -185,11 +207,12 @@ export const TOOLS: Tool[] = [
     destructive: true,
     async run(a, ctx) {
       const keys = need(optStr(a, "keys"), "keys");
-      if (ctx.mode !== "free" && /^(alt\+f4|ctrl\+q|ctrl\+w)$/i.test(keys.replace(/\s/g, "")) && !(await ctx.ask(`Press ${keys}?`))) throw new Error("the person said no");
-      const el = optNum(a, "id") !== undefined ? elementOf(a.id as number) : undefined;
+      if (ctx.mode !== "free" && /^(alt\+f4|ctrl\+q|ctrl\+w)$/i.test(keys.replace(/\s/g, "")) && !(await ctx.ask(t("mcp.q.keys", { keys })))) throw new Error("the person said no");
+      const el = optNum(a, "id") !== undefined ? reachable(elementOf(a.id as number)) : undefined;
+      const before = toastEls();
       for (let i = 0; i < Math.min(200, Math.max(1, optNum(a, "times") ?? 1)); i++) pressKeys(keys, el);
       await settle();
-      return "pressed";
+      return "pressed" + heard(before);
     },
   },
   {
@@ -198,10 +221,11 @@ export const TOOLS: Tool[] = [
     description: "Drags with the mouse from a control (at x,y inside it, or its middle) onto another control (to), to a point inside it (to_x,to_y), or by dx,dy pixels: moves clips, keyframes, sliders, shapes on a slide, layers, brush strokes on a canvas.",
     inputSchema: obj({ id: int("where the drag starts"), x: num("from its left"), y: num("from its top"), to: int("the control it ends on"), to_x: num("inside that control, from its left"), to_y: num("inside that control, from its top"), dx: num("or: how far right"), dy: num("or: how far down"), modifiers: { type: "array", items: { type: "string" } } }, ["id"]),
     async run(a) {
-      const from = elementOf(need(optNum(a, "id"), "id"));
+      const from = reachable(elementOf(need(optNum(a, "id"), "id")));
+      const before = toastEls();
       await drag(from, optNum(a, "x"), optNum(a, "y"), { el: optNum(a, "to") !== undefined ? elementOf(a.to as number) : undefined, x: optNum(a, "to_x"), y: optNum(a, "to_y"), dx: optNum(a, "dx"), dy: optNum(a, "dy") }, Array.isArray(a.modifiers) ? (a.modifiers as string[]) : []);
       await settle();
-      return "dragged";
+      return "dragged" + heard(before);
     },
   },
   {
@@ -253,7 +277,7 @@ export const TOOLS: Tool[] = [
     async run(a, ctx) {
       const c = need(optStr(a, "command"), "command") as Cmd;
       if (!CMDS.includes(c)) throw new Error(`commands: ${CMDS.join(", ")}`);
-      if (ctx.mode !== "free" && (c === "new" || c === "open") && S.dirty && !(await ctx.ask(`Run "${CMD_INFO[c][1]}" on a project with unsaved changes?`))) throw new Error("the person said no");
+      if (ctx.mode !== "free" && (c === "new" || c === "open") && S.dirty && !(await ctx.ask(t("mcp.q.dirty", { cmd: CMD_INFO[c][getLang() === "ru" ? 2 : 1] })))) throw new Error("the person said no");
       mcpHost().commands[c]();
       await settle();
       return { playheadSec: r3(S.time), selected: [...S.selClips], unsaved: S.dirty };
@@ -292,7 +316,7 @@ export const TOOLS: Tool[] = [
   {
     name: "video_edit_clip",
     title: "Change clips",
-    description: "Moves, trims or retexts clips by id: start (seconds on the timeline), duration (seconds), track (a track id of the same kind), text (a title's words), name. Leave out what stays. One undo step.",
+    description: "Moves, trims or retexts clips by id: start (seconds on the timeline), duration (seconds, at most what is left of the file), track (a track id of the same kind), text (a title's words), name. A video and its own sound move and trim together. Leave out what stays. One undo step.",
     inputSchema: obj({ ids: { type: "array", items: { type: "string" } }, start: num("new start, seconds"), shift: num("or: move by seconds"), duration: num("new length, seconds"), track: str("track id"), text: str("a text clip's words"), name: str("its name") }, ["ids"]),
     app: "video",
     run(a) {
@@ -301,12 +325,38 @@ export const TOOLS: Tool[] = [
       if (!ids.length || clips.some((c) => !c)) throw new Error(`no clip ${ids.filter((_, i) => !clips[i]).join(", ")}`);
       const track = optStr(a, "track") ? S.project.tracks.find((t) => t.id === a.track) : undefined;
       if (optStr(a, "track") && !track) throw new Error(`no track ${String(a.track)}`);
+      // where every touched clip ends up: a video and its own sound move and trim together, as on the timeline
+      const plan = new Map<string, { start: number; dur: number; trackId: string }>();
+      for (const c of clips as NonNullable<(typeof clips)[number]>[]) {
+        if (plan.has(c.id)) continue;
+        const group = linkedOf(c).filter((x) => !plan.has(x.id));
+        let to = c.start;
+        if (optNum(a, "start") !== undefined) to = a.start as number;
+        if (optNum(a, "shift") !== undefined) to = c.start + (a.shift as number);
+        const by = Math.max(to - c.start, -Math.min(...group.map((x) => x.start)));
+        for (const x of group) {
+          const dur = optNum(a, "duration") !== undefined ? Math.min(Math.max(1 / S.project.seq.fps, a.duration as number), room(x)) : x.dur;
+          const onTrack = x.id === c.id && track && (track.kind === "audio") === (c.kind === "audio") ? track.id : x.trackId;
+          plan.set(x.id, { start: Math.max(0, x.start + by), dur, trackId: onTrack });
+        }
+      }
+      // a clip may not land on another one: the timeline never lets two share a moment on one track
+      const at = (c: (typeof S.project.clips)[number]) => plan.get(c.id) ?? c;
+      const eps = 1e-6;
+      for (const [id, p] of plan) {
+        const hit = S.project.clips.find((o) => o.id !== id && at(o).trackId === p.trackId && at(o).start < p.start + p.dur - eps && p.start < at(o).start + at(o).dur - eps);
+        if (hit) {
+          const h = at(hit);
+          const name = S.project.tracks.find((t) => t.id === p.trackId);
+          throw new Error(`nothing changed: ${id} would lie over ${hit.id} "${hit.name}" (${r3(h.start)}–${r3(h.start + h.dur)} s) on track ${name?.label || name?.name || p.trackId}; move it elsewhere, onto another track, or trim or move that clip first`);
+        }
+      }
       edit(() => {
+        for (const c of S.project.clips) {
+          const p = plan.get(c.id);
+          if (p) Object.assign(c, p);
+        }
         for (const c of clips as NonNullable<(typeof clips)[number]>[]) {
-          if (optNum(a, "start") !== undefined) c.start = Math.max(0, a.start as number);
-          if (optNum(a, "shift") !== undefined) c.start = Math.max(0, c.start + (a.shift as number));
-          if (optNum(a, "duration") !== undefined) c.dur = Math.max(1 / S.project.seq.fps, a.duration as number);
-          if (track && (track.kind === "audio") === (c.kind === "audio")) c.trackId = track.id;
           if (typeof a.text === "string" && c.text) {
             c.text.content = a.text;
             c.name = a.text.split("\n")[0].slice(0, 40) || c.name;
@@ -382,7 +432,7 @@ export const TOOLS: Tool[] = [
     async run(a, ctx) {
       const where = (optStr(a, "where") ?? "append") as "replace" | "append" | "caret";
       const d = await docs();
-      if (where === "replace" && ctx.mode !== "free" && d.info().words > 0 && !(await ctx.ask("Replace the whole text of the open document?"))) throw new Error("the person said no");
+      if (where === "replace" && ctx.mode !== "free" && d.info().words > 0 && !(await ctx.ask(t("mcp.q.replaceDoc")))) throw new Error("the person said no");
       d.put(String(a.content ?? ""), a.html === true, where);
       return d.info();
     },
@@ -576,7 +626,7 @@ export const TOOLS: Tool[] = [
         case "duplicate":
           return { slide: s.duplicate(n) };
         case "remove":
-          if (ctx.mode !== "free" && !(await ctx.ask(`Remove slide ${n ?? s.info().current}?`))) throw new Error("the person said no");
+          if (ctx.mode !== "free" && !(await ctx.ask(t("mcp.q.removeSlide", { n: n ?? s.info().current })))) throw new Error("the person said no");
           s.remove(n);
           break;
         case "move":
@@ -605,8 +655,8 @@ export const TOOLS: Tool[] = [
   {
     name: "slides_file",
     title: "Presentation file",
-    description: "new (design: a number from the designs slides_get lists), open (path: .pptx, .ppsx, .potx), save (to its file, or to path as .pptx), pdf (to path).",
-    inputSchema: obj({ action: str("new, open, save or pdf", { enum: ["new", "open", "save", "pdf"] }), path: str("full path"), design: int("for new") }, ["action"]),
+    description: "new (design: the place, from 1, of one of the designs slides_get lists), open (path: .pptx, .ppsx, .potx), save (to its file, or to path as .pptx), pdf (to path).",
+    inputSchema: obj({ action: str("new, open, save or pdf", { enum: ["new", "open", "save", "pdf"] }), path: str("full path"), design: int("for new: 1 is the first design slides_get lists") }, ["action"]),
     destructive: true,
     app: "slides",
     async run(a, ctx) {
@@ -614,7 +664,7 @@ export const TOOLS: Tool[] = [
       const path = optStr(a, "path");
       switch (a.action) {
         case "new":
-          await s.newDeck(optNum(a, "design") ?? 0);
+          await s.newDeck((optNum(a, "design") ?? 1) - 1);
           break;
         case "open":
           if (!(await s.open(need(path, "path")))) throw new Error("not opened: the person kept the current presentation");
