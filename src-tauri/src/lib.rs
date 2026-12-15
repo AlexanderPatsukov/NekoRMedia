@@ -19,6 +19,7 @@ mod mcp;
 mod convert;
 mod voice;
 mod voice_live;
+mod voice_seed;
 mod files;
 mod fonts;
 mod media;
@@ -1069,6 +1070,11 @@ pub fn run() {
             voice_live::voice_live_set,
             voice_live::voice_live_stop,
             voice_live::voice_live_state,
+            voice_seed::voice_seed_info,
+            voice_seed::voice_seed_install,
+            voice_seed::voice_seed_remove,
+            voice_seed::voice_clone,
+            voice_seed::voice_clone_cancel,
             convert::convert_free_path,
             convert::convert_expand,
             convert::convert_temp_dir,

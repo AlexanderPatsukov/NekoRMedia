@@ -915,14 +915,16 @@ export const TOOLS: Tool[] = [
     name: "voice_list",
     title: "Voices",
     description:
-      "The voices in the Voice tab (RVC models the person added) and whether the voice engine is downloaded. Each voice has an id for voice_convert, a name, a kind (rvc, instant, trained), its usual pitch in semitones and whether it has an index (without one it sounds less like the original).",
+      "The voices in the Voice tab (RVC models the person added, and instant clones made from a recording) and whether the voice engine is downloaded. Each voice has an id for voice_convert, a name, a kind (rvc, instant, trained), its usual pitch in semitones and whether it has an index (without one an RVC voice sounds less like the original). An instant voice runs on Seed-VC, a separate download (instantEngine says whether it is there; the person downloads it in the Voice tab), and has no pitch shift.",
     inputSchema: obj({}),
     read: true,
     async run() {
       const E = await voice();
       const i = await E.info();
       const vs = i.installed ? await E.refresh() : [];
+      const seed = i.installed ? await E.seedInfo().catch(() => null) : null;
       return {
+        instantEngine: { installed: !!seed?.installed, installing: !!seed?.installing, source: seed?.source, license: seed?.license },
         engine: { installed: i.installed, installing: i.installing, folder: i.root, gpu: i.health?.cuda ? (i.health.gpu ?? i.gpu) : i.installed ? "none (processor)" : i.gpu || "none" },
         voices: vs.map((v) => ({ id: v.id, name: v.name, kind: v.kind, pitch: v.pitch, index: v.index })),
       };

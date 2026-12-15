@@ -8,6 +8,7 @@ import { getLang, t, type I18nKey } from "../i18n";
 import { dialog, h, icon, toast } from "../ui";
 import * as E from "./engine";
 import { buildFile, fileBusy, isMedia, setInput } from "./file";
+import { cloneDrop, cloneOpen } from "./clone";
 import { addFromPaths, buildLibrary } from "./library";
 import { buildLive, refresh as refreshLive } from "./live";
 
@@ -16,6 +17,7 @@ const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p
 let root: HTMLElement | null = null;
 let shown = false;
 let info: E.Info | null = null;
+let seed: E.SeedInfo | null = null;
 let setupEl: HTMLElement;
 let mainEl: HTMLElement;
 let setEl: HTMLDetailsElement;
@@ -41,6 +43,7 @@ export function buildVoice(): HTMLElement {
   root = h("section", { class: "vc", hidden: true, "aria-label": tt("ws.voice") }, h("div", { class: "vc-body" }, setupEl, mainEl, setEl));
   void onEvent<E.InstallProgress>("voice-install", (p) => ((progress = p), (installing = true), renderSetup()));
   void onEvent<E.InstallEnd>("voice-install-end", (e) => void installEnd(e));
+  void onEvent<E.InstallEnd>("voice-seed-install-end", () => void refreshInfo());
   return root;
 }
 
@@ -59,6 +62,7 @@ async function refreshInfo() {
   try {
     info = await E.info();
     installing = info.installing;
+    seed = info.installed ? await E.seedInfo().catch(() => null) : null;
   } catch (e) {
     toast(E.errMsg(e), "error");
   }
@@ -79,6 +83,8 @@ export function voiceDrop(paths: string[]) {
   if (!ready()) return void toast(tt("vc.err.noEngine"), "error");
   const models = paths.filter((p) => E.MODEL_EXT.includes(E.extOf(p)));
   const media = paths.filter(isMedia);
+  // with the clone dialog open, a recording is for the clone
+  if (cloneOpen() && media.length) return void cloneDrop(media);
   if (models.length) void addFromPaths(models);
   else if (media.length) {
     if (fileBusy()) return void toast(tt("vc.file.busy"));
@@ -183,6 +189,8 @@ function renderSettings() {
         h("span", {}, i.installed ? size(i.engineBytes) : tt("vc.set.none")),
         h("span", { class: "vc-l" }, tt("vc.set.voices")),
         h("span", {}, size(i.voicesBytes)),
+        h("span", { class: "vc-l", title: seed ? `${seed.source} · ${seed.license}` : "" }, tt("vc.set.seed")),
+        h("span", { class: "vc-row" }, h("span", {}, seed?.installed ? size(seed.bytes) : tt("vc.set.none")), seed?.installed ? h("button", { class: "btn btn-sm vc-danger", onclick: () => removeSeed() }, tt("vc.set.remove")) : null),
         h("span", { class: "vc-l" }, tt("vc.set.device")),
         h("span", {}, h0?.cuda ? `${h0.gpu ?? i.gpu}${h0.arch ? ` (${h0.arch})` : ""}` : i.installed ? tt("vc.set.cpu") : i.gpu || tt("vc.set.cpu")),
       ),
@@ -227,6 +235,28 @@ function removeEngine() {
           dl.close();
           try {
             await E.removeEngine();
+          } catch (e) {
+            toast(E.errMsg(e), "error");
+          }
+          await refreshInfo();
+        },
+      },
+      tt("vc.set.remove"),
+    ),
+  ]);
+}
+
+function removeSeed() {
+  const dl = dialog(tt("vc.set.seedRemoveT"), h("p", { class: "vc-p" }, tt("vc.set.seedRemoveD", { size: seed ? size(seed.bytes) : "" })), [
+    h("button", { class: "btn", onclick: () => dl.close() }, tt("vc.cancel")),
+    h(
+      "button",
+      {
+        class: "btn vc-danger",
+        onclick: async () => {
+          dl.close();
+          try {
+            await E.seedRemove();
           } catch (e) {
             toast(E.errMsg(e), "error");
           }

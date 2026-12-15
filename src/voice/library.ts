@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { api, fileUrl, onEvent } from "../backend";
 import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, showMenu, toast, type MenuItem } from "../ui";
+import { cloneDialog } from "./clone";
 import * as E from "./engine";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -51,7 +52,7 @@ function card(v: E.Voice): HTMLElement {
     { class: "vc-voice", role: "listitem", title: v.name, oncontextmenu: (e: MouseEvent) => (e.preventDefault(), menu(v, e)) },
     pic,
     h("div", { class: "vc-vname" }, v.name),
-    h("div", { class: "vc-vrow" }, h("span", { class: "vc-kind" }, kindText(v.kind)), v.index ? null : h("span", { class: "vc-kind vc-warn", title: tt("vc.noIndexT") }, tt("vc.noIndex")), h("span", { class: "grow" }), play, more),
+    h("div", { class: "vc-vrow" }, h("span", { class: "vc-kind" }, kindText(v.kind)), v.index || v.kind === "instant" ? null : h("span", { class: "vc-kind vc-warn", title: tt("vc.noIndexT") }, tt("vc.noIndex")), h("span", { class: "grow" }), play, more),
   );
 }
 
@@ -147,9 +148,11 @@ export function addDialog() {
   const go = h("button", { class: "btn primary" }, icon("download", 14), h("span", {}, tt("vc.add.byLink"))) as HTMLButtonElement;
   const files = h("button", { class: "btn" }, icon("open", 14), h("span", {}, tt("vc.add.fromFile"))) as HTMLButtonElement;
   const folder = h("button", { class: "btn" }, icon("folder", 14), h("span", {}, tt("vc.add.fromFolder"))) as HTMLButtonElement;
+  // the third way: a voice from a recording of someone speaking (its own dialog)
+  const clone = h("button", { class: "btn", onclick: () => (dl.close(), cloneDialog()) }, icon("voice", 14), h("span", {}, tt("vc.add.cloneGo"))) as HTMLButtonElement;
   const setBusy = (b: boolean, text = "") => {
     working = b;
-    go.disabled = files.disabled = folder.disabled = b;
+    go.disabled = files.disabled = folder.disabled = clone.disabled = b;
     bar.hidden = !b;
     status.className = "vc-st";
     status.textContent = text;
@@ -208,6 +211,9 @@ export function addDialog() {
     h("label", { class: "vc-l" }, tt("vc.add.or")),
     h("div", { class: "vc-row" }, files, folder),
     h("div", { class: "vc-hint" }, tt("vc.add.fileHint")),
+    h("label", { class: "vc-l" }, tt("vc.add.clone")),
+    h("div", { class: "vc-row" }, clone),
+    h("div", { class: "vc-hint" }, tt("vc.add.cloneHint")),
     h("label", { class: "vc-l" }, tt("vc.add.name")),
     name,
     bar,

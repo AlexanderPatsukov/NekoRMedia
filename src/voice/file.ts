@@ -115,7 +115,11 @@ function fillVoices() {
 
 function sync() {
   if (!el) return;
-  el.pitchV.textContent = opts.pitch > 0 ? `+${opts.pitch}` : String(opts.pitch);
+  // an instant clone speaks at its reference's own pitch: Seed-VC has no semitone shift
+  const instant = E.byId(opts.voice)?.kind === "instant";
+  el.pitch.disabled = instant;
+  el.pitch.title = instant ? tt("vc.instantPitch") : "";
+  el.pitchV.textContent = instant ? "—" : opts.pitch > 0 ? `+${opts.pitch}` : String(opts.pitch);
   el.indexV.textContent = `${Math.round(opts.indexRate * 100)}%`;
   el.where.textContent = opts.folder || tt("vc.file.nextToD");
   el.go.disabled = !!job || !input || !opts.voice;
