@@ -14,6 +14,7 @@ mod grab;
 mod heic;
 mod imageio;
 mod lut;
+mod mcp;
 mod files;
 mod fonts;
 mod media;
@@ -933,6 +934,11 @@ fn page_clear(w: &tauri::WebviewWindow) {
     });
 }
 
+/// `--mcp`: no window; JSON-RPC between stdin/stdout and the running app's MCP server (see mcp.rs)
+pub fn mcp_stdio() -> i32 {
+    mcp::stdio_bridge()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // the copy Windows started elevated to set up the music-to-microphone effect: does only that
@@ -1029,7 +1035,11 @@ pub fn run() {
             grab::grab_set_ytdlp,
             grab::grab_dir_size,
             grab::grab_move_dir,
-            grab::grab_move_stop
+            grab::grab_move_stop,
+            mcp::mcp_start,
+            mcp::mcp_stop,
+            mcp::mcp_info,
+            mcp::mcp_result
         ])
         .build(tauri::generate_context!())
         .expect("error while running NekoVideo")

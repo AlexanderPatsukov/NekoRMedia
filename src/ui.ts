@@ -98,6 +98,7 @@ export function icon(name: IconName, size = 16): SVGElement {
   el.setAttribute("height", String(size));
   el.setAttribute("stroke-width", "1.75");
   el.setAttribute("aria-hidden", "true");
+  el.setAttribute("data-icon", name);
   el.classList.add("ic");
   return el;
 }
@@ -105,12 +106,17 @@ export function icon(name: IconName, size = 16): SVGElement {
 type Attrs = Record<string, any> & { class?: string; style?: string };
 type Child = Node | string | number | null | undefined | false;
 
+/** elements that h() gave a click (or press) handler: what the MCP tools list as controls besides buttons and fields */
+export const pressable = new WeakSet<Element>();
+const PRESS = new Set(["onclick", "onmousedown", "onpointerdown", "ondblclick"]);
 export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Attrs = {}, ...children: (Child | Child[])[]): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v === undefined || v === null || v === false) continue;
-    if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v);
-    else if (k === "class") el.className = v;
+    if (k.startsWith("on") && typeof v === "function") {
+      el.addEventListener(k.slice(2).toLowerCase(), v);
+      if (PRESS.has(k.toLowerCase())) pressable.add(el);
+    } else if (k === "class") el.className = v;
     else if (k === "style") el.setAttribute("style", v);
     else if (k in el && typeof v !== "string") (el as any)[k] = v;
     else el.setAttribute(k, v === true ? "" : String(v));

@@ -1,0 +1,656 @@
+// The MCP tools: what a neural network (Claude Desktop, Claude Code, any MCP client) can do in the app. Two kinds:
+// the general ones work every program the way a person does (the controls on screen, keys, a picture of the window),
+// so nothing is out of reach; the data ones read and write a program's document directly, which is faster and exact.
+import { api, isTauri } from "../backend";
+import { CMD_INFO, type Cmd } from "../keymap";
+import { importPaths } from "../media";
+import { clipEnd, sequenceDuration } from "../model";
+import { S, edit, emit, setTime } from "../store";
+import { mcpHost } from "./host";
+import { click, controlsText, drag, elementOf, labelOf, listControls, pressKeys, screenText, setValue, typeText } from "./ui";
+
+export type Mode = "read" | "ask" | "free";
+export interface Ctx {
+  mode: Mode;
+  /** asks the person in the app; false when they say no or do not answer */
+  ask(what: string): Promise<boolean>;
+}
+type Json = Record<string, unknown>;
+export interface Tool {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: Json;
+  /** changes nothing */
+  read?: boolean;
+  /** can lose work or reach outside the app */
+  destructive?: boolean;
+  /** the program shown before it runs */
+  app?: "video" | "docs" | "sheets" | "slides";
+  run?(a: Json, ctx: Ctx): Promise<unknown> | unknown;
+}
+
+// ------------------------------------------------------------------ schema helpers
+const str = (description: string, extra: Json = {}) => ({ type: "string", description, ...extra });
+const num = (description: string, extra: Json = {}) => ({ type: "number", description, ...extra });
+const int = (description: string, extra: Json = {}) => ({ type: "integer", description, ...extra });
+const bool = (description: string) => ({ type: "boolean", description });
+const obj = (properties: Json, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
+const optStr = (a: Json, k: string) => (typeof a[k] === "string" && a[k] !== "" ? (a[k] as string) : undefined);
+const optNum = (a: Json, k: string) => (typeof a[k] === "number" ? (a[k] as number) : undefined);
+function need<T>(v: T | undefined, what: string): T {
+  if (v === undefined) throw new Error(`${what} is required`);
+  return v;
+}
+
+// ------------------------------------------------------------------ safety
+/** a button whose words say it deletes, quits, throws work away or goes live */
+const RISKY = /удал|delete|remove|очист|clear|стрим|stream|эфир|live|трансл|broadcast|выйти|выход|quit|exit|discard|не сохран|don.t save|overwrite|перезап|replace all|заменить вс|сброс|reset/i;
+const norm = (p: string) => p.replace(/\//g, "\\").toLowerCase();
+/** writing a file that is there already and is not the document's own: the person says yes first */
+async function mayWrite(ctx: Ctx, path: string | undefined, own: string | null) {
+  if (!path || !isTauri() || ctx.mode === "free") return;
+  if (own && norm(own) === norm(path)) return;
+  const [there] = await api.filesExist([path]);
+  if (there && !(await ctx.ask(`Overwrite ${path}?`))) throw new Error("the person said no: the file was not overwritten");
+}
+const withExt = (p: string | undefined, ext: string) => (p === undefined ? undefined : new RegExp(`\\.${ext}$`, "i").test(p) ? p : `${p}.${ext}`);
+const ownPath = (info: { path: string | null }) => info.path;
+
+// ------------------------------------------------------------------ the office programs (loaded when first used)
+const docs = async () => (await import("../office/docs")).docsMcp;
+const sheets = async () => (await import("../office/sheets")).sheetsMcp;
+const slides = async () => (await import("../office/slides")).slidesMcp;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** after a click, a key or a typed word: a frame for the page to answer */
+const settle = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)));
+
+// ------------------------------------------------------------------ the video editor
+const r3 = (v: number) => Math.round(v * 1000) / 1000;
+function project(clipsToo: boolean, limit = 400) {
+  const p = S.project;
+  const clips = clipsToo
+    ? p.clips
+        .slice()
+        .sort((a, b) => a.start - b.start)
+        .slice(0, limit)
+        .map((c) => ({ id: c.id, name: c.name, kind: c.kind, track: c.trackId, start: r3(c.start), end: r3(clipEnd(c)), mediaId: c.mediaId, text: c.text?.content, selected: S.selClips.has(c.id) || undefined }))
+    : undefined;
+  return {
+    name: p.name,
+    unsaved: S.dirty,
+    sequence: p.seq,
+    durationSec: r3(sequenceDuration(p)),
+    playheadSec: r3(S.time),
+    inOut: [p.inPoint, p.outPoint],
+    tracks: p.tracks.map((t) => ({ id: t.id, kind: t.kind, name: t.label || t.name, muted: t.muted || undefined, hidden: t.hidden || undefined, locked: t.locked || undefined })),
+    media: p.media.map((m) => ({ id: m.id, name: m.name, kind: m.kind, path: m.path, durationSec: r3(m.duration), size: m.kind === "audio" ? undefined : `${m.width}x${m.height}` })),
+    markers: p.markers?.map((m) => ({ sec: r3(m.t), name: m.name })),
+    clips,
+    moreClips: clipsToo && p.clips.length > limit ? p.clips.length - limit : undefined,
+  };
+}
+const CMDS = Object.keys(CMD_INFO) as Cmd[];
+const cmdList = CMDS.map((c) => `${c} (${CMD_INFO[c][1]})`).join("; ");
+
+// ------------------------------------------------------------------ the tools
+export const TOOLS: Tool[] = [
+  // ---- the app as a whole
+  {
+    name: "app_state",
+    title: "What is open",
+    description: "The programs in NekoRMedia (video editor, paint, 3D, motion, recording/streaming, vtuber, music, downloads, documents, spreadsheets, presentations), which are open, which one is shown, and which hold unsaved work. Start here.",
+    inputSchema: obj({}),
+    read: true,
+    run: () => ({ ...mcpHost().current(), apps: mcpHost().apps() }),
+  },
+  {
+    name: "open_app",
+    title: "Show a program",
+    description: "Opens a program and brings it to the front. app is one of the ids that app_state lists (video, paint, model3d, motion, capture, vtuber, music, grab, docs, sheets, slides) or home. For the video editor, tab can be edit, effects, audio or thumb.",
+    inputSchema: obj({ app: str("program id, or home"), tab: str("video editor only: edit, effects, audio or thumb") }, ["app"]),
+    async run(a) {
+      mcpHost().show(need(optStr(a, "app"), "app"), optStr(a, "tab"));
+      await settle();
+      return mcpHost().current();
+    },
+  },
+  {
+    name: "screenshot",
+    title: "Picture of the window",
+    description: "A PNG of the app's window as it looks now. Use it to see what the controls in ui_list are, a picture, a timeline or a slide; pass x/y from it to ui_click to press a point on a canvas.",
+    inputSchema: obj({}),
+    read: true,
+  },
+  {
+    name: "ui_list",
+    title: "Controls on screen",
+    description:
+      "Every button, field, list, tab, menu item and canvas on screen now, one per line: #id role \"label\" (state) in place. An open dialog or menu comes first. Use the #id with ui_click, ui_set, ui_type, ui_drag. Ids stay the same while the control is on screen; list again after the screen changes. query keeps only the lines that contain it.",
+    inputSchema: obj({ query: str("words a line must contain, any case"), limit: int("most lines (250)") }),
+    read: true,
+    run: (a) => controlsText(listControls(optStr(a, "query") ?? "", optNum(a, "limit") ?? 250)),
+  },
+  {
+    name: "ui_read",
+    title: "Text on screen",
+    description: "The text the window shows now, or only what one control (#id from ui_list) holds, such as a panel or a dialog.",
+    inputSchema: obj({ id: int("a control from ui_list; none for the whole window"), max: int("most characters (20000)") }),
+    read: true,
+    run: (a) => screenText(optNum(a, "id") !== undefined ? elementOf(a.id as number) : undefined, optNum(a, "max") ?? 20000),
+  },
+  {
+    name: "ui_click",
+    title: "Press a control",
+    description:
+      "Presses a control from ui_list, as a mouse would. On a canvas or a big area, x and y (CSS pixels from its top-left corner, as in the screenshot) say where. right opens its context menu; double for a double click; modifiers like [\"ctrl\",\"shift\"]. Buttons that delete, quit, throw work away or go live ask the person first.",
+    inputSchema: obj({ id: int("the control's #id"), x: num("from its left edge"), y: num("from its top edge"), button: str("left or right", { enum: ["left", "right"] }), double: bool("a double click"), modifiers: { type: "array", items: { type: "string", enum: ["ctrl", "shift", "alt", "meta"] } } }, ["id"]),
+    destructive: true,
+    async run(a, ctx) {
+      const el = elementOf(need(optNum(a, "id"), "id"));
+      const label = labelOf(el);
+      if (ctx.mode !== "free" && RISKY.test(label) && !(await ctx.ask(`Press "${label}"?`))) throw new Error("the person said no: not pressed");
+      click(el, { x: optNum(a, "x"), y: optNum(a, "y"), button: a.button === "right" ? "right" : "left", double: a.double === true, modifiers: Array.isArray(a.modifiers) ? (a.modifiers as string[]) : [] });
+      await settle();
+      return `pressed "${label}"`;
+    },
+  },
+  {
+    name: "ui_set",
+    title: "Set a field",
+    description: "Sets a field, slider, check box, switch or list from ui_list to a value, as if the person typed or picked it (a list takes an option's value or its text; a check box true or false).",
+    inputSchema: obj({ id: int("the control's #id"), value: { type: ["string", "number", "boolean"], description: "the new value" } }, ["id", "value"]),
+    async run(a) {
+      const v = setValue(elementOf(need(optNum(a, "id"), "id")), a.value as string | number | boolean);
+      await settle();
+      return `now ${JSON.stringify(v)}`;
+    },
+  },
+  {
+    name: "ui_type",
+    title: "Type text",
+    description: "Types text where the cursor is, or into the control #id (it is focused first): into a field, a document page, a cell being edited, a slide's text.",
+    inputSchema: obj({ text: str("what to type"), id: int("a control to type into") }, ["text"]),
+    async run(a) {
+      typeText(need(optStr(a, "text"), "text"), optNum(a, "id") !== undefined ? elementOf(a.id as number) : undefined);
+      await settle();
+      return "typed";
+    },
+  },
+  {
+    name: "ui_key",
+    title: "Press keys",
+    description: "Presses a key or a shortcut, like Enter, Escape, Delete, Ctrl+S, Ctrl+Shift+Z, Space, ArrowLeft, F5. It goes to the control #id when given, else to the one with the focus; the app's shortcuts work as they do for a person.",
+    inputSchema: obj({ keys: str("the key or combination, keys joined with +"), id: int("a control to send it to"), times: int("how many times (1)") }, ["keys"]),
+    destructive: true,
+    async run(a, ctx) {
+      const keys = need(optStr(a, "keys"), "keys");
+      if (ctx.mode !== "free" && /^(alt\+f4|ctrl\+q|ctrl\+w)$/i.test(keys.replace(/\s/g, "")) && !(await ctx.ask(`Press ${keys}?`))) throw new Error("the person said no");
+      const el = optNum(a, "id") !== undefined ? elementOf(a.id as number) : undefined;
+      for (let i = 0; i < Math.min(200, Math.max(1, optNum(a, "times") ?? 1)); i++) pressKeys(keys, el);
+      await settle();
+      return "pressed";
+    },
+  },
+  {
+    name: "ui_drag",
+    title: "Drag",
+    description: "Drags with the mouse from a control (at x,y inside it, or its middle) onto another control (to), to a point inside it (to_x,to_y), or by dx,dy pixels: moves clips, keyframes, sliders, shapes on a slide, layers, brush strokes on a canvas.",
+    inputSchema: obj({ id: int("where the drag starts"), x: num("from its left"), y: num("from its top"), to: int("the control it ends on"), to_x: num("inside that control, from its left"), to_y: num("inside that control, from its top"), dx: num("or: how far right"), dy: num("or: how far down"), modifiers: { type: "array", items: { type: "string" } } }, ["id"]),
+    async run(a) {
+      const from = elementOf(need(optNum(a, "id"), "id"));
+      await drag(from, optNum(a, "x"), optNum(a, "y"), { el: optNum(a, "to") !== undefined ? elementOf(a.to as number) : undefined, x: optNum(a, "to_x"), y: optNum(a, "to_y"), dx: optNum(a, "dx"), dy: optNum(a, "dy") }, Array.isArray(a.modifiers) ? (a.modifiers as string[]) : []);
+      await settle();
+      return "dragged";
+    },
+  },
+  {
+    name: "wait",
+    title: "Wait",
+    description: "Waits a while (ms, at most 60000), or until text shows on screen (until), for an export, a download or a render to get somewhere.",
+    inputSchema: obj({ ms: int("how long, or the most to wait for until (10000)"), until: str("text to wait for"), gone: bool("wait for the text to go instead") }),
+    read: true,
+    async run(a) {
+      const ms = Math.min(60000, Math.max(0, optNum(a, "ms") ?? 10000));
+      const until = optStr(a, "until");
+      if (!until) {
+        await sleep(ms);
+        return "waited";
+      }
+      const t0 = Date.now();
+      while (Date.now() - t0 < ms) {
+        if (screenText(undefined, 1e6).toLowerCase().includes(until.toLowerCase()) !== (a.gone === true)) return a.gone ? "gone" : "there";
+        await sleep(250);
+      }
+      return "not yet, after waiting";
+    },
+  },
+  {
+    name: "files_list",
+    title: "Files in a folder",
+    description: "The files in a folder (not its subfolders), with size and time, keeping only names that end with ext when given (like .mp4).",
+    inputSchema: obj({ dir: str("the folder's full path"), ext: str("an ending to keep, like .docx") }, ["dir"]),
+    read: true,
+    run: (a) => api.listFiles(need(optStr(a, "dir"), "dir"), optStr(a, "ext") ?? ""),
+  },
+
+  // ---- the video editor
+  {
+    name: "video_project",
+    title: "The video project",
+    description: "The editing project: sequence size and frame rate, length, playhead, tracks, media in the bin, markers and (clips: true) every clip with its id, track, start and end in seconds.",
+    inputSchema: obj({ clips: bool("list the clips too (true)") }),
+    read: true,
+    app: "video",
+    run: (a) => project(a.clips !== false),
+  },
+  {
+    name: "video_command",
+    title: "Editing command",
+    description: `Runs one of the video editor's commands, as its shortcut does, on the playhead and the selected clips: ${cmdList}. save, open, new, import and export open the app's own dialogs.`,
+    inputSchema: obj({ command: str("the command", { enum: CMDS }) }, ["command"]),
+    app: "video",
+    async run(a, ctx) {
+      const c = need(optStr(a, "command"), "command") as Cmd;
+      if (!CMDS.includes(c)) throw new Error(`commands: ${CMDS.join(", ")}`);
+      if (ctx.mode !== "free" && (c === "new" || c === "open") && S.dirty && !(await ctx.ask(`Run "${CMD_INFO[c][1]}" on a project with unsaved changes?`))) throw new Error("the person said no");
+      mcpHost().commands[c]();
+      await settle();
+      return { playheadSec: r3(S.time), selected: [...S.selClips], unsaved: S.dirty };
+    },
+  },
+  {
+    name: "video_import",
+    title: "Import media",
+    description: "Adds video, audio or picture files (full paths) to the project's bin, and with place: true puts them on the timeline at the playhead, one after another.",
+    inputSchema: obj({ paths: { type: "array", items: { type: "string" }, description: "full paths" }, place: bool("put them on the timeline too") }, ["paths"]),
+    app: "video",
+    async run(a) {
+      const paths = Array.isArray(a.paths) ? (a.paths as string[]) : [];
+      if (!paths.length) throw new Error("paths is required");
+      const items = await importPaths(paths);
+      if (a.place === true && items.length) mcpHost().place(items);
+      return { added: items.map((m) => ({ id: m.id, name: m.name, kind: m.kind, durationSec: r3(m.duration) })), placed: a.place === true };
+    },
+  },
+  {
+    name: "video_place",
+    title: "Put media on the timeline",
+    description: "Puts media already in the bin (ids from video_project) on the timeline, one after another from atSec (or the playhead).",
+    inputSchema: obj({ mediaIds: { type: "array", items: { type: "string" } }, atSec: num("where, in seconds") }, ["mediaIds"]),
+    app: "video",
+    run(a) {
+      const ids = Array.isArray(a.mediaIds) ? (a.mediaIds as string[]) : [];
+      const items = ids.map((id) => S.project.media.find((m) => m.id === id) ?? null);
+      const miss = ids.filter((_, i) => !items[i]);
+      if (miss.length) throw new Error(`not in the bin: ${miss.join(", ")}`);
+      if (optNum(a, "atSec") !== undefined) setTime(Math.max(0, a.atSec as number));
+      mcpHost().place(items as NonNullable<(typeof items)[number]>[]);
+      return { selected: [...S.selClips] };
+    },
+  },
+  {
+    name: "video_edit_clip",
+    title: "Change clips",
+    description: "Moves, trims or retexts clips by id: start (seconds on the timeline), duration (seconds), track (a track id of the same kind), text (a title's words), name. Leave out what stays. One undo step.",
+    inputSchema: obj({ ids: { type: "array", items: { type: "string" } }, start: num("new start, seconds"), shift: num("or: move by seconds"), duration: num("new length, seconds"), track: str("track id"), text: str("a text clip's words"), name: str("its name") }, ["ids"]),
+    app: "video",
+    run(a) {
+      const ids = Array.isArray(a.ids) ? (a.ids as string[]) : [];
+      const clips = ids.map((id) => S.project.clips.find((c) => c.id === id));
+      if (!ids.length || clips.some((c) => !c)) throw new Error(`no clip ${ids.filter((_, i) => !clips[i]).join(", ")}`);
+      const track = optStr(a, "track") ? S.project.tracks.find((t) => t.id === a.track) : undefined;
+      if (optStr(a, "track") && !track) throw new Error(`no track ${String(a.track)}`);
+      edit(() => {
+        for (const c of clips as NonNullable<(typeof clips)[number]>[]) {
+          if (optNum(a, "start") !== undefined) c.start = Math.max(0, a.start as number);
+          if (optNum(a, "shift") !== undefined) c.start = Math.max(0, c.start + (a.shift as number));
+          if (optNum(a, "duration") !== undefined) c.dur = Math.max(1 / S.project.seq.fps, a.duration as number);
+          if (track && (track.kind === "audio") === (c.kind === "audio")) c.trackId = track.id;
+          if (typeof a.text === "string" && c.text) {
+            c.text.content = a.text;
+            c.name = a.text.split("\n")[0].slice(0, 40) || c.name;
+          }
+          if (optStr(a, "name")) c.name = a.name as string;
+        }
+      });
+      emit("selection");
+      return project(true).clips?.filter((c) => ids.includes(c.id));
+    },
+  },
+  {
+    name: "video_add_text",
+    title: "Add a title",
+    description: "Adds a text clip (a title) at atSec or the playhead, with the words given and, if wanted, its length in seconds.",
+    inputSchema: obj({ text: str("the words; new lines are kept"), atSec: num("where"), duration: num("how long, seconds") }, ["text"]),
+    app: "video",
+    async run(a) {
+      if (optNum(a, "atSec") !== undefined) setTime(Math.max(0, a.atSec as number));
+      document.dispatchEvent(new Event("nv:addText"));
+      const id = [...S.selClips][0];
+      const c = S.project.clips.find((x) => x.id === id && x.kind === "text");
+      if (!c) throw new Error("the title was not added");
+      edit(() => {
+        c.text!.content = String(a.text ?? "");
+        c.name = c.text!.content.split("\n")[0].slice(0, 40) || c.name;
+        if (optNum(a, "duration") !== undefined) c.dur = Math.max(0.1, a.duration as number);
+      });
+      (document.activeElement as HTMLElement | null)?.blur();
+      return { id: c.id, start: r3(c.start), end: r3(clipEnd(c)), track: c.trackId };
+    },
+  },
+  {
+    name: "video_set",
+    title: "Playhead and selection",
+    description: "Moves the playhead (sec), selects clips (select: ids; an empty list selects none) and sets the in and out points (in, out in seconds; null clears).",
+    inputSchema: obj({ sec: num("playhead, seconds"), select: { type: "array", items: { type: "string" } }, in: { type: ["number", "null"] }, out: { type: ["number", "null"] } }),
+    app: "video",
+    run(a) {
+      if (optNum(a, "sec") !== undefined) setTime(Math.max(0, a.sec as number));
+      if (Array.isArray(a.select)) {
+        S.selClips = new Set((a.select as string[]).filter((id) => S.project.clips.some((c) => c.id === id)));
+        emit("selection");
+      }
+      if ("in" in a || "out" in a)
+        edit(() => {
+          if ("in" in a) S.project.inPoint = typeof a.in === "number" ? a.in : null;
+          if ("out" in a) S.project.outPoint = typeof a.out === "number" ? a.out : null;
+        });
+      return { playheadSec: r3(S.time), selected: [...S.selClips], inOut: [S.project.inPoint, S.project.outPoint] };
+    },
+  },
+
+  // ---- documents
+  {
+    name: "docs_get",
+    title: "The document",
+    description: "The open document: file, page size and margins, font, word and page count, templates and saved presets, and its text (or its HTML with html: true, which keeps headings, lists, tables and styles).",
+    inputSchema: obj({ html: bool("give HTML instead of plain text"), textToo: bool("include the text (true)") }),
+    read: true,
+    app: "docs",
+    async run(a) {
+      const d = await docs();
+      return { ...d.info(), [a.html === true ? "html" : "text"]: a.textToo === false ? undefined : d.text(a.html === true) };
+    },
+  },
+  {
+    name: "docs_write",
+    title: "Write in the document",
+    description: "Puts text or HTML in the document: replace (the whole document), append (at the end) or caret (where the cursor is). HTML may use h1-h3, p, b, i, u, ul/ol/li, table, br and inline styles. One undo step.",
+    inputSchema: obj({ content: str("text or HTML"), html: bool("content is HTML"), where: str("replace, append or caret", { enum: ["replace", "append", "caret"] }) }, ["content"]),
+    app: "docs",
+    async run(a, ctx) {
+      const where = (optStr(a, "where") ?? "append") as "replace" | "append" | "caret";
+      const d = await docs();
+      if (where === "replace" && ctx.mode !== "free" && d.info().words > 0 && !(await ctx.ask("Replace the whole text of the open document?"))) throw new Error("the person said no");
+      d.put(String(a.content ?? ""), a.html === true, where);
+      return d.info();
+    },
+  },
+  {
+    name: "docs_replace",
+    title: "Find and replace",
+    description: "Replaces every match of find with by in the document; returns how many.",
+    inputSchema: obj({ find: str("text to find"), by: str("what to put instead"), caseSensitive: bool("match case") }, ["find", "by"]),
+    app: "docs",
+    async run(a) {
+      return { replaced: (await docs()).replace(need(optStr(a, "find"), "find"), String(a.by ?? ""), a.caseSensitive === true) };
+    },
+  },
+  {
+    name: "docs_file",
+    title: "Document file",
+    description: "new (template optional: one docs_get lists), open (path: .docx, .doc, .rtf, .odt, .txt, .html), save (to its file, or to path as .docx), pdf (to path). Unsaved work makes the app ask the person before new or open.",
+    inputSchema: obj({ action: str("new, open, save or pdf", { enum: ["new", "open", "save", "pdf"] }), path: str("full path"), template: str("for new") }, ["action"]),
+    destructive: true,
+    app: "docs",
+    async run(a, ctx) {
+      const d = await docs();
+      const path = optStr(a, "path");
+      switch (a.action) {
+        case "new":
+          await d.newDoc(optStr(a, "template"));
+          break;
+        case "open":
+          if (!(await d.open(need(path, "path")))) throw new Error("not opened: the person kept the current document");
+          break;
+        case "save": {
+          const p = withExt(path, "docx");
+          await mayWrite(ctx, p, ownPath(d.info()));
+          if (!(await d.save(p))) throw new Error(path ? "not saved" : "the document has no file yet: give a path");
+          break;
+        }
+        case "pdf": {
+          const p = withExt(need(path, "path"), "pdf")!;
+          await mayWrite(ctx, p, null);
+          if (!(await d.pdf(p))) throw new Error("not saved");
+          return { saved: p };
+        }
+        default:
+          throw new Error("action: new, open, save or pdf");
+      }
+      return d.info();
+    },
+  },
+  {
+    name: "docs_preset",
+    title: "Document presets",
+    description: "The person's saved looks (page, margins, font, spacing, page numbers): list, apply one by name to the open document, or save the open document's look as a new preset (forNew: new documents start with it).",
+    inputSchema: obj({ action: str("list, apply or save", { enum: ["list", "apply", "save"] }), name: str("the preset"), forNew: bool("save: use it for new documents") }, ["action"]),
+    app: "docs",
+    async run(a) {
+      const d = await docs();
+      if (a.action === "apply") d.applyPreset(need(optStr(a, "name"), "name"));
+      else if (a.action === "save") d.savePreset(need(optStr(a, "name"), "name"), a.forNew === true);
+      return d.presets();
+    },
+  },
+
+  // ---- spreadsheets
+  {
+    name: "sheets_get",
+    title: "Spreadsheet cells",
+    description: "The open workbook: its sheets and used ranges, the selection and templates; with range (like A1:D20; none for the used range of the sheet) the cells there: what each shows, its value and its formula.",
+    inputSchema: obj({ range: str("A1-style range"), sheet: str("sheet name (the shown one)"), cells: bool("read cells (true)") }),
+    read: true,
+    app: "sheets",
+    async run(a) {
+      const s = await sheets();
+      return { ...s.info(), ...(a.cells === false ? {} : { cells: s.read(optStr(a, "range"), optStr(a, "sheet")) }) };
+    },
+  },
+  {
+    name: "sheets_set",
+    title: "Write cells",
+    description: "Writes rows of values from a top-left cell (at, like B2): numbers, true/false, null to empty a cell, or text; text that starts with = is a formula (=SUM(A1:A9), English or the app's own function names, ; or , between arguments). Text like 12.5, 15% or a date is read as the person typing it would be. One undo step.",
+    inputSchema: obj({ at: str("top-left cell"), values: { type: "array", items: { type: "array", items: {} }, description: "rows, e.g. [[\"Name\",\"Sum\"],[\"Rent\",1200]]" }, sheet: str("sheet name") }, ["at", "values"]),
+    app: "sheets",
+    async run(a) {
+      return (await sheets()).write(need(optStr(a, "at"), "at"), a.values as unknown[][], optStr(a, "sheet"));
+    },
+  },
+  {
+    name: "sheets_sheet",
+    title: "Sheets and selection",
+    description: "select (range, on sheet), show (sheet), add (name), rename (sheet to name). To delete a sheet, use the app's own controls.",
+    inputSchema: obj({ action: str("select, show, add or rename", { enum: ["select", "show", "add", "rename"] }), sheet: str("the sheet"), name: str("new name"), range: str("for select") }, ["action"]),
+    app: "sheets",
+    async run(a) {
+      const s = await sheets();
+      if (a.action === "select") s.select(need(optStr(a, "range"), "range"), optStr(a, "sheet"));
+      else if (a.action === "show") s.switchSheet(need(optStr(a, "sheet"), "sheet"));
+      else if (a.action === "add") s.addSheet(optStr(a, "name"));
+      else if (a.action === "rename") s.renameSheet(need(optStr(a, "sheet"), "sheet"), need(optStr(a, "name"), "name"));
+      else throw new Error("action: select, show, add or rename");
+      return s.info();
+    },
+  },
+  {
+    name: "sheets_file",
+    title: "Workbook file",
+    description: "new (template optional, from sheets_get), open (path: .xlsx, .xls, .ods, .csv), save (to its file, or to path: .xlsx, or .csv for the shown sheet), pdf (to path).",
+    inputSchema: obj({ action: str("new, open, save or pdf", { enum: ["new", "open", "save", "pdf"] }), path: str("full path"), template: str("for new") }, ["action"]),
+    destructive: true,
+    app: "sheets",
+    async run(a, ctx) {
+      const s = await sheets();
+      const path = optStr(a, "path");
+      switch (a.action) {
+        case "new":
+          await s.newBook(optStr(a, "template"));
+          break;
+        case "open":
+          if (!(await s.open(need(path, "path")))) throw new Error("not opened: the person kept the current workbook");
+          break;
+        case "save": {
+          const p = path && /\.csv$/i.test(path) ? path : withExt(path, "xlsx");
+          await mayWrite(ctx, p, ownPath(s.info()));
+          if (!(await s.save(p))) throw new Error(path ? "not saved" : "the workbook has no file yet: give a path");
+          break;
+        }
+        case "pdf": {
+          const p = withExt(need(path, "path"), "pdf")!;
+          await mayWrite(ctx, p, null);
+          if (!(await s.pdf(p))) throw new Error("not saved");
+          return { saved: p };
+        }
+        default:
+          throw new Error("action: new, open, save or pdf");
+      }
+      return s.info();
+    },
+  },
+
+  // ---- presentations
+  {
+    name: "slides_get",
+    title: "The presentation",
+    description: "The open presentation: slides with titles, layouts and designs; with slide (a number from 1) that slide's shapes (id, placeholder, kind, position and size in points, text), notes and transition.",
+    inputSchema: obj({ slide: int("a slide, from 1") }),
+    read: true,
+    app: "slides",
+    async run(a) {
+      const s = await slides();
+      return { ...s.info(), ...(optNum(a, "slide") !== undefined ? { slide: s.slide(a.slide as number) } : {}) };
+    },
+  },
+  {
+    name: "slides_text",
+    title: "Text on a slide",
+    description: "Sets the text of a shape (by its id from slides_get, or a placeholder like title, ctrTitle, body, subTitle), a line per paragraph, keeping its look; or with shape left out, adds a text box (x, y, w, h in points, size in pt).",
+    inputSchema: obj({ slide: int("from 1; the shown one when left out"), shape: { type: ["integer", "string"], description: "shape id or placeholder" }, text: str("the text, new lines make paragraphs"), x: num("new box"), y: num("new box"), w: num("new box"), h: num("new box"), size: num("new box: font size") }, ["text"]),
+    app: "slides",
+    async run(a) {
+      const s = await slides();
+      const text = String(a.text ?? "");
+      if (a.shape === undefined || a.shape === null || a.shape === "") return { added: s.addText(optNum(a, "slide"), text, { x: optNum(a, "x"), y: optNum(a, "y"), w: optNum(a, "w"), h: optNum(a, "h"), size: optNum(a, "size") }) };
+      s.setText(optNum(a, "slide"), a.shape as number | string, text);
+      return "done";
+    },
+  },
+  {
+    name: "slides_shape",
+    title: "Move or remove a shape",
+    description: "Moves or resizes a shape (x, y, w, h in points) or removes it (remove: true).",
+    inputSchema: obj({ slide: int("from 1"), shape: { type: ["integer", "string"] }, x: num(""), y: num(""), w: num(""), h: num(""), remove: bool("remove it") }, ["shape"]),
+    app: "slides",
+    async run(a) {
+      const s = await slides();
+      if (a.remove === true) s.removeShape(optNum(a, "slide"), a.shape as number | string);
+      else s.moveShape(optNum(a, "slide"), a.shape as number | string, { x: optNum(a, "x"), y: optNum(a, "y"), w: optNum(a, "w"), h: optNum(a, "h") });
+      return "done";
+    },
+  },
+  {
+    name: "slides_slide",
+    title: "Slides",
+    description: "add (after slide, with a layout name from slides_get), duplicate, remove, move (slide to position to), hide or show (hidden), go (show it), notes (the speaker's notes), transition (fade, push, wipe, cover, split, zoom or none; slide \"all\" for every slide).",
+    inputSchema: obj({ action: str("what to do", { enum: ["add", "duplicate", "remove", "move", "hide", "go", "notes", "transition"] }), slide: { type: ["integer", "string"], description: "from 1 (or all, for transition)" }, to: int("move: new position"), layout: str("add: layout name"), hidden: bool("hide: true or false"), notes: str("notes: the text"), transition: str("transition: the kind, or none") }, ["action"]),
+    app: "slides",
+    async run(a, ctx) {
+      const s = await slides();
+      const n = typeof a.slide === "number" ? a.slide : undefined;
+      switch (a.action) {
+        case "add":
+          return { slide: s.addSlide(n, optStr(a, "layout")) };
+        case "duplicate":
+          return { slide: s.duplicate(n) };
+        case "remove":
+          if (ctx.mode !== "free" && !(await ctx.ask(`Remove slide ${n ?? s.info().current}?`))) throw new Error("the person said no");
+          s.remove(n);
+          break;
+        case "move":
+          s.move(need(n, "slide"), need(optNum(a, "to"), "to"));
+          break;
+        case "hide":
+          s.hide(n, a.hidden !== false);
+          break;
+        case "go":
+          s.go(need(n, "slide"));
+          break;
+        case "notes":
+          s.setNotes(n, String(a.notes ?? ""));
+          break;
+        case "transition": {
+          const t = optStr(a, "transition");
+          s.setTransition(a.slide === "all" ? "all" : n, !t || t === "none" ? null : (t as never));
+          break;
+        }
+        default:
+          throw new Error("unknown action");
+      }
+      return s.info();
+    },
+  },
+  {
+    name: "slides_file",
+    title: "Presentation file",
+    description: "new (design: a number from the designs slides_get lists), open (path: .pptx, .ppsx, .potx), save (to its file, or to path as .pptx), pdf (to path).",
+    inputSchema: obj({ action: str("new, open, save or pdf", { enum: ["new", "open", "save", "pdf"] }), path: str("full path"), design: int("for new") }, ["action"]),
+    destructive: true,
+    app: "slides",
+    async run(a, ctx) {
+      const s = await slides();
+      const path = optStr(a, "path");
+      switch (a.action) {
+        case "new":
+          await s.newDeck(optNum(a, "design") ?? 0);
+          break;
+        case "open":
+          if (!(await s.open(need(path, "path")))) throw new Error("not opened: the person kept the current presentation");
+          break;
+        case "save": {
+          const p = withExt(path, "pptx");
+          await mayWrite(ctx, p, ownPath(s.info()));
+          if (!(await s.save(p))) throw new Error(path ? "not saved" : "the presentation has no file yet: give a path");
+          break;
+        }
+        case "pdf": {
+          const p = withExt(need(path, "path"), "pdf")!;
+          await mayWrite(ctx, p, null);
+          if (!(await s.pdf(p))) throw new Error("not saved");
+          return { saved: p };
+        }
+        default:
+          throw new Error("action: new, open, save or pdf");
+      }
+      return s.info();
+    },
+  },
+];
+
+/** what the server tells the client the app is and how to work it */
+export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, and office programs for documents, spreadsheets and presentations.
+Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly. Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
+The person is working in the app too: keep to what they asked. Some steps (overwriting a file, deleting, quitting, going live) ask them in the app first; if they say no, do not try another way.`;
+
+/** the list the server hands to clients */
+export function toolList(mode: Mode) {
+  return TOOLS.filter((t) => mode !== "read" || t.read).map((t) => ({
+    name: t.name,
+    title: t.title,
+    description: t.description,
+    inputSchema: t.inputSchema,
+    annotations: { title: t.title, readOnlyHint: !!t.read, destructiveHint: !t.read && !!t.destructive, openWorldHint: false },
+  }));
+}

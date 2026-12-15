@@ -2831,3 +2831,125 @@ export function sheetsDirty() {
 }
 void E;
 export const sheetsConfirmClose = () => confirmClose();
+
+// ------------------------------------------------------------------ for a neural network (src/mcp)
+const toPathX = (path: string, ext: string) => (new RegExp(`\\.${ext}$`, "i").test(path) ? path : `${path}.${ext}`);
+function sheetOf(name?: string): number {
+  if (name === undefined || name === "") return book.active;
+  const i = book.sheetIndex(name);
+  if (i < 0) throw new Error(`no sheet "${name}"; there are ${JSON.stringify(book.sheets.map((x) => x.name))}`);
+  return i;
+}
+function rangeOf(a1: string | undefined, si: number) {
+  if (!a1) {
+    const e = book.extent(si);
+    return { r0: 0, c0: 0, r1: Math.max(0, e.rows - 1), c1: Math.max(0, e.cols - 1) };
+  }
+  const [a, b] = a1.split(":");
+  const p = parseCell(a), q = b ? parseCell(b) : p;
+  if (!p || !q) throw new Error(`not a cell or range: ${a1} (like B2 or A1:D20)`);
+  return { r0: Math.min(p.r, q.r), c0: Math.min(p.c, q.c), r1: Math.max(p.r, q.r), c1: Math.max(p.c, q.c) };
+}
+/** what the MCP tools do in Spreadsheets; the program is built and shown before any of it is called */
+export const sheetsMcp = {
+  info: () => ({
+    file: fileName || null,
+    path: filePath,
+    unsaved: book.dirty,
+    sheets: book.sheets.map((x, i) => ({ name: x.name, active: i === book.active, hidden: !!x.hidden, used: (() => { const e = book.extent(i); return e.rows ? `A1:${cellName(e.rows - 1, e.cols - 1)}` : null; })(), charts: x.charts?.length ?? 0 })),
+    selection: (() => { const r = range(); return r.r0 === r.r1 && r.c0 === r.c1 ? cellName(r.r0, r.c0) : `${cellName(r.r0, r.c0)}:${cellName(r.r1, r.c1)}`; })(),
+    templates: SHEET_TEMPLATES.map((t) => t.key.replace("sh.tpl.", "")),
+  }),
+  /** rows of cells: what each shows, and its formula where it has one; at most 2000 cells */
+  read(a1?: string, sheetName?: string) {
+    if (editing) commitEdit(null);
+    const si = sheetOf(sheetName);
+    const { r0, c0, r1, c1 } = rangeOf(a1, si);
+    if ((r1 - r0 + 1) * (c1 - c0 + 1) > 2000) throw new Error("more than 2000 cells: read a smaller range");
+    const rowsOut: { row: number; cells: Record<string, { shows: string; value: unknown; formula?: string }> }[] = [];
+    for (let r = r0; r <= r1; r++) {
+      const cells: Record<string, { shows: string; value: unknown; formula?: string }> = {};
+      for (let c = c0; c <= c1; c++) {
+        const cell = book.sheets[si].cells.get(key(r, c));
+        if (!cell) continue;
+        const d = display(si, r, c);
+        const v = d.v instanceof FErr ? d.v.code : d.v;
+        cells[cellName(r, c)] = cell.f !== undefined ? { shows: d.text, value: v, formula: "=" + cell.f } : { shows: d.text, value: v };
+      }
+      if (Object.keys(cells).length) rowsOut.push({ row: r + 1, cells });
+    }
+    return { sheet: book.sheets[si].name, range: `${cellName(r0, c0)}:${cellName(r1, c1)}`, rows: rowsOut };
+  },
+  /** values from a top-left cell: rows of numbers, true/false, null (empty) or text; text that starts with = is a formula */
+  write(at: string, values: unknown[][], sheetName?: string) {
+    if (editing) commitEdit(null);
+    const si = sheetOf(sheetName);
+    const p = parseCell(at);
+    if (!p) throw new Error(`not a cell: ${at}`);
+    if (!Array.isArray(values) || !values.every(Array.isArray)) throw new Error("values must be rows: [[1, 2], [3, 4]]");
+    let n = 0;
+    apply(() => {
+      values.forEach((row, dr) =>
+        row.forEach((v, dc) => {
+          const r = p.r + dr, c = p.c + dc;
+          const old = book.sheets[si].cells.get(key(r, c));
+          let cell: Cell | null;
+          if (v === null || v === undefined || v === "") cell = old?.st ? { v: null, st: old.st } : null;
+          else if (typeof v === "number" || typeof v === "boolean") cell = { v, st: old?.st };
+          else cell = parseInput(String(v), old);
+          book.setCell(si, r, c, cell);
+          n++;
+        }),
+      );
+    });
+    return { sheet: book.sheets[si].name, cells: n, range: `${cellName(p.r, p.c)}:${cellName(p.r + values.length - 1, p.c + Math.max(1, ...values.map((r) => r.length)) - 1)}` };
+  },
+  select(a1: string, sheetName?: string) {
+    const si = sheetOf(sheetName);
+    if (si !== book.active) switchSheet(si);
+    const { r0, c0, r1, c1 } = rangeOf(a1, si);
+    select(r0, c0);
+    if (r1 !== r0 || c1 !== c0) select(r1, c1, true);
+  },
+  addSheet(name?: string) {
+    addSheet();
+    if (name) apply(() => book.renameSheet(book.active, name));
+    buildTabs();
+    return book.sheets[book.active].name;
+  },
+  renameSheet(from: string, to: string) {
+    const i = sheetOf(from);
+    if (book.sheetIndex(to) >= 0) throw new Error(`there is a sheet "${to}" already`);
+    apply(() => book.renameSheet(i, to));
+    buildTabs();
+  },
+  switchSheet: (name: string) => switchSheet(sheetOf(name)),
+  newBook: (template?: string) => {
+    const t = template ? SHEET_TEMPLATES.find((x) => x.key === `sh.tpl.${template}`) : undefined;
+    if (template && !t) throw new Error(`no template "${template}"`);
+    return newBook(t?.make);
+  },
+  async open(path: string): Promise<boolean> {
+    if (!(await confirmClose())) return false;
+    await load(await readPath(path));
+    return true;
+  },
+  async save(path?: string): Promise<boolean> {
+    if (editing) commitEdit(null);
+    if (path && /\.csv$/i.test(path)) {
+      await saveBytes(new TextEncoder().encode(writeCsv(book, book.active, getLang() === "en" ? "," : ";", loc().dec)), path, [], path);
+      return true;
+    }
+    if (path) {
+      filePath = toPathX(path, "xlsx");
+      fileName = filePath.split(/[\\/]/).pop()!;
+    }
+    return filePath ? saveFile() : false;
+  },
+  async pdf(path: string): Promise<boolean> {
+    const html = printout();
+    if (!html) throw new Error("the sheet is empty");
+    const p = await savePdf(html, "", 595.3, 841.9, toPathX(path, "pdf"));
+    return p !== null;
+  },
+};

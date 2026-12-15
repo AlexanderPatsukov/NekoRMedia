@@ -54,12 +54,12 @@ export const baseName = (name: string) => name.replace(/\.[^.\\/]+$/, "");
 
 /** The printout saved as a PDF file (the app: WebView2 prints it; a browser: its print dialog, where "Save as PDF"
  *  is one of the printers). `w`, `h`: the paper in points. Where it went, "" for the browser, null if cancelled. */
-export async function savePdf(html: string, name: string, w: number, h: number): Promise<string | null> {
+export async function savePdf(html: string, name: string, w: number, h: number, path?: string): Promise<string | null> {
   if (!isTauri()) {
     printHtml(html);
     return "";
   }
-  const p = await save({ defaultPath: name, filters: [{ name: "PDF", extensions: ["pdf"] }] });
+  const p = path ?? (await save({ defaultPath: name, filters: [{ name: "PDF", extensions: ["pdf"] }] }));
   if (!p) return null;
   await invoke("save_pdf", { html, path: p, width: w / 72, height: h / 72 });
   return p;

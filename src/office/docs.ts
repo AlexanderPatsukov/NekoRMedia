@@ -1792,3 +1792,92 @@ export async function docsDrop(paths: string[]) {
 }
 void A4;
 export const docsConfirmClose = () => confirmClose();
+
+// ------------------------------------------------------------------ for a neural network (src/mcp)
+const toPath = (path: string, ext: string) => (new RegExp(`\\.${ext}$`, "i").test(path) ? path : `${path}.${ext}`);
+/** what the MCP tools do in Documents; the program is built and shown before any of it is called */
+export const docsMcp = {
+  info: () => ({
+    file: fileName || null,
+    path: filePath,
+    unsaved: dirty,
+    pages: sheetsEl?.childElementCount ?? 0,
+    words: (pageEl?.innerText.match(/\S+/g) ?? []).length,
+    font: doc.font,
+    size: doc.size,
+    paperMm: [r1(toMm(doc.page.w)), r1(toMm(doc.page.h))],
+    marginsMm: { top: r1(toMm(doc.page.top)), right: r1(toMm(doc.page.right)), bottom: r1(toMm(doc.page.bottom)), left: r1(toMm(doc.page.left)) },
+    landscape: doc.page.landscape,
+    pageNumbers: doc.pageNumbers,
+    templates: DOC_TEMPLATES.map((t) => t.key.replace("dx.tpl.", "")),
+    presets: loadPresets().map((p) => p.name),
+  }),
+  text: (html: boolean) => (html ? pageEl.innerHTML : pageEl.innerText),
+  /** puts text or HTML in: in place of everything, at the end, or where the caret is */
+  put(content: string, isHtml: boolean, where: "replace" | "append" | "caret") {
+    const html = isHtml ? content : textToHtml(content);
+    if (where === "replace") setHtml(html);
+    else if (where === "append") {
+      // the empty paragraph a new document starts with gives way
+      const last = pageEl.lastElementChild;
+      if (pageEl.childElementCount === 1 && last && !(last.textContent ?? "").trim() && !last.querySelector("img, table")) last.remove();
+      pageEl.insertAdjacentHTML("beforeend", html);
+      setHtml(pageEl.innerHTML);
+    } else {
+      pageEl.focus();
+      restoreRange();
+      document.execCommand("insertHTML", false, html);
+    }
+    changed();
+  },
+  /** every match in the text, in place; gives how many */
+  replace(find: string, by: string, caseSensitive: boolean): number {
+    if (!find) return 0;
+    const re = new RegExp(find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), caseSensitive ? "g" : "gi");
+    let n = 0;
+    const w = document.createTreeWalker(pageEl, NodeFilter.SHOW_TEXT);
+    for (let t = w.nextNode(); t; t = w.nextNode()) {
+      const v = t.textContent ?? "";
+      const m = v.match(re);
+      if (m) {
+        n += m.length;
+        t.textContent = v.replace(re, () => by);
+      }
+    }
+    if (n) changed();
+    return n;
+  },
+  newDoc: (template?: string) => {
+    const t = template ? DOC_TEMPLATES.find((x) => x.key === `dx.tpl.${template}`) : undefined;
+    if (template && !t) throw new Error(`no template "${template}"`);
+    return newDoc(t && t.key !== "dx.tpl.blank" ? t.html() : undefined);
+  },
+  async open(path: string): Promise<boolean> {
+    if (!(await confirmClose())) return false;
+    await load(await readPath(path));
+    return true;
+  },
+  /** to its own file, or to the path given (which it then is) */
+  async save(path?: string): Promise<boolean> {
+    if (path) {
+      filePath = toPath(path, "docx");
+      fileName = filePath.split(/[\\/]/).pop()!;
+    }
+    return filePath ? saveFile() : false;
+  },
+  pdf: async (path: string) => (await savePdf(printout(), "", doc.page.w, doc.page.h, toPath(path, "pdf"))) !== null,
+  presets: () => loadPresets().map((p) => ({ ...p, summary: presetHint(p) })),
+  applyPreset(name: string) {
+    const p = loadPresets().find((x) => x.name.toLowerCase() === name.toLowerCase());
+    if (!p) throw new Error(`no preset "${name}"`);
+    applyPreset(p);
+  },
+  savePreset(name: string, forNew: boolean) {
+    const p = cleanPreset({ ...presetFromDoc(name), def: forNew || undefined });
+    if (!p) throw new Error("a preset needs a name");
+    const list = loadPresets().filter((x) => x.name.toLowerCase() !== p.name.toLowerCase());
+    if (p.def) list.forEach((x) => delete x.def);
+    storePresets([...list, p]);
+    return p;
+  },
+};
