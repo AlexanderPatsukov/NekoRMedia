@@ -6,8 +6,8 @@ its models), and this script, the app's own, imports it in this separate process
 
 The app starts it with that venv's python, the working folder set to Seed-VC's code, NV_SEED_CKPT naming the models'
 folder, and --port/--token. It speaks the protocol of nv_voice.py: JSON on POST /<command> on 127.0.0.1 only, and
-live_chunk with raw f32 samples both ways. It quits when the app goes away (stdin closes) or on /shutdown. The app
-writes it at every start, so an update replaces it.
+live_chunk with raw f32 samples both ways. It quits when the app goes away (its process ends; stdin closes off
+Windows) or on /shutdown. The app writes it at every start, so an update replaces it.
 
 Two of Seed-VC's models are used: for files the whisper-small one with BigVGAN (better, slower), for the live voice the
 small xlsr one with HiFT (made for real time).
@@ -695,7 +695,22 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def watch_parent():
-    """The app holds our stdin open; when it closes (the app ended or crashed), so do we."""
+    """When the app ends (closed or crashed), so do we.
+
+    On Windows by the app's process handle (NV_PARENT_PID): there a thread blocked reading the stdin pipe stalls the
+    other threads' DLL loads, and torch's import hung behind it, so stdin is left alone. Elsewhere the app holds our
+    stdin open and its closing is the sign."""
+    pid = int(os.environ.get("NV_PARENT_PID") or 0)
+    if os.name == "nt" and pid:
+        import ctypes
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        h = k.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE; no handle: the app is already gone
+        if h:
+            k.WaitForSingleObject(h, 0xFFFFFFFF)
+        os._exit(0)
     try:
         while sys.stdin.read(1):
             pass
