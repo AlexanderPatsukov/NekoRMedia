@@ -45,6 +45,8 @@ import { buildTimeline, externalDrop, externalLeave, timelineRect, zoomBy, zoomT
 import { nestSelection } from "./nest";
 import { closeMenu, h, icon, isTyping, showMenu, toast, type IconName, type MenuItem } from "./ui";
 import { installColorInputs } from "./colorpicker";
+import { setMcpHost } from "./mcp/host";
+import { initMcp } from "./mcp";
 
 // ------------------------------------------------------------ layout
 
@@ -953,6 +955,32 @@ buildTimeline(pTl.body);
 buildThumbPanel(pThumb.body);
 startLoop();
 installColorInputs();
+// AI apps (MCP, src/mcp): what they need from the shell
+setMcpHost({
+  apps: () =>
+    APPS.map((x) => ({
+      id: x.id,
+      name: t(x.key),
+      open: openApps.includes(x.id),
+      unsaved:
+        x.id === "video" ? S.dirty
+        : x.id === "paint" ? built.has("paint") && paintDirty()
+        : x.id === "model3d" ? built.has("model3d") && dirty3D()
+        : x.id === "docs" ? built.has("docs") && docsDirty()
+        : x.id === "sheets" ? built.has("sheets") && sheetsDirty()
+        : x.id === "slides" ? built.has("slides") && slidesDirty()
+        : false,
+    })),
+  current: () => ({ app: appOf(activeWs) ?? "home", tab: activeWs }),
+  show(id, tab) {
+    if (id === "home") return setWorkspace("home");
+    const a = APPS.find((x) => x.id === id);
+    if (!a) throw new Error(`no program "${id}"; they are ${APPS.map((x) => x.id).join(", ")}`);
+    setWorkspace(a.id === "video" ? (tab && a.ws.includes(tab as WsId) ? (tab as WsId) : editWs) : a.ws[0]);
+  },
+  commands: COMMANDS,
+  place: insertAtPlayhead,
+});
 emit("project", "selection", "time", "status", "media", "tool");
 
 (async () => {
@@ -965,6 +993,7 @@ emit("project", "selection", "time", "status", "media", "tool");
   startAutosave();
   // Paint made already (it was the tab in front): its unsaved pictures now; otherwise when it is first opened
   booted = true;
+  void initMcp();
   if (built.has("paint")) await restorePaint();
   // hotkeys of the Record tab are heard while another program is in front: it is made for them
   if (captureHasHotkeys()) ensureBuilt("capture");

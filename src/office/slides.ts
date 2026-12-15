@@ -1972,3 +1972,161 @@ export async function slidesDrop(paths: string[]) {
   }
 }
 export const slidesConfirmClose = () => confirmClose();
+
+// ------------------------------------------------------------------ for a neural network (src/mcp)
+const textOfParas = (ps: Para[] | null) => (ps ?? []).map((p) => p.runs.map((r) => (r.br ? "\n" : r.t)).join("")).join("\n");
+function slideAt(n?: number): number {
+  const i = n === undefined ? cur : n - 1;
+  if (!deck.slides[i]) throw new Error(`no slide ${n}; there are ${deck.slides.length}`);
+  return i;
+}
+function shapeOf(sl: Slide, ref: number | string): Shape {
+  const all = sl.shapes.flatMap((s) => [s, ...(s.kids ?? [])]);
+  const s = typeof ref === "number" ? all.find((x) => x.id === ref) : all.find((x) => x.ph === ref) ?? all.find((x) => x.name === ref);
+  if (!s) throw new Error(`no shape ${JSON.stringify(ref)} on this slide; read the slide first (slides_get)`);
+  return s;
+}
+function shapeInfo(s: Shape): Record<string, unknown> {
+  const o: Record<string, unknown> = { id: s.id, name: s.name, kind: isTable(s) ? "table" : s.kind === "pic" ? "picture" : s.kind === "grp" ? "group" : s.kind === "cxn" ? "line" : s.html ? "chart or object" : "shape", x: Math.round(s.x), y: Math.round(s.y), w: Math.round(s.w), h: Math.round(s.h) };
+  if (s.ph) o.placeholder = s.ph;
+  if (s.geom && s.kind === "sp") o.geometry = s.geom;
+  if (s.paras) o.text = textOfParas(s.paras);
+  else if (s.html) o.text = (new DOMParser().parseFromString(s.html, "text/html").body.textContent ?? "").replace(/\s+/g, " ").trim();
+  if (s.paras && !textOfParas(s.paras) && s.prompt) o.emptyPrompt = s.prompt;
+  if (s.fill) o.fill = s.fill;
+  if (s.kids) o.parts = s.kids.map(shapeInfo);
+  return o;
+}
+/** paragraphs from text, a line to each, in the look of the shape's first paragraph and run */
+function parasFrom(text: string, old: Para[]): Para[] {
+  const p0 = old[0] ?? para("", 18, textColor());
+  const r0: Run = p0.runs.find((r) => !r.br) ?? { t: "", size: p0.size, font: p0.font, color: p0.color, b: p0.b, i: p0.i };
+  return text.split(/\r?\n/).map((line, k) => {
+    const look = old[k] ?? p0;
+    const run = look.runs.find((r) => !r.br) ?? r0;
+    return { ...structuredClone(look), runs: line ? [{ ...run, t: line, br: undefined }] : [] };
+  });
+}
+/** what the MCP tools do in Presentations; the program is built and shown before any of it is called */
+export const slidesMcp = {
+  info: () => ({
+    file: fileName || null,
+    path: filePath,
+    unsaved: dirty,
+    current: cur + 1,
+    sizePt: [deck.w, deck.h],
+    slides: deck.slides.map((s, i) => ({ n: i + 1, title: textOfParas((s.shapes.find((x) => x.ph === "title" || x.ph === "ctrTitle") ?? null)?.paras ?? null) || null, hidden: !!s.hidden, transition: s.transition ?? null })),
+    layouts: deck.layouts.map((l) => l.name),
+    designs: DESIGNS.map((d) => tt(d.key as I18nOff)),
+  }),
+  slide(n?: number) {
+    endEdits();
+    const i = slideAt(n);
+    const s = deck.slides[i];
+    return { n: i + 1, layout: deck.layouts.find((l) => l.path === s.layout)?.name ?? null, background: s.bg, hidden: !!s.hidden, transition: s.transition ?? null, notes: s.notes ?? "", shapes: s.shapes.filter((x) => !x.ghost).map(shapeInfo) };
+  },
+  setText(n: number | undefined, shape: number | string, text: string) {
+    endEdits();
+    const i = slideAt(n);
+    const s = shapeOf(deck.slides[i], shape);
+    if (!s.paras) throw new Error("that shape holds no text (a picture, a line, a table or a chart)");
+    push();
+    s.paras = parasFrom(text, s.paras);
+    renumber(s.paras);
+    s.mod = { ...s.mod, text: true };
+    if (i !== cur) go(i);
+    changed();
+  },
+  addText(n: number | undefined, text: string, box?: { x?: number; y?: number; w?: number; h?: number; size?: number }) {
+    endEdits();
+    const i = slideAt(n);
+    if (i !== cur) go(i);
+    push();
+    const size = box?.size ?? 18;
+    const w = box?.w ?? 360, hh = box?.h ?? Math.max(40, size * 1.6 * text.split("\n").length);
+    const s: Shape = {
+      id: nextId(), kind: "sp", name: "TextBox", geom: "rect", x: box?.x ?? (deck.w - w) / 2, y: box?.y ?? (deck.h - hh) / 2, w, h: hh, rot: 0,
+      fill: null, line: null, lineW: 0.75, paras: parasFrom(text, [para("", size, textColor())]), anchor: "t", inset: [7.2, 3.6, 7.2, 3.6], wrap: true, grow: true,
+    };
+    slide().shapes.push(s);
+    sel = s;
+    changed();
+    return s.id;
+  },
+  removeShape(n: number | undefined, shape: number | string) {
+    endEdits();
+    const i = slideAt(n);
+    const sl = deck.slides[i];
+    const s = shapeOf(sl, shape);
+    const k = sl.shapes.indexOf(s);
+    if (k < 0) throw new Error("that shape is inside a group: remove the group, or ungroup it first");
+    push();
+    sl.shapes.splice(k, 1);
+    sl.changed = true;
+    if (sel === s) sel = null;
+    if (i !== cur) go(i);
+    changed(true);
+  },
+  moveShape(n: number | undefined, shape: number | string, box: { x?: number; y?: number; w?: number; h?: number }) {
+    endEdits();
+    const i = slideAt(n);
+    const s = shapeOf(deck.slides[i], shape);
+    push();
+    if (box.x !== undefined) s.x = box.x;
+    if (box.y !== undefined) s.y = box.y;
+    if (box.w !== undefined) s.w = Math.max(1, box.w);
+    if (box.h !== undefined) s.h = Math.max(0, box.h);
+    s.mod = { ...s.mod, xfrm: true };
+    if (i !== cur) go(i);
+    changed();
+  },
+  setNotes(n: number | undefined, notes: string) {
+    const i = slideAt(n);
+    push();
+    deck.slides[i].notes = notes;
+    deck.slides[i].notesMod = true;
+    if (i !== cur) go(i);
+    changed();
+  },
+  setTransition(n: number | undefined | "all", t: Transition | null) {
+    if (t && !TRANSITIONS.includes(t)) throw new Error(`transitions: ${TRANSITIONS.join(", ")} or null`);
+    if (n !== "all") go(slideAt(n));
+    setTransition(t ?? undefined, n === "all");
+  },
+  addSlide(after?: number, layout?: string) {
+    if (after !== undefined) go(slideAt(after));
+    const l = layout ? deck.layouts.find((x) => x.name.toLowerCase() === layout.toLowerCase()) : undefined;
+    if (layout && !l) throw new Error(`no layout "${layout}"; there are ${JSON.stringify(deck.layouts.map((x) => x.name))}`);
+    addSlide(l?.path);
+    return cur + 1;
+  },
+  duplicate(n?: number) {
+    dupSlide(slideAt(n));
+    return cur + 1;
+  },
+  remove(n?: number) {
+    if (deck.slides.length <= 1) throw new Error("a presentation keeps at least one slide");
+    delSlide(slideAt(n));
+  },
+  move(n: number, to: number) {
+    moveSlide(slideAt(n), slideAt(to));
+  },
+  hide(n: number | undefined, hidden: boolean) {
+    const i = slideAt(n);
+    if (!!deck.slides[i].hidden !== hidden) hideSlide(i);
+  },
+  go: (n: number) => go(slideAt(n)),
+  newDeck(design = 0) {
+    if (!DESIGNS[design]) throw new Error(`designs are 0 to ${DESIGNS.length - 1}`);
+    return newDeck(design);
+  },
+  async open(path: string): Promise<boolean> {
+    if (!(await confirmClose())) return false;
+    await load(await readPath(path));
+    return true;
+  },
+  save: (path?: string) => (path ? saveTo(/\.pptx$/i.test(path) ? path : `${path}.pptx`) : filePath ? saveFile() : Promise.resolve(false)),
+  async pdf(path: string): Promise<boolean> {
+    return (await savePdf(printout(), "", deck.w, deck.h, /\.pdf$/i.test(path) ? path : `${path}.pdf`)) !== null;
+  },
+};
