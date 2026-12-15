@@ -17,6 +17,7 @@ mod imageio;
 mod lut;
 mod mcp;
 mod convert;
+mod browser;
 mod voice_live;
 mod voicefx;
 mod files;
@@ -1059,6 +1060,31 @@ pub fn run() {
             convert::convert_temp_dir,
             convert::convert_drop_temp,
             convert::convert_frame,
+            browser::browser_resolve,
+            browser::browser_session_load,
+            browser::browser_session_save,
+            browser::browser_permission_forget,
+            browser::cmd::browser_new_tab,
+            browser::cmd::browser_close_tab,
+            browser::cmd::browser_show,
+            browser::cmd::browser_bounds,
+            browser::cmd::browser_navigate,
+            browser::cmd::browser_back,
+            browser::cmd::browser_forward,
+            browser::cmd::browser_reload,
+            browser::cmd::browser_stop,
+            browser::cmd::browser_zoom,
+            browser::cmd::browser_mute,
+            browser::cmd::browser_find,
+            browser::cmd::browser_print,
+            browser::cmd::browser_pdf,
+            browser::cmd::browser_devtools,
+            browser::cmd::browser_focus,
+            browser::cmd::browser_fullscreen,
+            browser::cmd::browser_permission,
+            browser::cmd::browser_cert,
+            browser::cmd::browser_download,
+            browser::cmd::browser_capture,
             applog::log_write,
             applog::log_read,
             applog::log_info,
@@ -1074,7 +1100,12 @@ pub fn run() {
                 }
             }
             // downloads (curl, yt-dlp), conversions (ffmpeg) and the live voice do not outlive the app
+            // WebView2 places a page's own pop-ups (a select's list) from where it last knew the window to be
+            tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Moved(_), .. } if label == "main" => {
+                browser::parent_moved(app);
+            }
             tauri::RunEvent::Exit => {
+                browser::shutdown();
                 grab::cancel_all();
                 convert::cancel_all();
                 voice_live::halt();
