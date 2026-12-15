@@ -915,7 +915,7 @@ export const TOOLS: Tool[] = [
     name: "voice_list",
     title: "Voices",
     description:
-      "The voices in the Voice tab (RVC models the person added, and instant clones made from a recording) and whether the voice engine is downloaded. Each voice has an id for voice_convert, a name, a kind (rvc, instant, trained), its usual pitch in semitones and whether it has an index (without one an RVC voice sounds less like the original). An instant voice runs on Seed-VC, a separate download (instantEngine says whether it is there; the person downloads it in the Voice tab), and has no pitch shift.",
+      "The voices in the Voice tab (RVC models the person added, and instant clones made from a recording) and whether the voice engine is downloaded. Each voice has an id for voice_convert, a name, a kind (rvc, instant, trained), its usual pitch in semitones and whether it has an index (without one an RVC voice sounds less like the original). An instant voice runs on Seed-VC, a separate download (instantEngine says whether it is there; the person downloads it in the Voice tab), and has no pitch shift. A trained voice is an RVC model the person trained here; training says what is training now (re-voicing and the live voice wait for it).",
     inputSchema: obj({}),
     read: true,
     async run() {
@@ -923,7 +923,9 @@ export const TOOLS: Tool[] = [
       const i = await E.info();
       const vs = i.installed ? await E.refresh() : [];
       const seed = i.installed ? await E.seedInfo().catch(() => null) : null;
+      const tr = await E.trainState().catch(() => null);
       return {
+        training: tr?.running ? { name: tr.name, stage: tr.stage, epoch: tr.epoch, epochs: tr.epochs, minutesLeft: tr.eta != null ? Math.round(tr.eta / 60) : undefined } : null,
         instantEngine: { installed: !!seed?.installed, installing: !!seed?.installing, source: seed?.source, license: seed?.license },
         engine: { installed: i.installed, installing: i.installing, folder: i.root, gpu: i.health?.cuda ? (i.health.gpu ?? i.gpu) : i.installed ? "none (processor)" : i.gpu || "none" },
         voices: vs.map((v) => ({ id: v.id, name: v.name, kind: v.kind, pitch: v.pitch, index: v.index })),

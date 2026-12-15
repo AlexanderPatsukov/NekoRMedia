@@ -3045,6 +3045,9 @@ button.gb-check { padding: 0; cursor: default; }
 .vc-seed:empty { display: none; }
 .vc-seed { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 4px; background: var(--panel-2); }
 .vc-consent { padding: 6px 10px; border-left: 2px solid var(--blue); color: var(--text); font-size: 12px; }
+.vc-way { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; border-top: 1px solid var(--line); }
+.vc-epochs { width: auto; }
+.vc-train .vc-head h3 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vc-live-fx { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border-radius: 4px; background: var(--panel-2); }
 .vc-live-fx .vc-hint { flex: 1; min-width: 220px; color: var(--text); }
 .vc-live-sw { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel-2); color: var(--text-2); font-size: 12px; font-weight: 600; }

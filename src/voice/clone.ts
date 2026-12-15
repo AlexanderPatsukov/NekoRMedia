@@ -1,6 +1,8 @@
-// «Клон по дорожке»: an instant voice made from 10–30 s of someone speaking. Recordings (sound or video) are cut to
-// the chosen pieces, optionally split off music, cleaned and kept as the voice's reference; Seed-VC then speaks in it
-// with no training. Seed-VC is GPL-3.0, so it is a separate download that runs as its own process (voice_seed.rs).
+// «Клон по дорожке»: a voice from recordings of someone speaking (sound or video, a piece of each), two ways.
+// «Мгновенно»: 10–30 s are cut, optionally split off music, cleaned and kept as the voice's reference; Seed-VC then
+// speaks in it with no training. Seed-VC is GPL-3.0, so it is a separate download that runs as its own process
+// (voice_seed.rs). «Обучить модель»: 10+ minutes train an RVC model (voice_train.rs); that runs in the background, so
+// its progress is a card on the tab (buildTraining), not in this dialog.
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, onEvent } from "../backend";
 import { getLang, t, type I18nKey } from "../i18n";
@@ -30,6 +32,7 @@ const gb = (n: number) => (n / 1e9).toLocaleString(getLang() === "en" ? "en" : "
 
 export function cloneDialog(first: string[] = []) {
   const rows: Row[] = [];
+  const training = !!trainNow?.running;
   let seed: E.SeedInfo | null = null;
   let seedFailed = "";
   let seedProgress: E.InstallProgress | null = null;
@@ -48,15 +51,24 @@ export function cloneDialog(first: string[] = []) {
   const bar = h("div", { class: "vc-bar busy", hidden: true });
   const pick = h("button", { class: "btn" }, icon("open", 14), h("span", {}, tt("vc.clone.pick"))) as HTMLButtonElement;
   const go = h("button", { class: "btn primary" }, icon("voice", 14), h("span", {}, tt("vc.clone.go"))) as HTMLButtonElement;
+  const trainGo = h("button", { class: "btn" }, icon("brush", 14), h("span", {}, tt("vc.train.go"))) as HTMLButtonElement;
+  const epochs = h(
+    "select",
+    { class: "input vc-epochs", "aria-label": tt("vc.train.epochs") },
+    ...[100, 200, 400].map((n) => h("option", { value: n, selected: n === 200 }, tt(`vc.train.e${n}`))),
+  ) as HTMLSelectElement;
+  const keepFiles = h("input", { type: "checkbox" }) as HTMLInputElement;
 
   const length = (r: Row) => Math.max(0, r.end - r.start);
   const sum = () => rows.reduce((a, r) => a + length(r), 0);
 
   const sync = () => {
     const s = sum();
-    total.className = s && (s < 10 || s > E.CLONE_MAX) ? "vc-st bad" : s ? "vc-st ok" : "vc-st";
-    total.textContent = rows.length ? tt(s > E.CLONE_MAX ? "vc.clone.totalLong" : "vc.clone.total", { n: secs(s), max: E.CLONE_MAX }) : tt("vc.clone.empty");
+    total.className = s ? "vc-st ok" : "vc-st";
+    total.textContent = rows.length ? tt("vc.clone.total", { n: clock(s), s: secs(s) }) : tt("vc.clone.empty");
     go.disabled = working || !seed?.installed || s < E.CLONE_MIN;
+    trainGo.disabled = working || training || s < E.TRAIN_MIN;
+    trainGo.title = training ? tt("vc.train.already") : s < E.TRAIN_MIN ? tt("vc.train.need") : "";
     pick.disabled = working;
     sep.disabled = working;
   };
@@ -108,8 +120,8 @@ export function cloneDialog(first: string[] = []) {
           toast(tt("vc.err.noAudio"), "error");
           continue;
         }
-        // a long recording starts with its first 30 s picked; the person moves the piece to where the voice is clean
-        rows.push({ path: p, dur: m.duration, start: 0, end: Math.min(m.duration, E.CLONE_MAX) });
+        // the whole recording; the instant clone keeps its first 30 s of speech, training takes all of it
+        rows.push({ path: p, dur: m.duration, start: 0, end: m.duration });
       } catch (e) {
         toast(E.errMsg(e), "error");
       }
@@ -170,8 +182,7 @@ export function cloneDialog(first: string[] = []) {
     status.textContent = tt("vc.clone.st.cut");
     draw();
     try {
-      const plan: E.ClonePlan = { name: name.value.trim(), separate: sep.checked, clips: rows.filter((r) => length(r) > 0.2).map((r) => ({ path: r.path, start: r.start, end: r.end >= r.dur - 0.05 ? 0 : r.end })) };
-      const v = await E.clone(plan);
+      const v = await E.clone(plan());
       working = false;
       dl.close();
       toast(tt("vc.clone.done", { name: v.name }));
@@ -185,6 +196,17 @@ export function cloneDialog(first: string[] = []) {
     }
   };
 
+  const plan = () => ({ name: name.value.trim(), separate: sep.checked, clips: rows.filter((r) => length(r) > 0.2).map((r) => ({ path: r.path, start: r.start, end: r.end >= r.dur - 0.05 ? 0 : r.end })) });
+  trainGo.onclick = async () => {
+    try {
+      await E.trainStart({ ...plan(), epochs: Number(epochs.value), keep: keepFiles.checked });
+      dl.close();
+      toast(tt("vc.train.started"));
+    } catch (e) {
+      status.className = "vc-st bad";
+      status.textContent = E.errMsg(e, "voice-train");
+    }
+  };
   const body = h(
     "div",
     { class: "vc-form vc-add vc-clone" },
@@ -197,7 +219,13 @@ export function cloneDialog(first: string[] = []) {
     h("label", { class: "vc-check" }, sep, h("span", {}, tt("vc.clone.separate"))),
     h("label", { class: "vc-l" }, tt("vc.add.name")),
     name,
-    h("div", { class: "vc-row vc-actions" }, go, h("span", { class: "vc-hint" }, tt("vc.clone.goHint"))),
+    h("div", { class: "vc-way" }, h("div", { class: "vc-row" }, go), h("div", { class: "vc-hint" }, tt("vc.clone.goHint"))),
+    h(
+      "div",
+      { class: "vc-way" },
+      h("div", { class: "vc-row" }, trainGo, epochs, h("label", { class: "vc-check" }, keepFiles, h("span", {}, tt("vc.train.keep")))),
+      h("div", { class: "vc-hint" }, tt("vc.train.hint")),
+    ),
     bar,
     status,
   );
@@ -226,4 +254,75 @@ export function cloneDialog(first: string[] = []) {
   draw();
   void loadSeed();
   if (first.length) void add(first);
+}
+
+// ------------------------------------------------------------------ a training, on the tab while it runs
+let trainNow: E.TrainState | null = null;
+let trainEl: HTMLElement | null = null;
+let trainErr = "";
+
+const minutes = (s: number) => Math.max(1, Math.round(s / 60));
+
+/** The card that shows a training in the Voice tab (hidden when none runs); it outlives the clone dialog. */
+export function buildTraining(): HTMLElement {
+  trainEl = h("section", { class: "vc-card vc-train", hidden: true, "aria-live": "polite" });
+  void onEvent<E.TrainState>("voice-train-progress", (s) => {
+    trainNow = s;
+    trainErr = "";
+    drawTraining();
+  });
+  void onEvent<E.TrainEnd>("voice-train-end", (e) => void trainEnd(e));
+  void E.trainState()
+    .then((s) => {
+      trainNow = s;
+      drawTraining();
+    })
+    .catch(() => undefined);
+  return trainEl;
+}
+
+async function trainEnd(e: E.TrainEnd) {
+  const name = trainNow?.name ?? "";
+  trainNow = trainNow ? { ...trainNow, running: false } : null;
+  if (e.ok && e.voice) {
+    trainErr = "";
+    await E.refresh().catch(() => undefined);
+    toast(e.early ? tt("vc.train.savedEarly", { name: e.voice.name, n: e.epoch }) : tt("vc.train.done", { name: e.voice.name }));
+  } else if (e.code === "cancelled") {
+    trainErr = "";
+  } else {
+    // training's own words for a too-short recording and for a stop before the first save
+    trainErr = e.code === "tooShort" || e.code === "tooEarly" ? tt(`vc.train.err.${e.code}`) : E.errMsg(`${e.code}: ${e.error}`, "voice-train");
+    toast(tt("vc.train.failed", { name }), "error");
+  }
+  drawTraining();
+}
+
+function drawTraining() {
+  const el = trainEl;
+  if (!el) return;
+  const s = trainNow;
+  el.hidden = !(s?.running || trainErr);
+  if (el.hidden || !s) return;
+  const head = h("div", { class: "vc-head" }, icon("brush", 16), h("h3", {}, tt("vc.train.t", { name: s.name })));
+  if (!s.running) {
+    el.replaceChildren(head, h("div", { class: "vc-st bad", role: "status" }, trainErr), h("div", { class: "vc-row vc-actions" }, h("button", { class: "btn btn-sm", onclick: () => ((trainErr = ""), drawTraining()) }, tt("dlg.close"))));
+    return;
+  }
+  const pct = Math.round(s.p * 100);
+  const bar = h("div", { class: `vc-bar${pct > 0 ? "" : " busy"}`, role: "progressbar", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": pct });
+  bar.style.setProperty("--p", `${pct}%`);
+  const stage = s.stopping ? tt("vc.train.st.saving") : tt(`vc.train.st.${s.stage}`);
+  const line =
+    s.stage === "train" && !s.stopping
+      ? tt(s.eta != null ? "vc.train.epochLeft" : "vc.train.epoch", { n: s.epoch, of: s.epochs, m: minutes(s.eta ?? 0) })
+      : s.stage === "base" && s.detail
+        ? s.detail
+        : s.stage === "features" && s.detail
+          ? tt("vc.train.speech", { m: s.detail })
+          : "";
+  // before the epochs there is nothing to save: the button cancels
+  const inTrain = s.stage === "train";
+  const stop = h("button", { class: "btn btn-sm", disabled: s.stopping || s.stage === "save" || s.stage === "index", onclick: () => void E.trainStop() }, icon("x", 14), h("span", {}, tt(inTrain ? "vc.train.stop" : "vc.cancel")));
+  el.replaceChildren(head, h("div", { class: "vc-st", role: "status" }, line ? `${stage} · ${line}` : stage), bar, h("div", { class: "vc-row vc-actions" }, stop, h("span", { class: "vc-hint" }, tt("vc.train.busyHint"))));
 }

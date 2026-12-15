@@ -20,6 +20,7 @@ mod convert;
 mod voice;
 mod voice_live;
 mod voice_seed;
+mod voice_train;
 mod files;
 mod fonts;
 mod media;
@@ -1075,6 +1076,9 @@ pub fn run() {
             voice_seed::voice_seed_remove,
             voice_seed::voice_clone,
             voice_seed::voice_clone_cancel,
+            voice_train::voice_train_start,
+            voice_train::voice_train_stop,
+            voice_train::voice_train_state,
             convert::convert_free_path,
             convert::convert_expand,
             convert::convert_temp_dir,
