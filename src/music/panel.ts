@@ -3370,13 +3370,26 @@ function renderWatching(list: Hit[]) {
       ),
       rowsEl,
     );
-    webCol = h("div", { class: "mp-watch-col" });
-    webEl.replaceChildren(webCol, panel);
+    // the player's column stays where it is: an iframe taken out of the page and put back loads again (the video
+    // would start over each time more results come, or the recommendations change)
+    if (webSide && webEl.contains(webSide.panel) && webCol?.parentElement === webEl) {
+      const top = webSide.list.scrollTop;
+      webSide.panel.replaceWith(panel);
+      rowsEl.scrollTop = top;
+    } else {
+      webCol = h("div", { class: "mp-watch-col" });
+      webEl.replaceChildren(webCol, panel);
+    }
     webSide = { panel, list: rowsEl, hits: ytHits };
   }
   const blk = watchBlock(webWatch!);
   const det = detailsBlock(webWatch!);
-  if (webCol!.firstChild !== blk || webCol!.children[1] !== det) webCol!.replaceChildren(...[blk, det].filter((x): x is HTMLElement => !!x));
+  // …and the player is not moved when only the details below it change
+  if (webCol!.firstElementChild !== blk) webCol!.replaceChildren(...[blk, det].filter((x): x is HTMLElement => !!x));
+  else if ((webCol!.children[1] ?? null) !== det) {
+    webCol!.children[1]?.remove();
+    if (det) webCol!.append(det);
+  }
   // the playing one is marked, and brought into sight in the panel when it was out of it
   const L = webSide.list;
   L.querySelectorAll<HTMLElement>(".mp-wrow").forEach((r, i) => {
