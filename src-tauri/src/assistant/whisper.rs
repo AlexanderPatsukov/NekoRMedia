@@ -1,22 +1,19 @@
-//! The Assistant's voice input: the microphone heard here, speech turned to text on this computer by whisper.cpp
-//! (whisper-rs; the graphics card through Vulkan in the `whisper-vulkan` build, else the processor). No sound leaves
-//! the computer and nothing is answered aloud: the text goes into the Assistant's box like typed words.
-//! Three ways to talk: hold a key while speaking ("hold"), press and speak until a pause ("pause"), or say the wake
-//! word first ("wake": "Neko, …"; listens only while switched on). The page gets "asst-voice" events: the level for
-//! the wave, the words as they are heard, and the last text.
-
-// without whisper in the build only the commands are left; the parts stay compiled for the tests
-#![cfg_attr(not(feature = "whisper"), allow(dead_code))]
+//! The Assistant's voice input: the microphone heard here, speech turned to text on this computer by whisper.cpp's
+//! own ready-made server (`whisper-server.exe`, fetched with the models into `assistant\engine\`: nothing to build).
+//! It is started on 127.0.0.1 with the chosen model, kept while it is used, and dies with the program (a job object).
+//! No sound leaves the computer and nothing is answered aloud: the text goes into the Assistant's box like typed words.
+//! Two ways to talk: hold a key while speaking ("hold"), or press and speak until a pause ("pause"). The page gets
+//! "asst-voice" events: the level for the wave, then the text.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-#[cfg(feature = "whisper")]
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-#[cfg(feature = "whisper")]
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::AppHandle;
-#[cfg(feature = "whisper")]
-use tauri::Emitter;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -136,33 +133,6 @@ pub fn clean_text(raw: &str) -> String {
     text
 }
 
-/// The words after the wake word ("Неко, открой музыку" → "Открой музыку"), `Some("")` when it was said alone,
-/// `None` when the phrase does not start with it.
-pub fn strip_wake(text: &str) -> Option<String> {
-    let t = text.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let lower = t.to_lowercase();
-    const WORDS: [&str; 6] = ["неко", "нэко", "нека", "neko", "neco", "nekko"];
-    let w = WORDS.iter().find(|w| lower.starts_with(*w))?;
-    let rest = &t[t.char_indices().nth(w.chars().count()).map(|(i, _)| i).unwrap_or(t.len())..];
-    // "Некоторые…" is not the wake word: it must end there
-    if rest.chars().next().is_some_and(|c| c.is_alphanumeric()) {
-        return None;
-    }
-    let rest = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let mut cs = rest.chars();
-    Some(match cs.next() {
-        Some(f) => f.to_uppercase().chain(cs).collect(),
-        None => String::new(),
-    })
-}
-
-/// whisper's encoder window for `samples` of sound (the window is 30 s; a short phrase needs a part of it, which is
-/// much faster for the words shown while speaking).
-pub fn audio_ctx_for(samples: usize) -> i32 {
-    let frames = (samples as f32 / RATE as f32 * 50.0).ceil() as i32;
-    (frames + 128).clamp(256, 1500)
-}
-
 /// Mono from interleaved frames.
 pub fn mono(data: &[f32], ch: usize, out: &mut Vec<f32>) {
     if ch <= 1 {
@@ -170,6 +140,190 @@ pub fn mono(data: &[f32], ch: usize, out: &mut Vec<f32>) {
         return;
     }
     out.extend(data.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
+}
+
+/// The sound as a WAV file (16-bit, mono, 16 kHz), as the server takes it.
+pub fn wav(pcm: &[f32]) -> Vec<u8> {
+    let data = (pcm.len() * 2) as u32;
+    let mut w = Vec::with_capacity(44 + data as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&RATE.to_le_bytes());
+    w.extend_from_slice(&(RATE * 2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data.to_le_bytes());
+    for v in pcm {
+        w.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    w
+}
+
+/// A multipart form: the fields, then the sound as "file". Answers (content type, body).
+pub fn form(fields: &[(&str, &str)], file: &[u8]) -> (String, Vec<u8>) {
+    let b = "nvVoiceBoundary7Qx2";
+    let mut body = Vec::with_capacity(file.len() + 512);
+    for (k, v) in fields {
+        body.extend_from_slice(format!("--{b}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+    }
+    body.extend_from_slice(format!("--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+    body.extend_from_slice(file);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={b}"), body)
+}
+
+/// The text in the server's answer (`{"text": …}`; `{"error": …}` is an error).
+pub fn answer_text(raw: &[u8]) -> Result<String> {
+    let s = String::from_utf8_lossy(raw);
+    let status = s.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
+    let body = s.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+    let v: serde_json::Value = serde_json::from_str(body.trim()).map_err(|_| format!("the engine answered {status}"))?;
+    if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+        return Err(format!("engine: {e}"));
+    }
+    if status != 200 {
+        return Err(format!("the engine answered {status}"));
+    }
+    Ok(v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string())
+}
+
+// ------------------------------------------------------------ the server
+
+struct Server {
+    child: Child,
+    port: u16,
+    exe: PathBuf,
+    model: PathBuf,
+}
+
+static SERVER: Mutex<Option<Server>> = Mutex::new(None);
+
+fn threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
+}
+
+/// The program's job object: what is put in it is ended with the program, even when the program is killed.
+#[cfg(windows)]
+fn tie_to_us(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::*;
+    static JOB: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32).ok()?;
+        Some(job.0 as isize)
+    });
+    if let Some(j) = job {
+        let _ = unsafe { AssignProcessToJobObject(HANDLE(*j as _), HANDLE(child.as_raw_handle() as _)) };
+    }
+}
+#[cfg(not(windows))]
+fn tie_to_us(_child: &Child) {}
+
+/// A free port on 127.0.0.1.
+fn free_port() -> Result<u16> {
+    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())
+}
+
+/// The server for `model` on `exe`, started when it is not running (or runs another model or engine): its port.
+fn server(exe: &Path, model: &Path) -> Result<u16> {
+    let mut s = SERVER.lock().unwrap();
+    if let Some(sv) = s.as_mut() {
+        let alive = matches!(sv.child.try_wait(), Ok(None));
+        if alive && sv.exe == exe && sv.model == model {
+            return Ok(sv.port);
+        }
+        crate::grab::kill_tree(sv.child.id());
+        let _ = sv.child.wait();
+        *s = None;
+    }
+    let port = free_port()?;
+    let dir = exe.parent().ok_or("engine")?;
+    let mut cmd = Command::new(exe);
+    crate::grab::quiet(&mut cmd);
+    // -nt: no timestamps; -sns: no "[music]"-like tokens; the language comes with each request
+    cmd.arg("-m").arg(model).args(["--host", "127.0.0.1", "--port", &port.to_string(), "-t", &threads().to_string(), "-nt", "-sns"]);
+    // its temporary files (none expected) stay in its own folder, never under the profile
+    cmd.args(["--tmp-dir"]).arg(dir).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // CUDA 12.4 has no code for the newest cards: it is compiled for the card on the first use (about 40 s) and kept.
+    // Kept in the engine's folder, not in the profile's NVIDIA cache (small, and on C:)
+    cmd.env("CUDA_CACHE_PATH", dir.join("cache")).env("CUDA_CACHE_MAXSIZE", "4294967296");
+    let mut child = cmd.spawn().map_err(|e| format!("engine: {e}"))?;
+    tie_to_us(&child);
+    let t0 = Instant::now();
+    // it listens once the model is loaded (a big one on a processor takes a few seconds)
+    loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("engine: it stopped ({st})"));
+        }
+        if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok() {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(120) {
+            crate::grab::kill_tree(child.id());
+            return Err("engine: it did not start".into());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    super::did(&format!("voice: the engine is up in {:.1} s ({})", t0.elapsed().as_secs_f32(), exe.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    *s = Some(Server { child, port, exe: exe.to_path_buf(), model: model.to_path_buf() });
+    Ok(port)
+}
+
+/// The engine run once on a few seconds of noise with a model already downloaded, then stopped: the graphics card's
+/// first use is slow (see `server`), so it happens while the engine is being set up, not on the first phrase.
+pub fn warm(root: &Path, engine: &str) -> Result<()> {
+    let Some(m) = super::models::MODELS.iter().find(|m| super::models::model_path(root, m).is_file()) else { return Ok(()) };
+    let t0 = Instant::now();
+    let port = server(&super::models::engine_exe(root, engine), &super::models::model_path(root, m))?;
+    // on quiet whisper writes nothing, and the card's code for writing is left unbuilt: noise makes it write a word
+    let mut x = 0x2545_f491_u32;
+    let noise: Vec<f32> = (0..RATE * 3)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32 - 0.5) * 0.6
+        })
+        .collect();
+    let r = transcribe(port, &noise, "en");
+    halt();
+    super::did(&format!("voice: the engine {engine} warmed up in {:.1} s", t0.elapsed().as_secs_f32()));
+    r.map(|_| ())
+}
+
+/// Stops the server (it is started again on the next talk): on leaving, after a while unused, before its files go.
+pub fn halt() {
+    if let Some(mut sv) = SERVER.lock().unwrap().take() {
+        crate::grab::kill_tree(sv.child.id());
+        let _ = sv.child.wait();
+    }
+}
+
+/// The text of `pcm` (16 kHz mono).
+fn transcribe(port: u16, pcm: &[f32], lang: &str) -> Result<String> {
+    // whisper wants a second at least: short words get quiet after them
+    let mut pcm = pcm.to_vec();
+    if pcm.len() < RATE as usize + RATE as usize / 10 {
+        pcm.resize(RATE as usize + RATE as usize / 10, 0.0);
+    }
+    let lang = if lang.is_empty() { "auto" } else { lang };
+    let (ctype, body) = form(&[("response_format", "json"), ("temperature", "0.0"), ("language", lang)], &wav(&pcm));
+    let mut c = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("engine: {e}"))?;
+    let _ = c.set_read_timeout(Some(Duration::from_secs(120)));
+    let head = format!("POST /inference HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    c.write_all(head.as_bytes()).and_then(|()| c.write_all(&body)).map_err(|e| format!("engine: {e}"))?;
+    let mut raw = Vec::new();
+    c.read_to_end(&mut raw).map_err(|e| format!("engine: {e}"))?;
+    Ok(clean_text(&answer_text(&raw)?))
 }
 
 // ------------------------------------------------------------ the commands
@@ -184,7 +338,7 @@ pub struct VoiceOpts {
     /// the microphone (`None`: the system's)
     #[serde(default)]
     pub mic: Option<String>,
-    /// "hold", "pause" or "wake"
+    /// "hold" or "pause"
     pub mode: String,
 }
 
@@ -192,185 +346,68 @@ pub struct VoiceOpts {
 #[serde(rename_all = "camelCase")]
 pub struct VoiceEv {
     pub sid: u64,
-    /// loading, listen, speech, wake (the wake word alone), sleep (no request came after it), partial, think (the last words are being made out), final, idle, error
+    /// listen, speech, think (the words are being made out), final, idle, error
     pub state: &'static str,
     /// 0..1, for the wave
     pub level: f32,
     pub text: String,
 }
 
-/// Starts listening (a session already running is stopped first); answers the session's number.
-#[tauri::command]
-pub fn assistant_voice_start(app: AppHandle, opts: VoiceOpts) -> Result<u64> {
-    let m = super::models::model(&opts.model).ok_or("unknown model")?;
-    let path = super::models::model_path(&super::root(&app), m);
-    if !path.is_file() {
-        return Err("nomodel".into());
-    }
-    if !matches!(opts.mode.as_str(), "hold" | "pause" | "wake") {
-        return Err("mode".into());
-    }
-    start(app, opts, path)
-}
-
-/// Ends the session: `send` keeps what was said (it is turned to text and comes as "final"), else it is dropped.
-#[tauri::command]
-pub fn assistant_voice_stop(send: bool) {
-    #[cfg(feature = "whisper")]
-    if let Some(c) = SESSION.lock().unwrap().as_ref() {
-        c.stop.store(if send { STOP_SEND } else { STOP_DROP }, Ordering::SeqCst);
-        if !send {
-            c.abort.store(true, Ordering::SeqCst);
-        }
-    }
-    #[cfg(not(feature = "whisper"))]
-    let _ = send;
-}
-
-/// Lets go of the model in memory (it is loaded again on the next use).
-#[tauri::command]
-pub fn assistant_voice_unload() {
-    #[cfg(feature = "whisper")]
-    {
-        *CTX.lock().unwrap() = None;
-    }
-}
-
-/// The model at `path` is going away: let go of it.
-pub fn forget(path: &Path) {
-    #[cfg(feature = "whisper")]
-    {
-        let mut c = CTX.lock().unwrap();
-        if c.as_ref().is_some_and(|(p, _)| p == path) {
-            *c = None;
-        }
-    }
-    #[cfg(not(feature = "whisper"))]
-    let _ = path;
-}
-
-#[cfg(not(feature = "whisper"))]
-fn start(_app: AppHandle, _opts: VoiceOpts, _path: std::path::PathBuf) -> Result<u64> {
-    Err("nobuild".into())
-}
-
-// ------------------------------------------------------------ the session
-
-#[cfg(feature = "whisper")]
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
-
-#[cfg(feature = "whisper")]
 const STOP_NONE: u8 = 0;
-#[cfg(feature = "whisper")]
 const STOP_SEND: u8 = 1;
-#[cfg(feature = "whisper")]
 const STOP_DROP: u8 = 2;
 
-#[cfg(feature = "whisper")]
 struct Ctl {
     id: u64,
     stop: Arc<AtomicU8>,
-    abort: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "whisper")]
 static SESSION: Mutex<Option<Ctl>> = Mutex::new(None);
-#[cfg(feature = "whisper")]
-static CTX: Mutex<Option<(std::path::PathBuf, Arc<WhisperContext>)>> = Mutex::new(None);
-#[cfg(feature = "whisper")]
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(feature = "whisper")]
-fn context(path: &Path) -> Result<Arc<WhisperContext>> {
-    let mut c = CTX.lock().unwrap();
-    if let Some((p, ctx)) = c.as_ref() {
-        if p == path {
-            return Ok(ctx.clone());
-        }
+/// Starts listening (a session already running is stopped first); answers the session's number.
+#[tauri::command]
+pub fn assistant_voice_start(app: AppHandle, opts: VoiceOpts) -> Result<u64> {
+    let root = super::root(&app);
+    let m = super::models::model(&opts.model).ok_or("unknown model")?;
+    let model = super::models::model_path(&root, m);
+    if !model.is_file() {
+        return Err("nomodel".into());
     }
-    *c = None;
-    static HOOKS: std::sync::Once = std::sync::Once::new();
-    // whisper.cpp's own messages go through `log` (unread) instead of the console
-    HOOKS.call_once(whisper_rs::install_logging_hooks);
-    let mut params = WhisperContextParameters::default();
-    params.use_gpu(cfg!(feature = "whisper-vulkan"));
-    let t0 = std::time::Instant::now();
-    let ctx = Arc::new(WhisperContext::new_with_params(path, params).map_err(|e| format!("model: {e}"))?);
-    super::did(&format!("voice: model loaded in {:.1} s", t0.elapsed().as_secs_f32()));
-    *c = Some((path.to_path_buf(), ctx.clone()));
-    Ok(ctx)
-}
-
-#[cfg(feature = "whisper")]
-fn threads() -> i32 {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) as i32
-}
-
-/// The text of `pcm` (16 kHz mono). `partial`: the words shown while speaking (a shorter window, quicker).
-#[cfg(feature = "whisper")]
-fn transcribe(state: &mut WhisperState, pcm: &[f32], lang: &str, partial: bool, abort: &Arc<AtomicBool>) -> Result<String> {
-    let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    p.set_n_threads(threads());
-    p.set_translate(false);
-    p.set_language(Some(if lang.is_empty() { "auto" } else { lang }));
-    p.set_no_context(true);
-    p.set_no_timestamps(true);
-    p.set_single_segment(partial);
-    p.set_print_special(false);
-    p.set_print_progress(false);
-    p.set_print_realtime(false);
-    p.set_print_timestamps(false);
-    p.set_suppress_blank(true);
-    p.set_temperature(0.0);
-    if partial {
-        // no second tries at a higher temperature: the final pass does it properly
-        p.set_temperature_inc(0.0);
-        p.set_audio_ctx(audio_ctx_for(pcm.len()));
+    let engine = super::models::engine_to_use(&root).ok_or("noengine")?;
+    let exe = super::models::engine_exe(&root, engine);
+    if !matches!(opts.mode.as_str(), "hold" | "pause") {
+        return Err("mode".into());
     }
-    let a = abort.clone();
-    p.set_abort_callback_safe(move || a.load(Ordering::Relaxed));
-    // whisper wants a second at least: short words get quiet after them
-    let mut buf;
-    let data = if pcm.len() < RATE as usize + RATE as usize / 10 {
-        buf = pcm.to_vec();
-        buf.resize(RATE as usize + RATE as usize / 10, 0.0);
-        &buf[..]
-    } else {
-        pcm
-    };
-    state.full(p, data).map_err(|e| e.to_string())?;
-    let mut text = String::new();
-    for seg in state.as_iter() {
-        if seg.no_speech_probability() > 0.6 {
-            continue;
-        }
-        if let Ok(s) = seg.to_str_lossy() {
-            text.push_str(&s);
-        }
-    }
-    Ok(clean_text(&text))
-}
-
-#[cfg(feature = "whisper")]
-fn start(app: AppHandle, opts: VoiceOpts, path: std::path::PathBuf) -> Result<u64> {
     let id = NEXT.fetch_add(1, Ordering::SeqCst);
     let stop = Arc::new(AtomicU8::new(STOP_NONE));
-    let abort = Arc::new(AtomicBool::new(false));
     {
         let mut s = SESSION.lock().unwrap();
         if let Some(old) = s.take() {
             old.stop.store(STOP_DROP, Ordering::SeqCst);
-            old.abort.store(true, Ordering::SeqCst);
         }
-        *s = Some(Ctl { id, stop: stop.clone(), abort: abort.clone() });
+        *s = Some(Ctl { id, stop: stop.clone() });
     }
+    // the server starts while the person speaks (a model takes a moment to load)
+    let up = std::thread::spawn(move || server(&exe, &model));
     std::thread::Builder::new()
         .name("asst-voice".into())
         .spawn(move || {
             let ev = |state: &'static str, level: f32, text: String| {
                 let _ = app.emit("asst-voice", VoiceEv { sid: id, state, level, text });
             };
-            if let Err(e) = session(&opts, &path, &stop, &abort, &ev) {
+            let r = listen(&opts, &stop, &ev).and_then(|pcm| {
+                let Some(pcm) = pcm else { return Ok(()) };
+                ev("think", 0.0, String::new());
+                let port = up.join().map_err(|_| "engine".to_string())??;
+                let text = transcribe(port, &pcm, &opts.lang)?;
+                // a talk dropped while its words were made out says nothing
+                if stop.load(Ordering::SeqCst) != STOP_DROP && !text.is_empty() {
+                    ev("final", 0.0, text);
+                }
+                Ok(())
+            });
+            if let Err(e) = r {
                 crate::elog!("assistant: voice: {e}");
                 ev("error", 0.0, e);
             }
@@ -385,8 +422,25 @@ fn start(app: AppHandle, opts: VoiceOpts, path: std::path::PathBuf) -> Result<u6
     Ok(id)
 }
 
+/// Ends the session: `send` keeps what was said (it is turned to text and comes as "final"), else it is dropped.
+#[tauri::command]
+pub fn assistant_voice_stop(send: bool) {
+    if let Some(c) = SESSION.lock().unwrap().as_ref() {
+        c.stop.store(if send { STOP_SEND } else { STOP_DROP }, Ordering::SeqCst);
+    }
+}
+
+/// Lets go of the model in memory: the server stops (it is started again on the next use).
+#[tauri::command]
+pub fn assistant_voice_unload() {
+    if SESSION.lock().unwrap().is_none() {
+        halt();
+    }
+}
+
+// ------------------------------------------------------------ the session
+
 /// The microphone's sound as it comes (mono, at the device's rate).
-#[cfg(feature = "whisper")]
 fn open_mic(mic: &Option<String>, sink: Arc<Mutex<Vec<f32>>>) -> Result<(cpal::Stream, u32)> {
     use cpal::traits::{DeviceTrait, StreamTrait};
     let dev = crate::capaudio::find_device(false, mic).map_err(|e| format!("mic: {e}"))?;
@@ -395,7 +449,7 @@ fn open_mic(mic: &Option<String>, sink: Arc<Mutex<Vec<f32>>>) -> Result<(cpal::S
     let rate = cfg.sample_rate();
     let sc = cpal::StreamConfig { channels: cfg.channels(), sample_rate: rate, buffer_size: cpal::BufferSize::Default };
     let on_err = |e: cpal::Error| crate::elog!("assistant: voice mic: {e}");
-    let timeout = Some(std::time::Duration::from_secs(3));
+    let timeout = Some(Duration::from_secs(3));
     let push = move |f: &[f32]| {
         let mut b = sink.lock().unwrap();
         // a stalled reader never grows this past a minute
@@ -424,109 +478,43 @@ fn open_mic(mic: &Option<String>, sink: Arc<Mutex<Vec<f32>>>) -> Result<(cpal::S
     Ok((stream, rate))
 }
 
-#[cfg(feature = "whisper")]
-struct Job {
-    pcm: Vec<f32>,
-    partial: bool,
-    seq: u64,
-}
-
-#[cfg(feature = "whisper")]
-fn session(opts: &VoiceOpts, path: &Path, stop: &AtomicU8, abort: &Arc<AtomicBool>, ev: &dyn Fn(&'static str, f32, String)) -> Result<()> {
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    ev("loading", 0.0, String::new());
-    let ctx = context(path)?;
-    if stop.load(Ordering::SeqCst) == STOP_DROP {
-        return Ok(());
-    }
-    let mode = opts.mode.as_str();
-    let lang = if opts.lang.is_empty() { "auto".to_string() } else { opts.lang.clone() };
-
-    // the recognizer on its own thread: the microphone and the wave keep going while it works
-    let (job_tx, job_rx) = mpsc::channel::<Job>();
-    let (res_tx, res_rx) = mpsc::channel::<(u64, bool, Result<String>)>();
-    let worker_abort = abort.clone();
-    let worker_lang = lang.clone();
-    let worker = std::thread::Builder::new()
-        .name("asst-whisper".into())
-        .spawn(move || {
-            let mut state = match ctx.create_state() {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = res_tx.send((0, false, Err(e.to_string())));
-                    return;
-                }
-            };
-            while let Ok(j) = job_rx.recv() {
-                let r = transcribe(&mut state, &j.pcm, &worker_lang, j.partial, &worker_abort);
-                if res_tx.send((j.seq, j.partial, r)).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(|e| e.to_string())?;
-
+/// Listens until the phrase is over ("hold": the key let go; "pause": a pause after speech). Answers the phrase at
+/// 16 kHz, or None when it was dropped or nothing was said.
+fn listen(opts: &VoiceOpts, stop: &AtomicU8, ev: &dyn Fn(&'static str, f32, String)) -> Result<Option<Vec<f32>>> {
+    let hold = opts.mode == "hold";
     let sink = Arc::new(Mutex::new(Vec::<f32>::new()));
     let (stream, dev_rate) = open_mic(&opts.mic, sink.clone())?;
-    super::did(&format!("voice: listening ({mode})"));
-
+    super::did(&format!("voice: listening ({})", opts.mode));
     let mut rs = crate::voice_live::Resampler::default();
     let mut gate = Gate::default();
-    let mut fresh = Vec::<f32>::new();
     let mut raw = Vec::<f32>::new();
+    let mut fresh = Vec::<f32>::new();
     // the last 0.4 s before the speech began (its first sound is quieter than the gate)
     let pre_len = RATE as usize * 2 / 5;
     let mut pre = std::collections::VecDeque::<f32>::with_capacity(pre_len + RATE as usize);
     let max_len = RATE as usize * 30;
-    // "hold" takes everything from the start; the others start at the first speech
-    let mut taking = mode == "hold";
+    // "hold" takes everything from the start; "pause" starts at the first speech
+    let mut taking = hold;
+    let mut heard = false;
     let mut audio = Vec::<f32>::new();
-    // "wake": after the wake word alone, the next phrase is the request
-    let mut command = mode != "wake";
-    let mut heard_any = false;
-    let mut seq = 0u64;
-    let mut partial_out = false;
-    let mut partial_len = 0usize;
-    let mut finals_out = 0u32;
-    let mut ending = false;
     let begun = Instant::now();
-    let mut command_since = Instant::now();
     let mut level_at = Instant::now();
-    let mut level_peak = 0.0f32;
-    let tick = Duration::from_millis(40);
-
-    let result = loop {
-        std::thread::sleep(tick);
-        // what the person asked
+    let mut peak = 0.0f32;
+    let out = loop {
+        std::thread::sleep(Duration::from_millis(40));
         match stop.load(Ordering::SeqCst) {
-            STOP_DROP => break Ok(()),
-            STOP_SEND if !ending => {
-                ending = true;
-                if !audio.is_empty() && (mode == "hold" || heard_any) {
-                    seq += 1;
-                    finals_out += 1;
-                    let _ = job_tx.send(Job { pcm: std::mem::take(&mut audio), partial: false, seq });
-                }
-                taking = false;
-                if finals_out == 0 {
-                    break Ok(());
-                }
-                ev("think", 0.0, String::new());
-            }
+            STOP_DROP => break None,
+            STOP_SEND => break (hold || heard).then_some(audio),
             _ => {}
         }
-        // the sound since the last look, at 16 kHz
         raw.clear();
         std::mem::swap(&mut raw, &mut *sink.lock().unwrap());
         fresh.clear();
         rs.run(dev_rate, RATE, &raw, &mut fresh);
-        if !fresh.is_empty() && !ending {
+        if !fresh.is_empty() {
             let db = rms_db(&fresh);
-            let ms = (fresh.len() as u32 * 1000 / RATE).max(1);
-            let edge = gate.feed(db, ms);
-            level_peak = level_peak.max(((db + 60.0) / 50.0).clamp(0.0, 1.0));
+            let edge = gate.feed(db, (fresh.len() as u32 * 1000 / RATE).max(1));
+            peak = peak.max(((db + 60.0) / 50.0).clamp(0.0, 1.0));
             if taking {
                 audio.extend_from_slice(&fresh);
             } else {
@@ -537,106 +525,37 @@ fn session(opts: &VoiceOpts, path: &Path, stop: &AtomicU8, abort: &Arc<AtomicBoo
             }
             match edge {
                 Edge::Start => {
-                    heard_any = true;
+                    heard = true;
                     if !taking {
                         taking = true;
-                        audio.clear();
                         audio.extend(pre.drain(..));
                     }
                 }
-                // a pause ends the phrase (holding a key ends it on the key)
-                Edge::End if mode != "hold" && taking => {
-                    seq += 1;
-                    finals_out += 1;
-                    // the trailing quiet is not sent
+                // a pause ends the phrase (holding a key ends it on the key); the trailing quiet is not sent
+                Edge::End if !hold => {
                     let keep = audio.len().saturating_sub(RATE as usize * END_MS as usize / 1000 - RATE as usize / 5);
                     audio.truncate(keep.max(RATE as usize / 2).min(audio.len()));
-                    let _ = job_tx.send(Job { pcm: std::mem::take(&mut audio), partial: false, seq });
-                    taking = false;
-                    partial_len = 0;
-                    if mode == "pause" {
-                        ending = true;
-                        ev("think", 0.0, String::new());
-                    }
+                    break Some(audio);
                 }
                 _ => {}
             }
-            if taking && audio.len() >= max_len {
-                // too long for one phrase: what there is goes
-                seq += 1;
-                finals_out += 1;
-                let _ = job_tx.send(Job { pcm: std::mem::take(&mut audio), partial: false, seq });
-                taking = mode == "hold";
-                if mode != "wake" {
-                    ending = true;
-                }
-            }
-            // the words so far, about once a second, while a request is spoken
-            if taking && command && heard_any && !partial_out && audio.len() >= partial_len + RATE as usize {
-                partial_out = true;
-                partial_len = audio.len();
-                seq += 1;
-                let _ = job_tx.send(Job { pcm: audio.clone(), partial: true, seq });
+            // too long for one phrase: what there is goes
+            if audio.len() >= max_len {
+                break Some(audio);
             }
         }
-        if level_at.elapsed() >= Duration::from_millis(66) && !ending {
+        if level_at.elapsed() >= Duration::from_millis(66) {
             level_at = Instant::now();
-            ev(if gate.speaking { "speech" } else { "listen" }, level_peak, String::new());
-            level_peak = 0.0;
+            ev(if gate.speaking { "speech" } else { "listen" }, peak, String::new());
+            peak = 0.0;
         }
-        // nothing said: "pause" gives up after a while, a request after the wake word goes back to waiting for it
-        if !heard_any && mode == "pause" && begun.elapsed() > Duration::from_secs(8) {
-            break Ok(());
-        }
-        if mode == "wake" && command && !taking && command_since.elapsed() > Duration::from_secs(8) {
-            command = false;
-            ev("sleep", 0.0, String::new());
-        }
-        // what the recognizer made of it
-        while let Ok((n, partial, r)) = res_rx.try_recv() {
-            if partial {
-                partial_out = false;
-                // a late guess after the phrase ended is not shown
-                if let Ok(text) = r {
-                    if taking && n == seq && !text.is_empty() {
-                        ev("partial", 0.0, text);
-                    }
-                }
-                continue;
-            }
-            finals_out = finals_out.saturating_sub(1);
-            let text = r?;
-            if mode != "wake" {
-                if !text.is_empty() {
-                    ev("final", 0.0, text);
-                }
-                continue;
-            }
-            if command {
-                command = false;
-                if !text.is_empty() {
-                    ev("final", 0.0, text);
-                }
-            } else if let Some(rest) = strip_wake(&text) {
-                if rest.is_empty() {
-                    // "Neko" alone: the next phrase is the request
-                    command = true;
-                    command_since = Instant::now();
-                    heard_any = false;
-                    ev("wake", 0.0, String::new());
-                } else {
-                    ev("final", 0.0, rest);
-                }
-            }
-        }
-        if ending && finals_out == 0 {
-            break Ok(());
+        // nothing said: "pause" gives up after a while
+        if !hold && !heard && begun.elapsed() > Duration::from_secs(8) {
+            break None;
         }
     };
     drop(stream);
-    drop(job_tx);
-    let _ = worker.join();
-    result
+    Ok(out.filter(|a| !a.is_empty()))
 }
 
 #[cfg(test)]
@@ -687,20 +606,47 @@ mod tests {
     }
 
     #[test]
-    fn the_wake_word_starts_a_request() {
-        assert_eq!(strip_wake("Неко, открой музыку."), Some("Открой музыку.".into()));
-        assert_eq!(strip_wake(" Нэко! Какая погода?"), Some("Какая погода?".into()));
-        assert_eq!(strip_wake("Neko open the browser"), Some("Open the browser".into()));
-        assert_eq!(strip_wake("Неко."), Some(String::new()));
-        assert_eq!(strip_wake("Некоторые люди"), None);
-        assert_eq!(strip_wake("Открой музыку"), None);
+    fn the_sound_goes_as_a_wav_in_a_form() {
+        let w = wav(&[0.0, 1.0, -1.0]);
+        assert_eq!(w.len(), 44 + 6);
+        assert_eq!(&w[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), RATE);
+        assert_eq!(i16::from_le_bytes([w[46], w[47]]), 32767);
+        let (ct, body) = form(&[("language", "ru")], b"WAV");
+        let b = ct.split("boundary=").nth(1).unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"language\"\r\n\r\nru\r\n"));
+        assert!(text.contains("filename=\"voice.wav\""));
+        assert!(text.ends_with(&format!("WAV\r\n--{b}--\r\n")));
+    }
+
+    /// The real engine on a recorded phrase (16 kHz, 16-bit mono WAV). Run by hand:
+    /// NV_WHISPER_EXE=…\whisper-server.exe NV_WHISPER_MODEL=…\ggml-base.bin NV_WHISPER_WAV=…\ru.wav
+    /// cargo test --lib -- --ignored engine_hears_a_phrase --nocapture
+    #[test]
+    #[ignore]
+    fn engine_hears_a_phrase() {
+        let var = |k: &str| PathBuf::from(std::env::var_os(k).expect(k));
+        let bytes = std::fs::read(var("NV_WHISPER_WAV")).unwrap();
+        let pcm: Vec<f32> = bytes[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        for round in 0..2 {
+            let t0 = Instant::now();
+            let port = server(&var("NV_WHISPER_EXE"), &var("NV_WHISPER_MODEL")).unwrap();
+            let text = transcribe(port, &pcm, "ru").unwrap();
+            println!("round {round}: {:?} in {} ms", text, t0.elapsed().as_millis());
+            assert!(text.to_lowercase().contains("музык"), "{text}");
+        }
+        halt();
+        assert!(SERVER.lock().unwrap().is_none());
     }
 
     #[test]
-    fn the_window_fits_the_phrase() {
-        assert_eq!(audio_ctx_for(0), 256);
-        assert_eq!(audio_ctx_for(RATE as usize * 4), 328);
-        assert_eq!(audio_ctx_for(RATE as usize * 60), 1500);
+    fn the_servers_answer_is_read() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"text\":\" \\u041f\\u0440\\u0438\\u0432\\u0435\\u0442\\n\"}";
+        assert_eq!(answer_text(ok).unwrap(), " Привет\n");
+        let bad = b"HTTP/1.1 200 OK\r\n\r\n{\"error\":\"failed to read audio data\"}";
+        assert_eq!(answer_text(bad).unwrap_err(), "engine: failed to read audio data");
+        assert!(answer_text(b"HTTP/1.1 500 Internal Server Error\r\n\r\noops").is_err());
     }
 
     #[test]

@@ -3327,6 +3327,8 @@ span.brp-ext-ic { background: var(--line); }
 .as-radio span { display: flex; flex-direction: column; gap: 2px; }
 .as-radio b { font-weight: 600; color: var(--text); }
 .as-radio small { color: var(--text-3); font-size: 11.5px; }
+/* an engine's row: no choice to make, only room where a model's radio is */
+.as-radio .as-vo-dot { flex: none; width: 21px; }
 /* the voice's models */
 .as-vo { display: flex; flex-direction: column; gap: 8px; }
 .as-vo-h { color: var(--text-2); }

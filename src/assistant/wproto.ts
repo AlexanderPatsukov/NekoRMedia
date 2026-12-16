@@ -33,17 +33,15 @@ export interface AswState {
   keys: { toggle: string; talk: string };
   voice: AswVoice;
 }
-/** the voice: off, the model loading, listening (quiet / speech), making out the last words, woken by the wake word */
-export type AswVoiceState = "off" | "loading" | "listen" | "speech" | "think" | "woke";
+/** the voice: off, starting, listening (quiet / speech), making out the words */
+export type AswVoiceState = "off" | "loading" | "listen" | "speech" | "think";
 export interface AswVoice {
   state: AswVoiceState;
   /** 0..1, the wave */
   level: number;
-  /** the words heard so far */
+  /** the words heard */
   text: string;
-  /** the wake word is listened for (its icon shows) */
-  wake: boolean;
-  /** there is a voice to talk with (built in, a model downloaded) */
+  /** there is a voice to talk with (an engine and a model downloaded) */
   can: boolean;
 }
 export type AswCmd =
