@@ -126,11 +126,15 @@ export function pageChanged(id: number, url: string) {
     jobs.delete(id);
     changed();
   }
+  // pictures go on on the same site (a reader that puts the next chapter's address up as it loads it)
   const m = picJobs.get(id);
   if (m && m.url !== url) {
-    m.stop = true;
-    picJobs.delete(id);
-    changed();
+    if (hostOf(url) === m.host) m.url = url;
+    else {
+      m.stop = true;
+      picJobs.delete(id);
+      changed();
+    }
   }
 }
 export function tabClosed(id: number) {
@@ -214,6 +218,8 @@ interface PicInfo {
   vis: number;
   src: string;
   done: boolean;
+  /** below the screen, next to come in sight */
+  ahead: boolean;
 }
 
 interface Line {
@@ -328,6 +334,15 @@ const FONT = `700 {size}px "Comic Sans MS", "Segoe UI", sans-serif`;
 interface PicJob {
   stop: boolean;
   url: string;
+  host: string;
+}
+/** what each picture (by its address) was read and translated to: a picture seen again (scrolled back to, drawn anew
+ *  by the site, the page opened again) is painted from here without asking the model; the last ones only */
+const readBefore = new Map<string, Block[]>();
+function remember(src: string, blocks: Block[]) {
+  readBefore.delete(src);
+  readBefore.set(src, blocks);
+  if (readBefore.size > 400) readBefore.delete(readBefore.keys().next().value!);
 }
 const picJobs = new Map<number, PicJob>();
 export const translatingImages = (id: number) => picJobs.has(id);
@@ -357,7 +372,9 @@ async function onePicture(id: number, info: PicInfo, host: string, page: string)
       await inPage(id, "L.showImages(true)").catch(() => {});
     }
   }
-  const blocks = await readPicture(data, host);
+  const known = info.src && !info.src.startsWith("data:") ? readBefore.get(info.src) : undefined;
+  const blocks = known ?? (await readPicture(data, host));
+  if (info.src && !info.src.startsWith("data:")) remember(info.src, blocks);
   if (!blocks.length) return true;
   await inPage(id, `L.paint(${info.k}, ${JSON.stringify(data)}, ${JSON.stringify(blocks)}, ${JSON.stringify(FONT)})`);
   return true;
@@ -366,23 +383,32 @@ async function onePicture(id: number, info: PicInfo, host: string, page: string)
 /** Translates the pictures in sight, and the next ones as they come in sight, until stopped or another page. */
 export async function translateImages(id: number, url: string) {
   if (picJobs.has(id)) return;
-  const job: PicJob = { stop: false, url };
+  const host = hostOf(url);
+  const job: PicJob = { stop: false, url, host };
   picJobs.set(id, job);
   changed();
-  const host = hostOf(url);
-  const tried = new Set<number>();
+  // a picture is tried once for its element and address (a site may put another picture in the same element)
+  const tried = new Set<string>();
   let told = false;
   let started = false;
   let unread = false;
+  let lost = 0;
+  let failed = 0;
   try {
     while (!job.stop) {
       let list: PicInfo[];
       try {
         list = await inPage<PicInfo[]>(id, "L.images(250)");
+        lost = 0;
       } catch {
-        break;
+        // the page is between two documents (the next chapter loading): it is asked again for a while
+        if (++lost > 30) break;
+        await sleep(1000);
+        continue;
       }
-      const next = list.filter((x) => !x.done && !tried.has(x.k) && x.vis > 0.25).sort((a, b) => b.vis - a.vis || a.y - b.y)[0];
+      const fresh = list.filter((x) => !x.done && !tried.has(`${x.k} ${x.src}`));
+      // the ones in sight first, the most shown first; then the next ones below the screen, nearest first
+      const next = fresh.filter((x) => x.vis > 0.25).sort((a, b) => b.vis - a.vis || a.y - b.y)[0] ?? fresh.filter((x) => x.ahead).sort((a, b) => a.y - b.y)[0];
       if (!next) {
         if (!told && !list.length) {
           told = true;
@@ -391,19 +417,24 @@ export async function translateImages(id: number, url: string) {
         await sleep(900);
         continue;
       }
-      tried.add(next.k);
+      tried.add(`${next.k} ${next.src}`);
       if (!started) {
         started = true;
         toast(tt("br.tr.reading"));
       }
       try {
-        if (!(await onePicture(id, next, host, url)) && !unread) {
+        if (!(await onePicture(id, next, host, job.url)) && !unread) {
           unread = true;
           toast(tt("br.tr.unread"), "error");
         }
+        failed = 0;
       } catch (e) {
-        toast(tt("br.tr.failed", { e: String(e) }), "error");
-        break;
+        // one picture the model could not read does not stop the rest; three in a row do (the server is down)
+        if (job.stop) break;
+        if (++failed >= 3) {
+          toast(tt("br.tr.failed", { e: String(e) }), "error");
+          break;
+        }
       }
     }
   } finally {
