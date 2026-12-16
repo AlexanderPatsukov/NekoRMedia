@@ -2,8 +2,10 @@
 //! own ready-made server (`whisper-server.exe`, fetched with the models into `assistant\engine\`: nothing to build).
 //! It is started on 127.0.0.1 with the chosen model, kept while it is used, and dies with the program (a job object).
 //! No sound leaves the computer and nothing is answered aloud: the text goes into the Assistant's box like typed words.
-//! Two ways to talk: hold a key while speaking ("hold"), or press and speak until a pause ("pause"). The page gets
-//! "asst-voice" events: the level for the wave, then the text.
+//! Two ways to talk: hold a key while speaking ("hold"), or press and speak until a pause ("pause"). And a third,
+//! "wake": while the program is open, every phrase heard is made out, and one that starts with the person's own call
+//! ("эй, собака") wakes the Assistant: the rest of it is the request, or the next phrase is when the call came alone.
+//! The page gets "asst-voice" events: the level for the wave, then the text.
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -140,6 +142,72 @@ pub fn mono(data: &[f32], ch: usize, out: &mut Vec<f32>) {
         return;
     }
     out.extend(data.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
+}
+
+/// The words of a text with where each ends in it, lower-case, ё as е (whisper writes either).
+fn words(text: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() {
+            cur.extend(c.to_lowercase().map(|c| if c == 'ё' { 'е' } else { c }));
+        } else if !cur.is_empty() {
+            out.push((std::mem::take(&mut cur), i));
+        }
+    }
+    if !cur.is_empty() {
+        out.push((cur, text.len()));
+    }
+    out
+}
+
+/// How many letters must change to turn one into the other.
+fn distance(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (row[j + 1] + 1).min(row[j] + 1).min(prev + usize::from(ca != cb));
+            prev = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+/// Whether the person's call (`phrase`) opens what was heard; answers the rest (the request, "" when the call came
+/// alone). whisper hears a call a bit differently each time ("эй собака", "Хей, собака!", "эйсобака"), so the words
+/// are compared joined, a few letters off allowed, and a word or two may come before it ("ну, эй собака").
+pub fn match_wake(text: &str, phrase: &str) -> Option<String> {
+    let want: Vec<char> = words(phrase).into_iter().flat_map(|w| w.0.chars().collect::<Vec<_>>()).collect();
+    if want.len() < 3 {
+        return None;
+    }
+    // a quarter of the letters (a short call has to be nearly exact)
+    let allowed = if want.len() < 5 { 0 } else { want.len() / 4 };
+    let n = words(phrase).len();
+    let heard = words(text);
+    let mut best: Option<(usize, usize)> = None;
+    for start in 0..heard.len().min(3) {
+        let mut got: Vec<char> = Vec::new();
+        for end in start..heard.len().min(start + n + 2) {
+            got.extend(heard[end].0.chars());
+            let d = distance(&got, &want);
+            if d <= allowed && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, heard[end].1));
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    let rest = text[best?.1..].trim_start_matches(|c: char| !c.is_alphanumeric()).trim_end();
+    let mut cs = rest.chars();
+    Some(match cs.next() {
+        Some(f) => f.to_uppercase().chain(cs).collect(),
+        None => String::new(),
+    })
 }
 
 /// The sound as a WAV file (16-bit, mono, 16 kHz), as the server takes it.
@@ -338,15 +406,19 @@ pub struct VoiceOpts {
     /// the microphone (`None`: the system's)
     #[serde(default)]
     pub mic: Option<String>,
-    /// "hold" or "pause"
+    /// "hold", "pause" or "wake"
     pub mode: String,
+    /// "wake": the person's call
+    #[serde(default)]
+    pub wake: String,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceEv {
     pub sid: u64,
-    /// listen, speech, think (the words are being made out), final, idle, error
+    /// listen, speech, think (the words are being made out), final, idle, error; and for "wake": wake (the call came
+    /// alone, the next phrase is the request), sleep (no request came after it)
     pub state: &'static str,
     /// 0..1, for the wave
     pub level: f32,
@@ -376,8 +448,11 @@ pub fn assistant_voice_start(app: AppHandle, opts: VoiceOpts) -> Result<u64> {
     }
     let engine = super::models::engine_to_use(&root).ok_or("noengine")?;
     let exe = super::models::engine_exe(&root, engine);
-    if !matches!(opts.mode.as_str(), "hold" | "pause") {
-        return Err("mode".into());
+    match opts.mode.as_str() {
+        "hold" | "pause" => {}
+        "wake" if words(&opts.wake).iter().map(|w| w.0.chars().count()).sum::<usize>() >= 3 => {}
+        "wake" => return Err("nowake".into()),
+        _ => return Err("mode".into()),
     }
     let id = NEXT.fetch_add(1, Ordering::SeqCst);
     let stop = Arc::new(AtomicU8::new(STOP_NONE));
@@ -389,6 +464,7 @@ pub fn assistant_voice_start(app: AppHandle, opts: VoiceOpts) -> Result<u64> {
         *s = Some(Ctl { id, stop: stop.clone() });
     }
     // the server starts while the person speaks (a model takes a moment to load)
+    let (exe2, model2) = (exe.clone(), model.clone());
     let up = std::thread::spawn(move || server(&exe, &model));
     std::thread::Builder::new()
         .name("asst-voice".into())
@@ -396,17 +472,11 @@ pub fn assistant_voice_start(app: AppHandle, opts: VoiceOpts) -> Result<u64> {
             let ev = |state: &'static str, level: f32, text: String| {
                 let _ = app.emit("asst-voice", VoiceEv { sid: id, state, level, text });
             };
-            let r = listen(&opts, &stop, &ev).and_then(|pcm| {
-                let Some(pcm) = pcm else { return Ok(()) };
-                ev("think", 0.0, String::new());
-                let port = up.join().map_err(|_| "engine".to_string())??;
-                let text = transcribe(port, &pcm, &opts.lang)?;
-                // a talk dropped while its words were made out says nothing
-                if stop.load(Ordering::SeqCst) != STOP_DROP && !text.is_empty() {
-                    ev("final", 0.0, text);
-                }
-                Ok(())
-            });
+            let r = if opts.mode == "wake" {
+                up.join().map_err(|_| "engine".to_string()).and_then(|r| r).and_then(|_| wake(&opts, &exe2, &model2, &stop, &ev))
+            } else {
+                talk(&opts, &stop, &ev, up)
+            };
             if let Err(e) = r {
                 crate::elog!("assistant: voice: {e}");
                 ev("error", 0.0, e);
@@ -420,6 +490,85 @@ pub fn assistant_voice_start(app: AppHandle, opts: VoiceOpts) -> Result<u64> {
         })
         .map_err(|e| e.to_string())?;
     Ok(id)
+}
+
+/// One talk: the phrase, then its words.
+fn talk(opts: &VoiceOpts, stop: &AtomicU8, ev: &dyn Fn(&'static str, f32, String), up: std::thread::JoinHandle<Result<u16>>) -> Result<()> {
+    let hold = opts.mode == "hold";
+    let mut mic = Mic::open(&opts.mic)?;
+    super::did(&format!("voice: listening ({})", opts.mode));
+    let how = How { hold, give_up: (!hold).then_some(Duration::from_secs(8)), levels: true, max_s: 30 };
+    let Some(pcm) = listen(&mut mic, &how, stop, ev) else { return Ok(()) };
+    drop(mic);
+    ev("think", 0.0, String::new());
+    let port = up.join().map_err(|_| "engine".to_string())??;
+    let text = transcribe(port, &pcm, &opts.lang)?;
+    // a talk dropped while its words were made out says nothing
+    if stop.load(Ordering::SeqCst) != STOP_DROP && !text.is_empty() {
+        ev("final", 0.0, text);
+    }
+    Ok(())
+}
+
+/// Listening for the call until stopped: each phrase heard is made out here and dropped unless it starts with the
+/// call. The words heard are never kept or written down.
+fn wake(opts: &VoiceOpts, exe: &Path, model: &Path, stop: &AtomicU8, ev: &dyn Fn(&'static str, f32, String)) -> Result<()> {
+    let mut mic = Mic::open(&opts.mic)?;
+    super::did("voice: listening for the call");
+    wake_on(&mut mic, opts, exe, model, stop, ev)
+}
+
+fn wake_on(mic: &mut Mic, opts: &VoiceOpts, exe: &Path, model: &Path, stop: &AtomicU8, ev: &dyn Fn(&'static str, f32, String)) -> Result<()> {
+    let running = || stop.load(Ordering::SeqCst) == STOP_NONE;
+    // a call with its request fits in a few seconds; longer is talk or a film, not for us
+    let call = How { hold: false, give_up: None, levels: false, max_s: 12 };
+    let request = How { hold: false, give_up: Some(Duration::from_secs(8)), levels: true, max_s: 30 };
+    let mut failed = 0;
+    // the server is asked again each time: it may have been stopped (a model deleted) and is started again then
+    let hear = |pcm: &[f32]| server(exe, model).and_then(|port| transcribe(port, pcm, &opts.lang));
+    while running() {
+        let Some(pcm) = listen(mic, &call, stop, ev) else { continue };
+        if !running() {
+            break;
+        }
+        let text = match hear(&pcm) {
+            Ok(t) => {
+                failed = 0;
+                t
+            }
+            Err(e) if failed < 3 => {
+                failed += 1;
+                crate::elog!("assistant: voice: {e}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(rest) = match_wake(&text, &opts.wake) else { continue };
+        super::did("voice: the call was heard");
+        let said = if !rest.is_empty() {
+            rest
+        } else {
+            ev("wake", 0.0, String::new());
+            let next = listen(mic, &request, stop, ev);
+            if !running() {
+                break;
+            }
+            let t = match next {
+                Some(pcm) => {
+                    ev("think", 0.0, String::new());
+                    hear(&pcm)?
+                }
+                None => String::new(),
+            };
+            if t.is_empty() {
+                ev("sleep", 0.0, String::new());
+                continue;
+            }
+            t
+        };
+        ev("final", 0.0, said);
+    }
+    Ok(())
 }
 
 /// Ends the session: `send` keeps what was said (it is turned to text and comes as "final"), else it is dropped.
@@ -440,80 +589,123 @@ pub fn assistant_voice_unload() {
 
 // ------------------------------------------------------------ the session
 
-/// The microphone's sound as it comes (mono, at the device's rate).
-fn open_mic(mic: &Option<String>, sink: Arc<Mutex<Vec<f32>>>) -> Result<(cpal::Stream, u32)> {
-    use cpal::traits::{DeviceTrait, StreamTrait};
-    let dev = crate::capaudio::find_device(false, mic).map_err(|e| format!("mic: {e}"))?;
-    let cfg = dev.default_input_config().map_err(|e| format!("mic: {e}"))?;
-    let ch = cfg.channels() as usize;
-    let rate = cfg.sample_rate();
-    let sc = cpal::StreamConfig { channels: cfg.channels(), sample_rate: rate, buffer_size: cpal::BufferSize::Default };
-    let on_err = |e: cpal::Error| crate::elog!("assistant: voice mic: {e}");
-    let timeout = Some(Duration::from_secs(3));
-    let push = move |f: &[f32]| {
-        let mut b = sink.lock().unwrap();
-        // a stalled reader never grows this past a minute
-        if b.len() < 48_000 * 60 {
-            mono(f, ch, &mut b);
-        }
-    };
-    let stream = match cfg.sample_format() {
-        cpal::SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(sc, move |d, _| push(d), on_err, timeout),
-        cpal::SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(
-            sc,
-            move |d, _| push(&d.iter().map(|&x| x as f32 / 32768.0).collect::<Vec<_>>()),
-            on_err,
-            timeout,
-        ),
-        cpal::SampleFormat::I32 => dev.build_input_stream::<i32, _, _>(
-            sc,
-            move |d, _| push(&d.iter().map(|&x| x as f32 / 2_147_483_648.0).collect::<Vec<_>>()),
-            on_err,
-            timeout,
-        ),
-        f => return Err(format!("mic: sample format {f:?}")),
-    }
-    .map_err(|e| format!("mic: {e}"))?;
-    stream.play().map_err(|e| format!("mic: {e}"))?;
-    Ok((stream, rate))
+/// The microphone, open while a session runs: its sound at 16 kHz, and the gate that tells speech from the room.
+struct Mic {
+    /// None: a recording given to a test
+    _stream: Option<cpal::Stream>,
+    sink: Arc<Mutex<Vec<f32>>>,
+    rate: u32,
+    rs: crate::voice_live::Resampler,
+    raw: Vec<f32>,
+    /// at 16 kHz, not yet looked at
+    ready: std::collections::VecDeque<f32>,
+    gate: Gate,
 }
 
-/// Listens until the phrase is over ("hold": the key let go; "pause": a pause after speech). Answers the phrase at
-/// 16 kHz, or None when it was dropped or nothing was said.
-fn listen(opts: &VoiceOpts, stop: &AtomicU8, ev: &dyn Fn(&'static str, f32, String)) -> Result<Option<Vec<f32>>> {
-    let hold = opts.mode == "hold";
-    let sink = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let (stream, dev_rate) = open_mic(&opts.mic, sink.clone())?;
-    super::did(&format!("voice: listening ({})", opts.mode));
-    let mut rs = crate::voice_live::Resampler::default();
-    let mut gate = Gate::default();
-    let mut raw = Vec::<f32>::new();
+/// 20 ms: the gate looks at the sound this much at a time (what came while a phrase was made out too)
+const FRAME: usize = RATE as usize / 50;
+
+impl Mic {
+    fn open(mic: &Option<String>) -> Result<Mic> {
+        use cpal::traits::{DeviceTrait, StreamTrait};
+        let sink = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let dev = crate::capaudio::find_device(false, mic).map_err(|e| format!("mic: {e}"))?;
+        let cfg = dev.default_input_config().map_err(|e| format!("mic: {e}"))?;
+        let ch = cfg.channels() as usize;
+        let rate = cfg.sample_rate();
+        let sc = cpal::StreamConfig { channels: cfg.channels(), sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+        let on_err = |e: cpal::Error| crate::elog!("assistant: voice mic: {e}");
+        let timeout = Some(Duration::from_secs(3));
+        let to = sink.clone();
+        let push = move |f: &[f32]| {
+            let mut b = to.lock().unwrap();
+            // a stalled reader never grows this past a minute
+            if b.len() < 48_000 * 60 {
+                mono(f, ch, &mut b);
+            }
+        };
+        let stream = match cfg.sample_format() {
+            cpal::SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(sc, move |d, _| push(d), on_err, timeout),
+            cpal::SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(
+                sc,
+                move |d, _| push(&d.iter().map(|&x| x as f32 / 32768.0).collect::<Vec<_>>()),
+                on_err,
+                timeout,
+            ),
+            cpal::SampleFormat::I32 => dev.build_input_stream::<i32, _, _>(
+                sc,
+                move |d, _| push(&d.iter().map(|&x| x as f32 / 2_147_483_648.0).collect::<Vec<_>>()),
+                on_err,
+                timeout,
+            ),
+            f => return Err(format!("mic: sample format {f:?}")),
+        }
+        .map_err(|e| format!("mic: {e}"))?;
+        stream.play().map_err(|e| format!("mic: {e}"))?;
+        Ok(Mic::with(Some(stream), sink, rate))
+    }
+
+    fn with(stream: Option<cpal::Stream>, sink: Arc<Mutex<Vec<f32>>>, rate: u32) -> Mic {
+        Mic { _stream: stream, sink, rate, rs: Default::default(), raw: Vec::new(), ready: Default::default(), gate: Gate::default() }
+    }
+
+    /// The next 20 ms at 16 kHz into `out`; false when nothing new has come yet.
+    fn frame(&mut self, out: &mut Vec<f32>) -> bool {
+        if self.ready.len() < FRAME {
+            self.raw.clear();
+            std::mem::swap(&mut self.raw, &mut *self.sink.lock().unwrap());
+            out.clear();
+            self.rs.run(self.rate, RATE, &self.raw, out);
+            self.ready.extend(out.iter().copied());
+        }
+        out.clear();
+        let n = self.ready.len().min(FRAME);
+        out.extend(self.ready.drain(..n));
+        n > 0
+    }
+}
+
+/// How a phrase is listened for.
+struct How {
+    /// it goes on until the key is let go (else a pause after speech ends it)
+    hold: bool,
+    /// nothing said this long: it is given up
+    give_up: Option<Duration>,
+    /// the level goes to the page (for the wave)
+    levels: bool,
+    /// longer than this, what there is goes
+    max_s: u32,
+}
+
+/// Listens until the phrase is over ("hold": the key let go; else a pause after speech). Answers the phrase at
+/// 16 kHz, or None when it was dropped, given up, or nothing was said.
+fn listen(mic: &mut Mic, how: &How, stop: &AtomicU8, ev: &dyn Fn(&'static str, f32, String)) -> Option<Vec<f32>> {
+    let hold = how.hold;
     let mut fresh = Vec::<f32>::new();
     // the last 0.4 s before the speech began (its first sound is quieter than the gate)
     let pre_len = RATE as usize * 2 / 5;
     let mut pre = std::collections::VecDeque::<f32>::with_capacity(pre_len + RATE as usize);
-    let max_len = RATE as usize * 30;
-    // "hold" takes everything from the start; "pause" starts at the first speech
+    let max_len = RATE as usize * how.max_s as usize;
+    // "hold" takes everything from the start; else it starts at the first speech
     let mut taking = hold;
     let mut heard = false;
     let mut audio = Vec::<f32>::new();
     let begun = Instant::now();
     let mut level_at = Instant::now();
     let mut peak = 0.0f32;
+    // a phrase may still be going on from before (the call, and the request after it without a pause)
+    mic.gate.speaking = false;
     let out = loop {
-        std::thread::sleep(Duration::from_millis(40));
         match stop.load(Ordering::SeqCst) {
             STOP_DROP => break None,
             STOP_SEND => break (hold || heard).then_some(audio),
             _ => {}
         }
-        raw.clear();
-        std::mem::swap(&mut raw, &mut *sink.lock().unwrap());
-        fresh.clear();
-        rs.run(dev_rate, RATE, &raw, &mut fresh);
-        if !fresh.is_empty() {
+        if !mic.frame(&mut fresh) {
+            std::thread::sleep(Duration::from_millis(40));
+        } else {
             let db = rms_db(&fresh);
-            let edge = gate.feed(db, (fresh.len() as u32 * 1000 / RATE).max(1));
+            let edge = mic.gate.feed(db, (fresh.len() as u32 * 1000 / RATE).max(1));
             peak = peak.max(((db + 60.0) / 50.0).clamp(0.0, 1.0));
             if taking {
                 audio.extend_from_slice(&fresh);
@@ -544,18 +736,16 @@ fn listen(opts: &VoiceOpts, stop: &AtomicU8, ev: &dyn Fn(&'static str, f32, Stri
                 break Some(audio);
             }
         }
-        if level_at.elapsed() >= Duration::from_millis(66) {
+        if how.levels && level_at.elapsed() >= Duration::from_millis(66) {
             level_at = Instant::now();
-            ev(if gate.speaking { "speech" } else { "listen" }, peak, String::new());
+            ev(if mic.gate.speaking { "speech" } else { "listen" }, peak, String::new());
             peak = 0.0;
         }
-        // nothing said: "pause" gives up after a while
-        if !hold && !heard && begun.elapsed() > Duration::from_secs(8) {
+        if !heard && how.give_up.is_some_and(|g| begun.elapsed() > g) {
             break None;
         }
     };
-    drop(stream);
-    Ok(out.filter(|a| !a.is_empty()))
+    out.filter(|a| !a.is_empty())
 }
 
 #[cfg(test)]
@@ -638,6 +828,74 @@ mod tests {
         }
         halt();
         assert!(SERVER.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_call_is_found_however_whisper_wrote_it() {
+        let call = "эй собака";
+        assert_eq!(match_wake("Эй, собака, включи трек.", call).as_deref(), Some("Включи трек."));
+        assert_eq!(match_wake("Хей собака включи трек", call).as_deref(), Some("Включи трек"));
+        assert_eq!(match_wake("Эйсобака, открой музыку", call).as_deref(), Some("Открой музыку"));
+        assert_eq!(match_wake("Ну, эй собака! Сделай погромче", call).as_deref(), Some("Сделай погромче"));
+        // the call alone: the request is the next phrase
+        assert_eq!(match_wake("Эй, собака!", call).as_deref(), Some(""));
+        // talk that only has the words somewhere in it is not a call
+        assert_eq!(match_wake("Включи трек", call), None);
+        assert_eq!(match_wake("Я вчера видел, как эй собака бежит", call), None);
+        assert_eq!(match_wake("Эй, соседка, привет", call), None);
+        // a short call must be nearly exact: "некоторые" is not "Неко"
+        assert_eq!(match_wake("Неко, открой вкладки", "Неко").as_deref(), Some("Открой вкладки"));
+        assert_eq!(match_wake("Некоторые вкладки закрой", "Неко"), None);
+        assert_eq!(match_wake("Нэко, привет", "Неко"), None);
+        // ё and е are one letter, Latin calls work too
+        assert_eq!(match_wake("Ёжик, стоп", "ежик").as_deref(), Some("Стоп"));
+        assert_eq!(match_wake("Hey Jarvis, play music", "hey jarvis").as_deref(), Some("Play music"));
+        // a call of fewer than three letters is not listened for
+        assert_eq!(match_wake("Эй, стоп", "эй"), None);
+    }
+
+    /// The call heard in a recording, the whole way (the gate, the server, the call): set NV_WHISPER_EXE and
+    /// NV_WHISPER_MODEL as for `engine_hears_a_phrase`, and NV_WAKE_WAV to a 16 kHz recording of
+    /// "Эй, собака, включи трек. … Какая сегодня погода? … Эй, собака! … Открой музыку." with pauses between.
+    #[test]
+    #[ignore]
+    fn the_call_wakes_it_in_a_recording() {
+        let var = |k: &str| PathBuf::from(std::env::var_os(k).expect(k));
+        let bytes = std::fs::read(var("NV_WAKE_WAV")).unwrap();
+        let mut pcm: Vec<f32> = bytes[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        pcm.extend(std::iter::repeat_n(0.0, RATE as usize * 2));
+        let mut mic = Mic::with(None, Arc::new(Mutex::new(pcm)), RATE);
+        let opts = VoiceOpts { model: "base".into(), lang: "ru".into(), mic: None, mode: "wake".into(), wake: "эй собака".into() };
+        let got = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let stop = Arc::new(AtomicU8::new(STOP_NONE));
+        let (g, st) = (got.clone(), stop.clone());
+        let t0 = Instant::now();
+        let watcher = std::thread::spawn(move || {
+            // stopped once both requests came (or after a minute)
+            while t0.elapsed() < Duration::from_secs(60) && g.lock().unwrap().iter().filter(|e| e.0 == "final").count() < 2 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            st.store(STOP_DROP, Ordering::SeqCst);
+        });
+        let ev = |state: &'static str, _l: f32, text: String| {
+            if !matches!(state, "listen" | "speech") {
+                println!("{:>6} ms  {state} {text}", t0.elapsed().as_millis());
+                got.lock().unwrap().push((state.into(), text));
+            }
+        };
+        wake_on(&mut mic, &opts, &var("NV_WHISPER_EXE"), &var("NV_WHISPER_MODEL"), &stop, &ev).unwrap();
+        watcher.join().unwrap();
+        halt();
+        let got = got.lock().unwrap();
+        let finals: Vec<String> = got.iter().filter(|e| e.0 == "final").map(|e| e.1.to_lowercase()).collect();
+        assert_eq!(finals.len(), 2, "{got:?}");
+        // base hears the synthetic voice as "включит рек" at times
+        assert!(finals[0].contains("рек"), "{got:?}");
+        assert!(finals[1].contains("музык"), "{got:?}");
+        // the weather was not for us; the call alone woke it once
+        assert!(!finals.iter().any(|f| f.contains("погод")), "{got:?}");
+        assert_eq!(got.iter().filter(|e| e.0 == "wake").count(), 1, "{got:?}");
     }
 
     #[test]

@@ -11,7 +11,7 @@ import { t, type I18nKey } from "../i18n";
 import { toast } from "../ui";
 import { addViewer, asst, asstReady, newChat, onAsst, send, stop } from "./chat";
 import { asstPrefs } from "./prefs";
-import { endTalk, onVoice, refreshVoice, startTalk, talking, voiceNow } from "./voice";
+import { applyWake, endTalk, onVoice, startTalk, talking, voiceNow } from "./voice";
 import type { Entry } from "./store";
 import { ASW_CMD, ASW_DO, ASW_FACE, ASW_LABEL, ASW_STATE, loadAswPos, type AswAct, type AswCmd, type AswDo, type AswMsg, type AswPhase, type AswState } from "./wproto";
 
@@ -353,5 +353,6 @@ export async function startAssistantWidget(): Promise<void> {
   });
   await applyAssistantKeys(false);
   if (asstPrefs().widget) await openAssistantWidget();
-  await refreshVoice();
+  // the call is listened for from the start, while the program is open
+  await applyWake();
 }
