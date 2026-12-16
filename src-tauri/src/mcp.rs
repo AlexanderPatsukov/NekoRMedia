@@ -421,6 +421,14 @@ pub fn mcp_result(id: u64, result: Value) {
 }
 
 // ------------------------------------------------------------------ the window's picture
+/// The window's picture for the app's own Assistant (base64 PNG), the same one MCP's `screenshot` gives.
+#[tauri::command]
+pub async fn mcp_window_shot(app: tauri::AppHandle) -> Result<String, String> {
+    use base64::Engine as _;
+    let png = tauri::async_runtime::spawn_blocking(move || screenshot(&app)).await.map_err(|e| e.to_string())??;
+    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+}
+
 #[cfg(windows)]
 fn screenshot(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
     use tauri::Manager;

@@ -293,6 +293,8 @@ fn with_body(mut c: Command) -> Command {
 pub struct Piece {
     pub text: String,
     pub think: String,
+    /// pieces of the tools the model calls (`delta.tool_calls`), put together by `merge_calls`
+    pub calls: Vec<Value>,
     pub error: Option<String>,
     pub done: bool,
 }
@@ -318,11 +320,72 @@ pub fn piece_of(line: &str) -> Option<Piece> {
     let d = v.pointer("/choices/0/delta")?;
     let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let think = if d.get("reasoning_content").is_some() { s("reasoning_content") } else { s("reasoning") };
-    Some(Piece { text: s("content"), think, ..Default::default() })
+    let calls = d.get("tool_calls").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+    Some(Piece { text: s("content"), think, calls, ..Default::default() })
+}
+/// Puts a streamed tool call together: each piece names its call by `index` and adds to its name and arguments.
+pub fn merge_calls(acc: &mut Vec<Value>, pieces: &[Value]) {
+    for p in pieces {
+        // without an index: a new call when it brings a new id, else more of the last one
+        let new_id = p.get("id").and_then(|x| x.as_str()).filter(|x| !x.is_empty());
+        let fresh = acc.is_empty() || new_id.is_some_and(|id| acc.last().is_some_and(|c| c["id"] != id));
+        let i = p.get("index").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(if fresh { acc.len() } else { acc.len() - 1 });
+        while acc.len() <= i {
+            let k = acc.len();
+            acc.push(json!({ "id": format!("call_{k}"), "type": "function", "function": { "name": "", "arguments": "" } }));
+        }
+        let c = &mut acc[i];
+        if let Some(id) = p.get("id").and_then(|x| x.as_str()).filter(|x| !x.is_empty()) {
+            c["id"] = json!(id);
+        }
+        let f = p.get("function");
+        if let Some(name) = f.and_then(|f| f.get("name")).and_then(|x| x.as_str()).filter(|x| !x.is_empty()) {
+            let had = c["function"]["name"].as_str().unwrap_or("").to_string();
+            // most servers send the name once; some send it again whole with every piece
+            if had != name {
+                c["function"]["name"] = json!(format!("{had}{name}"));
+            }
+        }
+        match f.and_then(|f| f.get("arguments")) {
+            Some(Value::String(a)) => {
+                let had = c["function"]["arguments"].as_str().unwrap_or("").to_string();
+                c["function"]["arguments"] = json!(format!("{had}{a}"));
+            }
+            // a server that sends the arguments as an object, not as JSON text
+            Some(v @ Value::Object(_)) => c["function"]["arguments"] = json!(v.to_string()),
+            _ => {}
+        }
+    }
 }
 
+/// Tool calls a model wrote into its text (`<tool_call>{"name":…,"arguments":{…}}</tool_call>`, the Hermes and Qwen
+/// way) when the server does not read them out itself: the text without them, and the calls.
+pub fn calls_in_text(text: &str) -> (String, Vec<Value>) {
+    let mut rest = String::new();
+    let mut calls = Vec::new();
+    let mut s = text;
+    while let Some(a) = s.find("<tool_call>") {
+        let Some(len) = s[a..].find("</tool_call>") else { break };
+        let inner = s[a + 11..a + len].trim();
+        let v: Option<Value> = serde_json::from_str(inner).ok();
+        match v.as_ref().and_then(|v| Some((v.get("name")?.as_str()?.to_string(), v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or(json!({}))))) {
+            Some((name, args)) => {
+                rest.push_str(&s[..a]);
+                let args = if let Value::String(t) = args { t } else { args.to_string() };
+                calls.push(json!({ "id": format!("call_t{}", calls.len()), "type": "function", "function": { "name": name, "arguments": args } }));
+            }
+            None => rest.push_str(&s[..a + len + 12]),
+        }
+        s = &s[a + len + 12..];
+    }
+    rest.push_str(s);
+    (rest.trim().to_string(), calls)
+}
+
+
 /// A chat call whose answer comes in pieces: `llm://delta` {id, text, think} as it is written, then `llm://done`
-/// {id, error}. Answers at once; `llm_cancel` stops it.
+/// {id, error, cancelled, tool_calls, content} (`content` only when tool calls were taken out of the text). Answers
+/// at once; `llm_cancel` stops it.
 #[tauri::command]
 pub async fn llm_stream(app: AppHandle, rid: u32, base: String, key: String, mut body: Value) -> Result<()> {
     let base = base_of(&base)?;
@@ -345,6 +408,8 @@ pub async fn llm_stream(app: AppHandle, rid: u32, base: String, key: String, mut
     std::thread::spawn(move || {
         let _keep = h;
         let mut error: Option<String> = None;
+        let mut calls: Vec<Value> = Vec::new();
+        let mut text = String::new();
         for line in BufReader::new(out).lines() {
             let Ok(line) = line else { break };
             let Some(p) = piece_of(&line) else { continue };
@@ -355,6 +420,8 @@ pub async fn llm_stream(app: AppHandle, rid: u32, base: String, key: String, mut
             if p.done {
                 break;
             }
+            merge_calls(&mut calls, &p.calls);
+            text.push_str(&p.text);
             if !p.text.is_empty() || !p.think.is_empty() {
                 let _ = app.emit("llm://delta", json!({ "id": rid, "text": p.text, "think": p.think }));
             }
@@ -371,7 +438,12 @@ pub async fn llm_stream(app: AppHandle, rid: u32, base: String, key: String, mut
                 error = Some(if e.trim().is_empty() { "the model did not answer".into() } else { e.trim().to_string() });
             }
         }
-        let _ = app.emit("llm://done", json!({ "id": rid, "error": error, "cancelled": cancelled }));
+        // calls the server did not read out of the text: the text without them goes back too
+        let (content, written) = if calls.is_empty() && text.contains("<tool_call>") { calls_in_text(&text) } else { (String::new(), Vec::new()) };
+        let content = if written.is_empty() { Value::Null } else { json!(content) };
+        calls.extend(written);
+        calls.retain(|c| c["function"]["name"].as_str().is_some_and(|n| !n.is_empty()));
+        let _ = app.emit("llm://done", json!({ "id": rid, "error": error, "cancelled": cancelled, "tool_calls": calls, "content": content }));
     });
     Ok(())
 }
@@ -597,6 +669,45 @@ mod tests {
         assert!(piece_of("data: [DONE]").unwrap().done);
         assert_eq!(piece_of(r#"{"error":{"message":"no such model"}}"#).unwrap().error.as_deref(), Some("no such model"));
         assert_eq!(piece_of(r#"data: {"error":{"message":"busy"}}"#).unwrap().error.as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn streamed_tool_calls_are_put_together() {
+        let mut acc = Vec::new();
+        for line in [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"browser_tabs","arguments":""}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"browser_close","arguments":{"tabIds":[3]}}}]}}]}"#,
+        ] {
+            merge_calls(&mut acc, &piece_of(line).unwrap().calls);
+        }
+        assert_eq!(acc.len(), 2);
+        assert_eq!(acc[0]["id"], "call_a");
+        assert_eq!(acc[0]["function"]["name"], "browser_tabs");
+        assert_eq!(acc[0]["function"]["arguments"], r#"{"a":1}"#);
+        assert_eq!(acc[1]["function"]["name"], "browser_close");
+        assert_eq!(acc[1]["function"]["arguments"], r#"{"tabIds":[3]}"#);
+        // a server that repeats the name whole and sends no id
+        let mut acc = Vec::new();
+        merge_calls(&mut acc, &[json!({"index":0,"function":{"name":"open_app","arguments":"{\"app\""}})]);
+        merge_calls(&mut acc, &[json!({"index":0,"function":{"name":"open_app","arguments":":\"docs\"}"}})]);
+        assert_eq!(acc[0]["function"]["name"], "open_app");
+        assert_eq!(acc[0]["function"]["arguments"], r#"{"app":"docs"}"#);
+        assert_eq!(acc[0]["id"], "call_0");
+    }
+
+    #[test]
+    fn tool_calls_written_into_the_text_are_read() {
+        let (rest, calls) = calls_in_text("Сейчас.\n<tool_call>\n{\"name\": \"browser_tabs\", \"arguments\": {}}\n</tool_call>\n<tool_call>{\"name\":\"browser_close\",\"arguments\":{\"tabIds\":[1,2]}}</tool_call>");
+        assert_eq!(rest, "Сейчас.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["function"]["name"], "browser_tabs");
+        assert_eq!(calls[1]["function"]["arguments"], r#"{"tabIds":[1,2]}"#);
+        // not a call: left in the text
+        let (rest, calls) = calls_in_text("a <tool_call>not json</tool_call> b <tool_call>unclosed");
+        assert!(calls.is_empty());
+        assert_eq!(rest, "a <tool_call>not json</tool_call> b <tool_call>unclosed");
     }
 
     #[test]

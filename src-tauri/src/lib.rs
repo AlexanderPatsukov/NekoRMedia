@@ -19,6 +19,7 @@ mod mcp;
 mod convert;
 mod browser;
 mod llm;
+mod assistant;
 mod voice_live;
 mod voicefx;
 mod files;
@@ -1050,6 +1051,7 @@ pub fn run() {
             mcp::mcp_stop,
             mcp::mcp_info,
             mcp::mcp_result,
+            mcp::mcp_window_shot,
             convert::convert_start,
             convert::convert_cancel,
             voice_live::voice_live_start,
@@ -1087,6 +1089,11 @@ pub fn run() {
             llm::llm_chat,
             llm::llm_stream,
             llm::llm_cancel,
+            assistant::assistant_chats,
+            assistant::assistant_chat_load,
+            assistant::assistant_chat_save,
+            assistant::assistant_chat_delete,
+            assistant::assistant_pick_tab,
             llm::translate_ms,
             llm::translate_google,
             llm::fetch_image,
