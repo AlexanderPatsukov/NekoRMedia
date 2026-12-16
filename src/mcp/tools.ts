@@ -75,6 +75,17 @@ const convert = async () => {
   document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "convert" }));
   return import("../convert/jobs");
 };
+/** the Browser, made (not shown) and its tabs back from last time */
+const browser = async () => {
+  const b = (await import("../browser/panel")).browserMcp;
+  await b.ready();
+  return b;
+};
+/** a picture the client sees as one (not as text) */
+export interface ImageResult {
+  mcpImage: string;
+  text?: string;
+}
 const strs = (a: Json, k: string) => (Array.isArray(a[k]) ? (a[k] as unknown[]).filter((x): x is string => typeof x === "string") : undefined);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** after a click, a key or a typed word: a frame for the page to answer */
@@ -957,11 +968,67 @@ export const TOOLS: Tool[] = [
       };
     },
   },
+  // ---------------------------------------------------------------- the Browser tab (works without coming to the front)
+  {
+    name: "browser_tabs",
+    title: "Browser tabs",
+    description: "The Browser tab's tabs: id, address, title, which one is shown (active) and which are still loading. Private tabs are not listed.",
+    inputSchema: obj({}),
+    read: true,
+    async run() {
+      return (await browser()).tabs();
+    },
+  },
+  {
+    name: "browser_open",
+    title: "Open a page",
+    description:
+      "Opens an address, or searches for the words with the browser's search engine, and waits for the page to load (30 s at most). newTab true (the default) opens it in a background tab and leaves the person's shown tab alone; false goes there in the shown tab. Answers the tab's id, address and title; then browser_read gives its text and browser_screenshot a picture.",
+    inputSchema: obj({ url: str("an address (example.com, https://…) or words to search for"), newTab: bool("a new background tab (default true) or the shown tab") }, ["url"]),
+    async run(a) {
+      return (await browser()).open(need(optStr(a, "url"), "url"), a.newTab !== false);
+    },
+  },
+  {
+    name: "browser_read",
+    title: "Read a page",
+    description:
+      "The text of a tab's page: its title, address, the main text without menus, headers and footers, and its links (200 at most). Without tabId, the shown tab. maxChars cuts the text (default 20000, 1000..200000); truncated says it was cut. Reads only: nothing on the page is clicked or typed.",
+    inputSchema: obj({ tabId: int("a tab's id from browser_tabs; leave out for the shown tab"), maxChars: int("the most characters of text (default 20000)") }),
+    read: true,
+    async run(a) {
+      return (await browser()).read(optNum(a, "tabId"), Math.round(optNum(a, "maxChars") ?? 20000));
+    },
+  },
+  {
+    name: "browser_screenshot",
+    title: "Picture of a page",
+    description: "A PNG of a tab's page: the part that shows, or with fullPage true the whole page as one long picture (16384 px tall at most). Without tabId, the shown tab.",
+    inputSchema: obj({ tabId: int("a tab's id from browser_tabs; leave out for the shown tab"), fullPage: bool("the whole page, not only what shows") }),
+    read: true,
+    async run(a) {
+      const r = await (await browser()).screenshot(optNum(a, "tabId"), a.fullPage === true);
+      return { mcpImage: r.png, text: JSON.stringify(r.tab) } satisfies ImageResult;
+    },
+  },
+  {
+    name: "browser_close",
+    title: "Close a tab",
+    description: "Closes a tab by its id. A tab the AI app did not open itself is the person's: in Ask mode they are asked first.",
+    inputSchema: obj({ tabId: int("the tab's id from browser_tabs") }, ["tabId"]),
+    async run(a, ctx) {
+      const b = await browser();
+      const id = need(optNum(a, "tabId"), "tabId");
+      const theirs = b.theirs(id);
+      if (theirs !== null && ctx.mode === "ask" && !(await ctx.ask(t("mcp.q.closeTab", { title: theirs })))) throw new Error("the person said no: the tab stays open");
+      b.close(id);
+      return "closed";
+    },
+  },
 ];
-
 /** what the server tells the client the app is and how to work it */
 export const INSTRUCTIONS = `NekoRMedia is a desktop media suite on the person's Windows computer: a video editor, paint, 3D, motion graphics, screen recording and streaming, a vtuber avatar, a music player, a downloader, a file converter, a voice changer, and office programs for documents, spreadsheets and presentations.
-Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen; convert_formats and convert_run turn files into other formats (video, sound, GIF, pictures, PDF) without bringing the window forward; voice_live puts effects on the person's microphone live (for calls and games). Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
+Start with app_state, then open_app for the program you need. The docs_, sheets_, slides_ and video_ tools read and change a document directly; the music_ tools work the music player (find, play, the queue, playlists, YouTube, the desktop widget) without opening it or scrolling its lists; music_show puts a playlist on screen; convert_formats and convert_run turn files into other formats (video, sound, GIF, pictures, PDF) without bringing the window forward; voice_live puts effects on the person's microphone live (for calls and games); the browser_ tools open pages in the Browser tab and read their text or take a picture of them (they never type or click on a page, and private tabs are not seen). Anything else (every button, menu, dialog, setting and canvas in every program) is reachable with ui_list, then ui_click / ui_set / ui_type / ui_key / ui_drag, and screenshot shows the window. List the controls again after the screen changes.
 The person is working in the app too: keep to what they asked. Some steps (overwriting a file, deleting, quitting, going live) ask them in the app first; if they say no, do not try another way.`;
 
 /** the list the server hands to clients */

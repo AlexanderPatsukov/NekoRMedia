@@ -366,6 +366,122 @@ fn perm_entries(m: &HashMap<String, bool>) -> Vec<PermEntry> {
     out
 }
 
+// ------------------------------------------------------------ to the app's other programs
+
+/// What a picture's first bytes say it is (the extension it gets), or None when it is not one Paint opens.
+pub fn image_ext(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("webp")
+    } else if b.starts_with(b"BM") && b.len() > 26 {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+/// The bytes of a `data:` address (base64 or plain).
+pub fn data_url_bytes(url: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let rest = url.strip_prefix("data:")?;
+    let (head, body) = rest.split_once(',')?;
+    if head.ends_with(";base64") {
+        base64::engine::general_purpose::STANDARD.decode(body.trim()).ok()
+    } else {
+        Some(body.as_bytes().to_vec())
+    }
+}
+
+/// Where the browser keeps pictures it hands to other programs (the system's temporary folder).
+fn handoff_dir() -> PathBuf {
+    std::env::temp_dir().join("nekormedia-browser")
+}
+
+/// Downloads a picture from a page for Paint and gives back its path. Only http(s) and `data:` pictures; the site's
+/// cookies are not sent.
+#[tauri::command]
+pub async fn browser_fetch_image(url: String, referer: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = handoff_dir();
+        std::fs::create_dir_all(&dir).map_err(err)?;
+        let bytes = if url.starts_with("data:") {
+            data_url_bytes(&url).ok_or("not a picture")?
+        } else {
+            let low = url.to_ascii_lowercase();
+            if !(low.starts_with("http://") || low.starts_with("https://")) {
+                return Err("not a web address".into());
+            }
+            let tmp = dir.join(format!("fetch-{}-{}.part", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            let mut c = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            c.stdin(std::process::Stdio::null());
+            c.args(["-L", "--fail", "-sS", "--compressed", "--max-time", "60", "--max-filesize", "104857600", "-A", "Mozilla/5.0"]);
+            if let Some(r) = referer.as_deref().filter(|r| r.starts_with("http")) {
+                c.arg("-e").arg(r);
+            }
+            c.arg("-o").arg(&tmp).arg("--url").arg(&url);
+            let o = c.output().map_err(err)?;
+            let b = std::fs::read(&tmp).unwrap_or_default();
+            let _ = std::fs::remove_file(&tmp);
+            if !o.status.success() {
+                return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+            }
+            b
+        };
+        let ext = image_ext(&bytes).ok_or("not a picture Paint opens")?;
+        let name = format!("picture.{ext}");
+        let to = unique_path(&dir, &name, &HashSet::new());
+        std::fs::write(&to, &bytes).map_err(err)?;
+        Ok(to.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(err)?
+}
+
+static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Writes a page's picture (base64 PNG) to `path`, or as `name` in `dir` (the Downloads folder when empty) next to
+/// files already there; gives back where it went.
+#[tauri::command]
+pub fn browser_save_png(app: AppHandle, data: String, path: Option<String>, name: Option<String>, dir: Option<String>) -> Result<String, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(err)?;
+    if image_ext(&bytes) != Some("png") {
+        return Err("not a PNG".into());
+    }
+    let to = match path.filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let dir = match dir.filter(|d| !d.is_empty()) {
+                Some(d) => PathBuf::from(d),
+                None => downloads(&app),
+            };
+            std::fs::create_dir_all(&dir).map_err(err)?;
+            unique_path(&dir, name.as_deref().unwrap_or("screenshot.png"), &HashSet::new())
+        }
+    };
+    std::fs::write(&to, &bytes).map_err(err)?;
+    Ok(to.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn downloads(app: &AppHandle) -> PathBuf {
+    app.path().download_dir().unwrap_or_else(|_| handoff_dir())
+}
+#[cfg(not(windows))]
+fn downloads(_app: &AppHandle) -> PathBuf {
+    handoff_dir()
+}
+
 #[cfg(not(windows))]
 pub mod cmd {
     use super::*;
@@ -420,6 +536,22 @@ pub mod cmd {
     pub async fn browser_pdf(_id: u32, _path: String) -> Result<(), String> {
         Err(NO.into())
     }
+    #[tauri::command]
+    pub async fn browser_load(_id: u32) -> Result<(), String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub fn browser_menu_labels(_labels: HashMap<String, String>) -> Result<(), String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn browser_shot(_id: u32, _full: bool) -> Result<String, String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn browser_read(_id: u32, _max: usize) -> Result<serde_json::Value, String> {
+        Err(NO.into())
+    }
     pub fn parent_moved(_app: &AppHandle) {}
     pub fn shutdown() {}
 }
@@ -428,6 +560,19 @@ pub use cmd::{parent_moved, shutdown};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_are_known_by_their_first_bytes() {
+        assert_eq!(image_ext(b"\x89PNG\r\n\x1a\n...."), Some("png"));
+        assert_eq!(image_ext(&[0xff, 0xd8, 0xff, 0xe0, 0]), Some("jpg"));
+        assert_eq!(image_ext(b"GIF89a...."), Some("gif"));
+        assert_eq!(image_ext(b"RIFF\x10\0\0\0WEBPVP8 "), Some("webp"));
+        assert_eq!(image_ext(b"<html><body>not found</body></html>"), None);
+        assert_eq!(image_ext(b"<svg xmlns='http://www.w3.org/2000/svg'/>"), None);
+        assert_eq!(data_url_bytes("data:image/png;base64,iVBORw0KGgo="), Some(b"\x89PNG\r\n\x1a\n".to_vec()));
+        assert_eq!(data_url_bytes("data:text/plain,hi"), Some(b"hi".to_vec()));
+        assert_eq!(data_url_bytes("https://x"), None);
+    }
 
     #[test]
     fn typed_text_becomes_an_address_or_a_search() {

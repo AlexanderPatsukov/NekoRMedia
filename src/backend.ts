@@ -256,6 +256,13 @@ export interface GrabTools {
 
 export const isTauri = () => typeof (window as any).__TAURI_INTERNALS__ !== "undefined";
 
+/** Where the app's own links go instead of the Windows browser (the Browser tab, when its setting says so); true when
+ * it took the link. */
+let openUrlHook: ((url: string) => boolean) | null = null;
+export function setOpenUrlHook(f: ((url: string) => boolean) | null) {
+  openUrlHook = f;
+}
+
 export const api = {
   status: () => invoke<AppStatus>("app_status"),
   probe: (path: string) => invoke<MediaInfo>("probe_media", { path }),
@@ -346,7 +353,7 @@ export const api = {
   streamKeySet: (id: string, key: string) => invoke<void>("stream_key_set", { id, key }),
   /** destinations with a saved key (the keys never come back) */
   streamKeys: () => invoke<string[]>("stream_keys"),
-  openUrl: (url: string) => invoke<void>("open_url", { url }),
+  openUrl: (url: string) => (openUrlHook?.(url) ? Promise.resolve() : invoke<void>("open_url", { url })),
   // the Player and Downloader tabs (src-tauri/src/grab.rs)
   grabTools: () => invoke<GrabTools>("grab_tools"),
   grabScan: (dirs: string[], exts: string[]) => invoke<{ path: string; size: number; modified: number }[]>("grab_scan", { dirs, exts }),

@@ -6,7 +6,7 @@ import { isTauri } from "../backend";
 import { t, type I18nKey } from "../i18n";
 import { dialog, field, h, icon, select, toast } from "../ui";
 import { mcpHost } from "./host";
-import { INSTRUCTIONS, TOOLS, toolList, type Ctx, type Mode } from "./tools";
+import { INSTRUCTIONS, TOOLS, toolList, type Ctx, type ImageResult, type Mode } from "./tools";
 
 interface Settings {
   on: boolean;
@@ -84,7 +84,13 @@ async function run(name: string, args: Record<string, unknown>) {
     }
     activity(t(`mcp.tool.${tool.name}` as I18nKey) === `mcp.tool.${tool.name}` ? tool.title : t(`mcp.tool.${tool.name}` as I18nKey));
     const ctx: Ctx = { mode, ask };
-    return { content: [{ type: "text", text: text(await tool.run(args, ctx)) }], isError: false };
+    const out = await tool.run(args, ctx);
+    // a picture goes as an image, with its words after it
+    if (out && typeof out === "object" && typeof (out as ImageResult).mcpImage === "string") {
+      const r = out as ImageResult;
+      return { content: [{ type: "image", data: r.mcpImage, mimeType: "image/png" }, ...(r.text ? [{ type: "text", text: r.text }] : [])], isError: false };
+    }
+    return { content: [{ type: "text", text: text(out) }], isError: false };
   } catch (e) {
     return { content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }], isError: true };
   }
