@@ -346,6 +346,77 @@ pub async fn translate_ms(key: String, region: String, texts: Vec<String>, to: S
     .map_err(|e| e.to_string())?
 }
 
+/// Google's free translator (the one Chrome's own page translation used): no key, many texts per request, HTML tags
+/// kept. Sent in parts of about 9 KB, as a long request is refused.
+#[tauri::command]
+pub async fn translate_google(texts: Vec<String>, to: String, html: bool) -> Result<Vec<String>> {
+    let to: String = to.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let url = format!("https://translate.googleapis.com/translate_a/t?client=gtx&sl=auto&tl={to}&format={}", if html { "html" } else { "text" });
+        let headers = vec![("Content-Type".to_string(), "application/x-www-form-urlencoded;charset=UTF-8".to_string())];
+        let mut out = Vec::with_capacity(texts.len());
+        let mut i = 0;
+        while i < texts.len() {
+            let mut body = String::new();
+            let mut n = 0;
+            while i + n < texts.len() {
+                let q = format!("q={}", form_encode(&texts[i + n]));
+                if n > 0 && body.len() + q.len() > 9000 {
+                    break;
+                }
+                if n > 0 {
+                    body.push('&');
+                }
+                body.push_str(&q);
+                n += 1;
+            }
+            let (mut c, _h) = curl(&url, &headers, 60)?;
+            c.args(["-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"]);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3 << 29);
+            let rid = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let bytes = run(rid, with_body(c), body.as_bytes())?;
+            let v: Value = serde_json::from_slice(&bytes).map_err(|_| "Google Translate did not answer (too many requests?)".to_string())?;
+            out.extend(google_texts(&v, n)?);
+            i += n;
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// `[["перевод","en"], …]` (or plain strings), one per text; the space it puts between a tag and the stop after it goes.
+pub fn google_texts(v: &Value, n: usize) -> Result<Vec<String>> {
+    let list = v.as_array().ok_or("Google Translate's answer is not a list")?;
+    if list.len() != n {
+        return Err("Google Translate answered a different number of texts".into());
+    }
+    Ok(list
+        .iter()
+        .map(|x| {
+            let t = x.as_str().or_else(|| x.get(0).and_then(|t| t.as_str())).unwrap_or("");
+            let mut s = t.to_string();
+            for p in [".", ",", "!", "?", ":", ";", "…", ")"] {
+                s = s.replace(&format!("</span> {p}"), &format!("</span>{p}"));
+            }
+            s
+        })
+        .collect())
+}
+
+/// `application/x-www-form-urlencoded`: letters, digits and `-_.*` as they are, a space as `+`, the rest as `%XX` bytes.
+fn form_encode(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => o.push(b as char),
+            b' ' => o.push('+'),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
 pub fn ms_texts(v: &Value, n: usize) -> Result<Vec<String>> {
     let list = v.as_array().ok_or("Microsoft Translator's answer is not a list")?;
     if list.len() != n {
@@ -357,6 +428,14 @@ pub fn ms_texts(v: &Value, n: usize) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn google_answers_are_read() {
+        let v: Value = serde_json::from_str(r#"[["Привет, <span n=\"0\">мир</span> .","en"],"Доброе утро"]"#).unwrap();
+        assert_eq!(google_texts(&v, 2).unwrap(), vec!["Привет, <span n=\"0\">мир</span>.", "Доброе утро"]);
+        assert!(google_texts(&v, 3).is_err());
+        assert_eq!(form_encode("a b&c=д"), "a+b%26c%3D%D0%B4");
+    }
 
     #[test]
     fn a_stream_is_read_line_by_line() {

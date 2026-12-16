@@ -580,6 +580,7 @@ function trMenu(e: MouseEvent) {
     {
       label: tt("br.tr.engine"),
       sub: () => [
+        { label: tt("br.tr.engine.google"), checked: p.engine === "google", run: () => setAiPrefs({ engine: "google" }) },
         { label: tt("br.tr.engine.llm"), checked: p.engine === "llm", run: () => setAiPrefs({ engine: "llm" }) },
         { label: tt("br.tr.engine.ms"), checked: p.engine === "ms", disabled: !p.msKey, run: () => setAiPrefs({ engine: "ms" }) },
       ],

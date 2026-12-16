@@ -533,7 +533,7 @@ function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void
   const msRegion = h("input", { class: "inp", value: p.msRegion, placeholder: tt("br.set.ai.msRegion"), spellcheck: false, style: "width: 140px" }) as HTMLInputElement;
   msKey.addEventListener("change", () => AI.setAiPrefs({ msKey: msKey.value.trim() }));
   msRegion.addEventListener("change", () => AI.setAiPrefs({ msRegion: msRegion.value.trim() }));
-  const engine = (v: "llm" | "ms", label: string, note: string) =>
+  const engine = (v: "llm" | "ms" | "google", label: string, note: string) =>
     h("label", { class: "brp-chk" }, h("input", { type: "radio", name: "br-tr-engine", checked: p.engine === v, onchange: () => AI.setAiPrefs({ engine: v }) }), h("span", {}, h("b", {}, label), h("small", {}, note)));
 
   // sites translated as soon as they open
@@ -581,6 +581,7 @@ function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void
     field(tt("br.set.ai.fast"), fastSel),
     h("h3", {}, tt("br.set.ai.pages")),
     field(tt("br.tr.to"), lang),
+    engine("google", tt("br.tr.engine.google"), tt("br.set.ai.googleD")),
     engine("llm", tt("br.tr.engine.llm"), tt("br.set.ai.llmD")),
     engine("ms", tt("br.tr.engine.ms"), tt("br.set.ai.msD")),
     h("div", { class: "form-row" }, msKey, msRegion),

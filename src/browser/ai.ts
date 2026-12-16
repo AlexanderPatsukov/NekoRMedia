@@ -15,7 +15,7 @@ export interface AiPrefs {
   /** the model for translating ("" : one with `:none` in its name if the server has one, so it does not think long) */
   fast: string;
   /** what pages are translated with */
-  engine: "llm" | "ms";
+  engine: "llm" | "ms" | "google";
   /** the Microsoft Translator key and its region (Azure, a free tier of 2 million characters a month) */
   msKey: string;
   msRegion: string;
@@ -25,7 +25,7 @@ export interface AiPrefs {
   auto: string[];
 }
 const KEY = "nv.browser.ai";
-const DEFAULTS: AiPrefs = { base: "http://127.0.0.1:8081/v1", key: "", model: "", fast: "", engine: "llm", msKey: "", msRegion: "", to: "ru", auto: [] };
+const DEFAULTS: AiPrefs = { base: "http://127.0.0.1:8081/v1", key: "", model: "", fast: "", engine: "google", msKey: "", msRegion: "", to: "ru", auto: [] };
 
 export function aiPrefs(): AiPrefs {
   try {
@@ -183,6 +183,11 @@ export function parseJson<T = unknown>(text: string): T | null {
     }
   }
   return null;
+}
+
+/** Google's free translator: texts (HTML kept, or plain) to `to`. */
+export function translateGoogle(texts: string[], to: string, html = true): Promise<string[]> {
+  return invoke<string[]>("translate_google", { texts, to, html });
 }
 
 /** Microsoft Translator with the person's key: texts (HTML kept) to `to`. */

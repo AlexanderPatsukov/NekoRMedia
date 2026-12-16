@@ -4,7 +4,7 @@
 import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import { dialog, h, toast } from "../ui";
-import { aiPrefs, chat, LANG_EN, parseJson, translateMs, type Msg } from "./ai";
+import { aiPrefs, chat, LANG_EN, parseJson, translateGoogle, translateMs, type Msg } from "./ai";
 import { pageLib } from "./inpage";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -35,6 +35,7 @@ export const translating = (id: number) => jobs.has(id);
 async function translateHtml(list: string[], title: string, url: string): Promise<string[]> {
   const p = aiPrefs();
   if (p.engine === "ms") return translateMs(list, p.to);
+  if (p.engine === "google") return translateGoogle(list, p.to);
   const lang = LANG_EN[p.to] ?? p.to;
   const input: Record<string, string> = {};
   list.forEach((x, i) => (input[String(i + 1)] = x));
@@ -150,6 +151,7 @@ export async function translateSelection(text: string) {
   try {
     let res: string;
     if (p.engine === "ms" && p.msKey) res = (await invoke<string[]>("translate_ms", { key: p.msKey, region: p.msRegion, texts: [text], to: p.to, html: false }))[0];
+    else if (p.engine === "google") res = (await translateGoogle([text], p.to, false))[0];
     else {
       const lang = LANG_EN[p.to] ?? p.to;
       const a = await chat(
