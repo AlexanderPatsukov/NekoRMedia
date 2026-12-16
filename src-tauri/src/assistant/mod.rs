@@ -3,7 +3,10 @@
 //! `browser\`), its talks on disk (one JSON file each in `assistant\chats\`, written whole or not at all) and the
 //! choice of a browser tab that is already on a site.
 
+pub mod fs;
 pub mod rules;
+pub mod shell;
+pub mod win;
 
 use crate::browser::adblock::same_site;
 use serde::{Deserialize, Serialize};
@@ -34,6 +37,11 @@ pub fn root(app: &AppHandle) -> PathBuf {
         std::env::temp_dir().join("nekormedia-assistant")
     })
     .clone()
+}
+
+/// A step the Assistant took on the computer, for the app's log (Help → Error log).
+pub fn did(what: &str) {
+    crate::applog::write("info", "assistant", what);
 }
 
 fn chats_dir(app: &AppHandle) -> PathBuf {

@@ -1,0 +1,491 @@
+//! The Assistant's hands on the computer: programs and windows, pictures of the screen, the elements of another
+//! program's window through UI Automation (read with numbers, like a page), the mouse and keyboard by `SendInput`,
+//! the clipboard, processes, what the computer has and its sound volume, and a Windows notification. Before the mouse
+//! or a click lands in another program, a purple frame shows the spot for a moment. What may be done where is decided
+//! in `rules::judge_pc` (the page asks the person first); the steps that are never taken are refused here again.
+
+// the helpers are for Windows (and the tests) only
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use super::rules::{judge_pc, PcAct, Verdict};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::sync::Mutex;
+
+type Result<T> = std::result::Result<T, String>;
+
+/// UI Automation's control types by name (UIA_ButtonControlTypeId is 50000 and so on).
+pub fn role_name(id: i32) -> &'static str {
+    const NAMES: [&str; 41] = [
+        "button", "calendar", "checkbox", "combobox", "edit", "link", "image", "listitem", "list", "menu", "menubar", "menuitem", "progressbar", "radio", "scrollbar", "slider", "spinner", "statusbar", "tab", "tabitem", "text", "toolbar", "tooltip", "tree", "treeitem", "custom", "group", "thumb", "datagrid", "dataitem", "document", "splitbutton", "window", "pane", "header", "headeritem", "table", "titlebar", "separator", "semanticzoom", "appbar",
+    ];
+    usize::try_from(id - 50000).ok().and_then(|i| NAMES.get(i)).copied().unwrap_or("element")
+}
+
+/// Roles a person acts on: shown even without a name.
+pub fn actionable(role: &str) -> bool {
+    matches!(role, "button" | "checkbox" | "combobox" | "edit" | "link" | "listitem" | "menuitem" | "radio" | "slider" | "spinner" | "tabitem" | "treeitem" | "document" | "splitbutton" | "dataitem" | "headeritem")
+}
+
+/// Where the last picture of the screen came from: a point on it is `left + x / scale` on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Shot {
+    pub left: i32,
+    pub top: i32,
+    pub scale: f64,
+}
+
+static LAST_SHOT: Mutex<Option<Shot>> = Mutex::new(None);
+
+/// A point on the last picture as a point on the screen.
+pub fn to_screen(shot: Shot, x: f64, y: f64) -> (i32, i32) {
+    let s = if shot.scale > 0.0 { shot.scale } else { 1.0 };
+    (shot.left + (x / s).round() as i32, shot.top + (y / s).round() as i32)
+}
+
+fn last_shot() -> Result<Shot> {
+    LAST_SHOT.lock().map_err(|e| e.to_string())?.ok_or_else(|| "take a screen_shot first: points are given on the last picture".to_string())
+}
+
+/// The size a picture is made to fit `max` on its longer side, and how much smaller that is.
+pub fn fit(w: u32, h: u32, max: u32) -> (u32, u32, f64) {
+    let long = w.max(h).max(1);
+    if long <= max {
+        return (w, h, 1.0);
+    }
+    let s = max as f64 / long as f64;
+    (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1), s)
+}
+
+/// A BGRA picture made smaller (each new pixel the average of the ones it covers) as RGBA.
+pub fn shrink_bgra(src: &[u8], w: u32, h: u32, w2: u32, h2: u32) -> Vec<u8> {
+    let (w, h, w2, h2) = (w as usize, h as usize, w2 as usize, h2 as usize);
+    let mut out = vec![0u8; w2 * h2 * 4];
+    for y in 0..h2 {
+        let (y0, y1) = (y * h / h2, ((y + 1) * h / h2).max(y * h / h2 + 1).min(h));
+        for x in 0..w2 {
+            let (x0, x1) = (x * w / w2, ((x + 1) * w / w2).max(x * w / w2 + 1).min(w));
+            let mut acc = [0u32; 3];
+            let mut n = 0u32;
+            for sy in y0..y1 {
+                let row = &src[(sy * w + x0) * 4..(sy * w + x1) * 4];
+                for p in row.chunks_exact(4) {
+                    acc[0] += p[2] as u32;
+                    acc[1] += p[1] as u32;
+                    acc[2] += p[0] as u32;
+                    n += 1;
+                }
+            }
+            let o = (y * w2 + x) * 4;
+            let n = n.max(1);
+            out[o] = (acc[0] / n) as u8;
+            out[o + 1] = (acc[1] / n) as u8;
+            out[o + 2] = (acc[2] / n) as u8;
+            out[o + 3] = 255;
+        }
+    }
+    out
+}
+
+/// One key going down or up.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Stroke {
+    /// a virtual key
+    Vk(u16, bool),
+    /// a UTF-16 unit typed as itself (any language, no keyboard layout)
+    Unit(u16, bool),
+}
+
+/// "Ctrl+S", "Alt+F4", "Enter Enter" as key presses: the held keys go down first and up last.
+pub fn key_strokes(keys: &str) -> Result<Vec<Stroke>> {
+    let mut out = Vec::new();
+    for k in crate::browser::input::parse_keys(keys)? {
+        let held: Vec<u16> = [(2, 0x11u16), (8, 0x10), (1, 0x12), (4, 0x5B)].iter().filter(|(bit, _)| k.modifiers & bit != 0).map(|&(_, vk)| vk).collect();
+        for &vk in &held {
+            out.push(Stroke::Vk(vk, true));
+        }
+        if k.vk != 0 {
+            out.push(Stroke::Vk(k.vk as u16, true));
+            out.push(Stroke::Vk(k.vk as u16, false));
+        } else {
+            for u in k.key.encode_utf16() {
+                out.push(Stroke::Unit(u, true));
+                out.push(Stroke::Unit(u, false));
+            }
+        }
+        for &vk in held.iter().rev() {
+            out.push(Stroke::Vk(vk, false));
+        }
+    }
+    Ok(out)
+}
+
+/// Text as key presses: new lines are Enter, tabs are Tab, the rest typed as it is.
+pub fn text_strokes(text: &str) -> Vec<Stroke> {
+    let mut out = Vec::new();
+    for c in text.chars() {
+        match c {
+            '\r' => {}
+            '\n' => out.extend([Stroke::Vk(0x0D, true), Stroke::Vk(0x0D, false)]),
+            '\t' => out.extend([Stroke::Vk(0x09, true), Stroke::Vk(0x09, false)]),
+            c => {
+                let mut b = [0u16; 2];
+                for &u in c.encode_utf16(&mut b).iter() {
+                    out.push(Stroke::Unit(u, true));
+                    out.push(Stroke::Unit(u, false));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Refuses what is never done; the page has asked the person for the rest.
+fn guard(a: &PcAct) -> Result<()> {
+    match judge_pc(a) {
+        Verdict::Never(why) => Err(format!("not done: the Assistant never does this ({why})")),
+        _ => Ok(()),
+    }
+}
+
+async fn off<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+// ---- commands ----------------------------------------------------------------------------------------------------
+
+/// Opens a file, a folder, a web address or a program the way a double click does.
+#[tauri::command]
+pub async fn assistant_open(target: String) -> Result<Value> {
+    let t = target.trim().to_string();
+    guard(&PcAct { kind: "open".into(), text: t.clone(), ..Default::default() })?;
+    off(move || {
+        imp::open(&t)?;
+        super::did(&format!("opened {t}"));
+        Ok(json!({ "opened": t }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn assistant_windows() -> Result<Value> {
+    off(imp::windows).await
+}
+
+/// The program and title of a window, for the rules.
+#[tauri::command]
+pub async fn assistant_window_facts(id: i64) -> Result<Value> {
+    off(move || imp::window_facts(id)).await
+}
+
+/// focus, close (like its cross), min, max, restore, move (x, y, width, height).
+#[tauri::command]
+pub async fn assistant_window(id: i64, action: String, x: Option<i32>, y: Option<i32>, width: Option<i32>, height: Option<i32>) -> Result<Value> {
+    off(move || {
+        let f = imp::window_facts(id)?;
+        let kind = match action.as_str() {
+            "close" => "window_close",
+            "focus" => "window_focus",
+            _ => "window_move",
+        };
+        guard(&PcAct { kind: kind.into(), program: s(&f["program"]), title: s(&f["title"]), own: f["own"].as_bool().unwrap_or(false), ..Default::default() })?;
+        imp::window(id, &action, x, y, width, height)?;
+        super::did(&format!("window {action}: {} ({})", s(&f["title"]), s(&f["program"])));
+        Ok(json!({ "done": action, "title": f["title"] }))
+    })
+    .await
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+/// A picture of the whole screen or of one window, at most `max` pixels on its longer side.
+#[tauri::command]
+pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>) -> Result<Value> {
+    off(move || {
+        let (bgra, w, h, left, top) = imp::grab(window)?;
+        let (w2, h2, scale) = fit(w, h, max.unwrap_or(1600).clamp(400, 2400));
+        let rgba = if scale < 1.0 {
+            shrink_bgra(&bgra, w, h, w2, h2)
+        } else {
+            let mut v = bgra;
+            for p in v.chunks_exact_mut(4) {
+                p.swap(0, 2);
+                p[3] = 255;
+            }
+            v
+        };
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, w2, h2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().map_err(|e| e.to_string())?;
+            wr.write_image_data(&rgba).map_err(|e| e.to_string())?;
+        }
+        let shot = Shot { left, top, scale };
+        *LAST_SHOT.lock().map_err(|e| e.to_string())? = Some(shot);
+        use base64::Engine;
+        Ok(json!({ "png": base64::engine::general_purpose::STANDARD.encode(&png_bytes), "width": w2, "height": h2, "screen": { "left": left, "top": top, "width": w, "height": h } }))
+    })
+    .await
+}
+
+/// The elements of a window, numbered; the numbers are used by ui_act until the next read.
+#[tauri::command]
+pub async fn assistant_ui_tree(window: i64, max: Option<usize>) -> Result<Value> {
+    off(move || imp::ui_tree(window, max.unwrap_or(300).clamp(20, 800))).await
+}
+
+/// What is known about a numbered element, for the rules.
+#[tauri::command]
+pub async fn assistant_ui_facts(id: usize) -> Result<Value> {
+    off(move || imp::ui_facts(id)).await
+}
+
+/// click, focus, type (text; replace: put it in place of what is there), key (keys) on a numbered element; key with
+/// no element goes to the window that was read last.
+#[tauri::command]
+pub async fn assistant_ui_act(id: Option<usize>, action: String, text: Option<String>, keys: Option<String>, replace: Option<bool>) -> Result<Value> {
+    off(move || {
+        let f = match id {
+            Some(i) => imp::ui_facts(i)?,
+            None => imp::last_window_facts()?,
+        };
+        let kind = match action.as_str() {
+            "click" | "focus" => "ui_click",
+            "type" => "ui_type",
+            _ => "ui_key",
+        };
+        guard(&PcAct {
+            kind: kind.into(),
+            program: s(&f["program"]),
+            title: s(&f["title"]),
+            own: f["own"].as_bool().unwrap_or(false),
+            label: s(&f["label"]),
+            role: s(&f["role"]),
+            password: f["password"].as_bool().unwrap_or(false),
+            keys: keys.clone().unwrap_or_default(),
+            text: text.clone().unwrap_or_default(),
+            ..Default::default()
+        })?;
+        let r = imp::ui_act(id, &action, text.as_deref().unwrap_or(""), keys.as_deref().unwrap_or(""), replace.unwrap_or(false))?;
+        super::did(&format!("{action} in {} ({}): {}", s(&f["title"]), s(&f["program"]), s(&f["label"])));
+        Ok(r)
+    })
+    .await
+}
+
+/// What is under a point of the last picture, for the rules.
+#[tauri::command]
+pub async fn assistant_point_facts(x: f64, y: f64) -> Result<Value> {
+    off(move || {
+        let (sx, sy) = to_screen(last_shot()?, x, y);
+        imp::point_facts(sx, sy)
+    })
+    .await
+}
+
+/// click, double, right, move, drag (to x2, y2), scroll (dy notches, down is positive) at a point of the last picture.
+#[tauri::command]
+pub async fn assistant_mouse(action: String, x: f64, y: f64, x2: Option<f64>, y2: Option<f64>, dy: Option<i32>) -> Result<Value> {
+    off(move || {
+        let shot = last_shot()?;
+        let (sx, sy) = to_screen(shot, x, y);
+        let f = imp::point_facts(sx, sy)?;
+        if f["own"].as_bool().unwrap_or(false) {
+            return Err("that point is on this app's own window now: bring the program up with window_focus, take a new screen_shot, then try again".into());
+        }
+        guard(&PcAct { kind: "mouse".into(), program: s(&f["program"]), title: s(&f["title"]), own: f["own"].as_bool().unwrap_or(false), label: s(&f["label"]), role: s(&f["role"]), ..Default::default() })?;
+        let to = match (x2, y2) {
+            (Some(a), Some(b)) => Some(to_screen(shot, a, b)),
+            _ => None,
+        };
+        imp::flash(sx - 14, sy - 14, sx + 14, sy + 14);
+        imp::mouse(&action, sx, sy, to, dy.unwrap_or(3))?;
+        super::did(&format!("mouse {action} at {sx},{sy} in {} ({})", s(&f["title"]), s(&f["program"])));
+        Ok(json!({ "done": action, "screen": [sx, sy], "on": f }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn assistant_clipboard(text: Option<String>) -> Result<Value> {
+    off(move || match text {
+        Some(t) => {
+            imp::clipboard_set(&t)?;
+            super::did(&format!("put {} characters on the clipboard", t.chars().count()));
+            Ok(json!({ "set": t.chars().count() }))
+        }
+        None => {
+            let t = imp::clipboard_get()?;
+            let n = t.chars().count();
+            let cut: String = t.chars().take(20_000).collect();
+            Ok(json!({ "text": cut, "chars": n, "cut": n > 20_000 }))
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn assistant_processes() -> Result<Value> {
+    off(imp::processes).await
+}
+
+/// Stops a program by its name: its windows are asked to close (it may ask about unsaved work itself); `force` ends
+/// what is left. Windows' own processes and this app are never stopped.
+#[tauri::command]
+pub async fn assistant_process_stop(name: String, force: Option<bool>) -> Result<Value> {
+    let mut n = name.trim().rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
+    if !n.is_empty() && !n.contains('.') {
+        n.push_str(".exe");
+    }
+    let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_lowercase())).is_some_and(|o| o == n);
+    guard(&PcAct { kind: "process_stop".into(), program: n.clone(), own, ..Default::default() })?;
+    off(move || {
+        let r = imp::process_stop(&n, force.unwrap_or(false))?;
+        super::did(&format!("stopped {n}: {r}"));
+        Ok(r)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn assistant_system_info() -> Result<Value> {
+    off(imp::system_info).await
+}
+
+/// The sound volume of the speakers, 0 to 100, and on or muted.
+#[tauri::command]
+pub async fn assistant_volume(level: Option<u32>, mute: Option<bool>) -> Result<Value> {
+    off(move || {
+        let r = imp::volume(level.map(|l| l.min(100)), mute)?;
+        if level.is_some() || mute.is_some() {
+            super::did(&format!("sound volume set: {r}"));
+        }
+        Ok(r)
+    })
+    .await
+}
+
+/// A Windows notification with the app's icon.
+#[tauri::command]
+pub async fn assistant_notify(app: tauri::AppHandle, title: String, text: String) -> Result<Value> {
+    #[cfg(windows)]
+    let hwnd = {
+        use tauri::Manager;
+        app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize).unwrap_or(0)
+    };
+    #[cfg(not(windows))]
+    let hwnd = {
+        let _ = &app;
+        0isize
+    };
+    off(move || {
+        imp::notify(hwnd, &title, &text)?;
+        super::did(&format!("notification: {title}"));
+        Ok(json!({ "shown": true }))
+    })
+    .await
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::Result;
+    use serde_json::Value;
+    const NO: &str = "this works on Windows only";
+    pub fn open(_: &str) -> Result<()> {
+        Err(NO.into())
+    }
+    pub fn windows() -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn window_facts(_: i64) -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn last_window_facts() -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn window(_: i64, _: &str, _: Option<i32>, _: Option<i32>, _: Option<i32>, _: Option<i32>) -> Result<()> {
+        Err(NO.into())
+    }
+    pub fn grab(_: Option<i64>) -> Result<(Vec<u8>, u32, u32, i32, i32)> {
+        Err(NO.into())
+    }
+    pub fn ui_tree(_: i64, _: usize) -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn ui_facts(_: usize) -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn ui_act(_: Option<usize>, _: &str, _: &str, _: &str, _: bool) -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn point_facts(_: i32, _: i32) -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn flash(_: i32, _: i32, _: i32, _: i32) {}
+    pub fn mouse(_: &str, _: i32, _: i32, _: Option<(i32, i32)>, _: i32) -> Result<()> {
+        Err(NO.into())
+    }
+    pub fn clipboard_get() -> Result<String> {
+        Err(NO.into())
+    }
+    pub fn clipboard_set(_: &str) -> Result<()> {
+        Err(NO.into())
+    }
+    pub fn processes() -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn process_stop(_: &str, _: bool) -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn system_info() -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn volume(_: Option<u32>, _: Option<bool>) -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn notify(_: isize, _: &str, _: &str) -> Result<()> {
+        Err(NO.into())
+    }
+}
+
+#[cfg(windows)]
+#[path = "win_imp.rs"]
+mod imp;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_go_down_and_up_in_order() {
+        assert_eq!(key_strokes("Ctrl+S").unwrap(), vec![Stroke::Vk(0x11, true), Stroke::Vk(0x53, true), Stroke::Vk(0x53, false), Stroke::Vk(0x11, false)]);
+        let alt_f4 = key_strokes("Alt+F4").unwrap();
+        assert_eq!(alt_f4.first(), Some(&Stroke::Vk(0x12, true)));
+        assert_eq!(alt_f4.last(), Some(&Stroke::Vk(0x12, false)));
+        assert!(alt_f4.contains(&Stroke::Vk(0x73, true)));
+        assert_eq!(key_strokes("Enter Enter").unwrap().len(), 4);
+        let t = text_strokes("Хлеб\n2");
+        assert_eq!(t.len(), 12);
+        assert_eq!(t[0], Stroke::Unit('Х' as u16, true));
+        assert_eq!(t[8], Stroke::Vk(0x0D, true));
+        // letters outside the basic plane are two units each
+        assert_eq!(text_strokes("😀").len(), 4);
+    }
+
+    #[test]
+    fn points_on_a_smaller_picture_land_on_the_screen() {
+        let (w, h, s) = fit(3840, 2160, 1600);
+        assert_eq!((w, h), (1600, 900));
+        assert_eq!(to_screen(Shot { left: -1920, top: 0, scale: s }, 800.0, 450.0), (0, 1080));
+        assert_eq!(fit(800, 600, 1600), (800, 600, 1.0));
+        let px = shrink_bgra(&[10, 20, 30, 0, 30, 40, 50, 0], 2, 1, 1, 1);
+        assert_eq!(px, vec![40, 30, 20, 255]);
+        assert_eq!(role_name(50004), "edit");
+        assert_eq!(role_name(50040), "appbar");
+        assert_eq!(role_name(1), "element");
+    }
+}

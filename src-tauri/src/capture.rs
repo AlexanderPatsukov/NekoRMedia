@@ -2723,7 +2723,7 @@ pub fn list_windows() -> Vec<WindowInfo> {
 
 /// `list_windows` with each window's handle.
 #[cfg(windows)]
-fn open_windows() -> Vec<(WindowInfo, isize)> {
+pub(crate) fn open_windows() -> Vec<(WindowInfo, isize)> {
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -2799,7 +2799,7 @@ fn open_windows() -> Vec<(WindowInfo, isize)> {
 }
 
 #[cfg(not(windows))]
-fn open_windows() -> Vec<(WindowInfo, isize)> {
+pub(crate) fn open_windows() -> Vec<(WindowInfo, isize)> {
     Vec::new()
 }
 

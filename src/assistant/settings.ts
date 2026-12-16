@@ -107,7 +107,20 @@ export function settingsColumn(): HTMLElement {
       mode("free", "as.mode.free", "as.mode.freeD"),
       h("p", { class: "as-note" }, t("as.set.always")),
     ),
-    h("div", { class: "as-set-sec" }, h("h3", {}, t("as.set.tools")), group("app", "as.grp.app", "as.grp.appD"), group("browser", "as.grp.browser", "as.grp.browserD")),
+    h(
+      "div",
+      { class: "as-set-sec" },
+      h("h3", {}, t("as.set.tools")),
+      group("app", "as.grp.app", "as.grp.appD"),
+      group("browser", "as.grp.browser", "as.grp.browserD"),
+      group("computer", "as.grp.computer", "as.grp.computerD"),
+      h(
+        "label",
+        { class: "as-radio" },
+        h("input", { type: "checkbox", class: "chk", checked: p.shell, onchange: (e: Event) => setAsstPrefs({ shell: (e.target as HTMLInputElement).checked }) }),
+        h("span", {}, h("b", {}, t("as.set.shell")), h("small", {}, t("as.set.shellD"))),
+      ),
+    ),
     banksSection(),
   );
 }
