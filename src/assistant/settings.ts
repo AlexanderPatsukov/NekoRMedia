@@ -3,7 +3,7 @@
 import * as AI from "../browser/ai";
 import { t, type I18nKey } from "../i18n";
 import { h } from "../ui";
-import { asstPrefs, setAsstPrefs, type ToolGroup } from "./prefs";
+import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type ToolGroup } from "./prefs";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 const field = (label: string, ...kids: HTMLElement[]) => h("label", { class: "field" }, h("span", {}, label), h("div", { class: "form-row" }, ...kids));
@@ -108,5 +108,19 @@ export function settingsColumn(): HTMLElement {
       h("p", { class: "as-note" }, t("as.set.always")),
     ),
     h("div", { class: "as-set-sec" }, h("h3", {}, t("as.set.tools")), group("app", "as.grp.app", "as.grp.appD"), group("browser", "as.grp.browser", "as.grp.browserD")),
+    banksSection(),
   );
+}
+
+/** the sites where the Assistant only reads (banks, payments): one per line */
+function banksSection(): HTMLElement {
+  const box = h("textarea", { class: "input as-banks", rows: 6, spellcheck: false }) as HTMLTextAreaElement;
+  box.value = asstPrefs().banks.join("\n");
+  const save = () => {
+    const list = [...new Set(box.value.split(/[\s,;]+/).map((x) => x.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/^www\./, "")).filter(Boolean))];
+    setAsstPrefs({ banks: list });
+  };
+  box.addEventListener("change", save);
+  const reset = h("button", { class: "btn", onclick: () => ((box.value = DEFAULT_BANKS.join("\n")), save()) }, t("as.set.banksReset"));
+  return h("div", { class: "as-set-sec" }, h("h3", {}, t("as.set.banks")), h("p", { class: "as-note" }, t("as.set.banksD")), box, h("div", {}, reset));
 }

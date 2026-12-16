@@ -53,9 +53,13 @@ export interface AsstPrefs {
   groups: Record<ToolGroup, boolean>;
   /** the talk shown last */
   chat: string;
+  /** sites the Assistant only reads, never presses or types on (banks, payments), as host names */
+  banks: string[];
 }
+/** banks and payment sites the Assistant keeps its hands off; the person edits the list in the settings */
+export const DEFAULT_BANKS = ["sberbank.ru", "online.sberbank.ru", "tinkoff.ru", "tbank.ru", "vtb.ru", "alfabank.ru", "gazprombank.ru", "raiffeisen.ru", "sovcombank.ru", "privatbank.ua", "privat24.ua", "monobank.ua", "oschadbank.ua", "pumb.ua", "kaspi.kz", "halykbank.kz", "paypal.com", "wise.com", "revolut.com", "qiwi.com", "yoomoney.ru", "payoneer.com", "stripe.com", "chase.com", "bankofamerica.com", "wellsfargo.com", "citi.com", "hsbc.com", "barclays.co.uk", "santander.com", "ing.com", "n26.com", "binance.com", "coinbase.com", "bybit.com", "kraken.com"];
 const KEY = "nv.assistant";
-const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true }, chat: "" };
+const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true }, chat: "", banks: DEFAULT_BANKS };
 export function asstPrefs(): AsstPrefs {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<AsstPrefs>;
@@ -63,6 +67,7 @@ export function asstPrefs(): AsstPrefs {
       mode: v.mode === "read" || v.mode === "free" ? v.mode : "ask",
       groups: { ...DEFAULTS.groups, ...(v.groups ?? {}) },
       chat: typeof v.chat === "string" ? v.chat : "",
+      banks: Array.isArray(v.banks) ? v.banks.filter((x): x is string => typeof x === "string") : DEFAULT_BANKS,
     };
   } catch {
     return { ...DEFAULTS, groups: { ...DEFAULTS.groups } };

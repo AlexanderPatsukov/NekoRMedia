@@ -66,3 +66,6 @@ export async function deleteChat(id: string) {
   delete all[id];
   localStorage.setItem(LS, JSON.stringify(all));
 }
+
+/** a tool's picture as an address: a data URL as it is, bare base64 as a PNG */
+export const picUrl = (p: string) => (p.startsWith("data:") ? p : `data:image/png;base64,${p}`);

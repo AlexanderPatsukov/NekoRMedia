@@ -3417,3 +3417,4 @@ span.brp-ext-ic { background: var(--line); }
 .brp-ai-st { margin-top: -4px; color: var(--text-3); font-size: 12px; }
 .brp-ai-st.ok { color: var(--ok); }
 .brp-ai-st.bad { color: var(--danger); }
+.as-banks { width: 100%; resize: vertical; font-family: var(--mono, ui-monospace, monospace); font-size: 12px; }
