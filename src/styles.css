@@ -3222,6 +3222,21 @@ body.br-full .br-strip, body.br-full .br-bar, body.br-full .br-perm, body.br-ful
 .br-vid { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 7px 0 5px; color: var(--text-2); background: var(--hover); border: 0; border-radius: 10px; font-size: 11px; white-space: nowrap; }
 .br-vid:hover { color: var(--text); background: var(--line); }
 .br-vid[hidden] { display: none; }
+.br-exts { display: flex; align-items: center; gap: 2px; }
+.br-exts[hidden] { display: none; }
+.br-ext { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; background: none; border: 0; border-radius: 6px; }
+.br-ext:hover { background: var(--hover); }
+.br-ext img { width: 18px; height: 18px; object-fit: contain; }
+.br-ext-l { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 4px; background: var(--line); color: var(--text-2); font-size: 11px; font-weight: 600; }
+.brp-exts { display: flex; flex-direction: column; gap: 10px; }
+.brp-ext { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 4px 4px 8px; border-radius: var(--r); }
+.brp-ext:hover { background: var(--hover); }
+.brp-ext-ic { flex: none; width: 24px; height: 24px; object-fit: contain; border-radius: 4px; }
+span.brp-ext-ic { background: var(--line); }
+.brp-ext-t { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.brp-ext-t small { color: var(--text-3); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.brp-extdlg { display: flex; flex-direction: column; gap: 10px; min-width: 420px; }
+.brp-extdlg p { margin: 0; color: var(--text-2); }
 .br-ad-n { position: absolute; right: -3px; bottom: -2px; min-width: 14px; height: 13px; padding: 0 3px; border-radius: 7px; background: var(--ok); color: #fff; font-size: 9px; font-weight: 600; line-height: 13px; text-align: center; font-variant-numeric: tabular-nums; pointer-events: none; }
 .brp-ad { display: flex; flex-direction: column; gap: 10px; }
 .brp-ad h3 { margin: 6px 0 0; font-size: 12px; font-weight: 600; color: var(--text-2); }

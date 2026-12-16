@@ -27,6 +27,8 @@ use tauri::Manager;
 pub mod cmd;
 /// The ad and tracker blocker.
 pub mod adblock;
+/// Chromium extensions (installing, the list).
+pub mod extensions;
 /// History and bookmarks on disk.
 pub mod data;
 
@@ -86,7 +88,7 @@ pub fn resolve(input: &str, engine: &str) -> String {
         return String::new();
     }
     let lower = s.to_ascii_lowercase();
-    for scheme in ["http://", "https://", "file://", "about:", "view-source:"] {
+    for scheme in ["http://", "https://", "file://", "about:", "view-source:", "chrome-extension://"] {
         if lower.starts_with(scheme) {
             return s.to_string();
         }
@@ -537,6 +539,22 @@ pub mod cmd {
         Err(NO.into())
     }
     #[tauri::command]
+    pub async fn browser_ext_list(_lang: String) -> Result<serde_json::Value, String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn browser_ext_install(_kind: String, _value: String, _lang: String) -> Result<serde_json::Value, String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn browser_ext_enable(_id: String, _on: bool) -> Result<serde_json::Value, String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn browser_ext_remove(_id: String) -> Result<serde_json::Value, String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
     pub async fn browser_load(_id: u32) -> Result<(), String> {
         Err(NO.into())
     }
@@ -580,6 +598,7 @@ mod tests {
         assert_eq!(resolve("youtube.com", g), "https://youtube.com");
         assert_eq!(resolve("  github.com/user/repo?tab=1 ", g), "https://github.com/user/repo?tab=1");
         assert_eq!(resolve("http://example.org", g), "http://example.org");
+        assert_eq!(resolve("chrome-extension://abc/popup.html", g), "chrome-extension://abc/popup.html");
         assert_eq!(resolve("localhost:3000", g), "http://localhost:3000");
         assert_eq!(resolve("192.168.0.1", g), "http://192.168.0.1");
         assert_eq!(resolve("youtube", g), "https://www.google.com/search?q=youtube");

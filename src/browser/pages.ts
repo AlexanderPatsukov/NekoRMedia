@@ -5,6 +5,7 @@ import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, showMenu, toast } from "../ui";
 import * as A from "./adblock";
+import * as X from "./extensions";
 import * as B from "./store";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -529,6 +530,56 @@ function adSection(check: (label: string, on: boolean, set: (v: boolean) => void
   return box;
 }
 
+// the extensions' part of the settings, drawn again when the list changes
+function extSection(ctx: PageCtx): HTMLElement {
+  const box = h("div", { class: "brp-exts" });
+  const fill = () => {
+    const list = X.exts();
+    box.replaceChildren(
+      h(
+        "div",
+        { class: "form-row" },
+        h("button", { class: "btn", onclick: () => void X.addFromFolder() }, tt("br.ext.fromDir")),
+        h("button", { class: "btn", onclick: () => void X.addFromCrx() }, tt("br.ext.fromCrx")),
+        h("button", { class: "btn", onclick: () => X.addFromStore() }, tt("br.ext.fromStore")),
+      ),
+      X.extsError()
+        ? h("div", { class: "brp-empty sm" }, X.extsError())
+        : !X.extsLoaded()
+          ? h("div", { class: "brp-empty sm" }, tt("br.ext.loading"))
+          : list.length
+            ? h(
+                "div",
+                { class: "brp-perms" },
+                ...list.map((e) => {
+                  const on = h("input", { type: "checkbox", class: "chk", checked: e.enabled, title: tt("br.ext.onOff"), onchange: () => void X.setExtEnabled(e, on.checked) }) as HTMLInputElement;
+                  return h(
+                    "div",
+                    { class: "brp-ext" },
+                    e.icon ? h("img", { class: "brp-ext-ic", src: e.icon, alt: "" }) : h("span", { class: "brp-ext-ic" }),
+                    h("span", { class: "brp-ext-t" }, h("b", {}, e.name), h("small", {}, [e.version && `v${e.version}`, e.mv === 2 && tt("br.ext.mv2"), e.description].filter(Boolean).join(" · "))),
+                    e.options ? h("button", { class: "btn btn-sm", disabled: !e.enabled, onclick: () => ctx.open(X.extPage(e, e.options), "new") }, tt("br.ext.options")) : null,
+                    on,
+                    iconButton("trash", tt("br.ext.remove"), () => X.removeExt(e)),
+                  );
+                }),
+              )
+            : h("div", { class: "brp-empty sm" }, tt("br.ext.none")),
+      h("div", { class: "brp-note" }, tt("br.ext.note")),
+    );
+  };
+  fill();
+  let shownOnce = false;
+  const stop = X.onExts(() => {
+    // once taken off the page, it stops listening
+    if (!box.isConnected && shownOnce) return void stop();
+    if (box.isConnected) shownOnce = true;
+    fill();
+  });
+  void X.loadExts();
+  return box;
+}
+
 function settingsPage(el: HTMLElement, ctx: PageCtx) {
   const p = B.prefs();
   const section = (title: string, ...rows: (HTMLElement | null)[]) => h("section", { class: "brp-sec" }, h("h2", {}, title), ...rows);
@@ -620,6 +671,7 @@ function settingsPage(el: HTMLElement, ctx: PageCtx) {
         check(tt("br.set.autofill"), p.autofill, (v) => B.setPrefs({ autofill: v })),
       ),
       section(tt("br.ad.title"), adSection(check)),
+      section(tt("br.ext.title"), extSection(ctx)),
       section(tt("br.set.perms"), perms),
       section(
         tt("br.set.privacy"),
