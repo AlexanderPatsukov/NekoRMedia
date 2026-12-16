@@ -107,7 +107,25 @@ let groups: Group[] = [];
 let active: number | null = null;
 let full: "site" | "page" | null = null;
 const early = new Map<number, TabInfo>();
-const closed: { url: string; title: string; pinned: boolean; at: number }[] = [];
+// the tabs closed last, for Ctrl+Shift+T, kept over a restart (never private ones)
+const CLOSED_KEY = "nv.browser.closed";
+const closed: { url: string; title: string; pinned: boolean; at: number }[] = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(CLOSED_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((c) => c && typeof c.url === "string").slice(-MAX_CLOSED) : [];
+  } catch {
+    return [];
+  }
+})();
+const saveClosed = () => {
+  try {
+    localStorage.setItem(CLOSED_KEY, JSON.stringify(closed));
+  } catch {}
+};
+window.addEventListener("nv:closed-clear", () => {
+  closed.length = 0;
+  saveClosed();
+});
 const downloads = new Map<number, Download>();
 let picture: string | null = null;
 
@@ -258,6 +276,7 @@ function closeTab(id: number) {
   if (!x.private && x.url && !x.page) {
     closed.push({ url: x.url, title: x.title, pinned: x.pinned, at: i });
     if (closed.length > MAX_CLOSED) closed.shift();
+    saveClosed();
   }
   tabs.splice(i, 1);
   dropEmptyGroups();
@@ -274,6 +293,7 @@ function closeTab(id: number) {
 
 function reopen() {
   const c = closed.pop();
+  saveClosed();
   if (c) void newTab(c.url, false, true, c.pinned);
 }
 
@@ -706,7 +726,8 @@ function leaveFull() {
 export function browserKey(e: KeyboardEvent) {
   const typing = isTyping(e);
   const c = e.ctrlKey || e.metaKey;
-  const k = e.key;
+  // letters and digits by the key itself, not the layout's character (Ctrl+Shift+T is "Е" in a Russian layout)
+  const k = /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase() : /^Digit[0-9]$/.test(e.code) ? e.code.slice(5) : e.key;
   let name: string | null = null;
   if (c && !e.shiftKey && !e.altKey) {
     const m: Record<string, string> = { t: "newTab", w: "closeTab", l: "address", r: "reload", f: "find", d: "bookmark", h: "history", j: "downloads", p: "print", "=": "zoomIn", "+": "zoomIn", "-": "zoomOut", "0": "zoomReset", "9": "lastTab", Tab: "nextTab", PageDown: "nextTab", PageUp: "prevTab", F4: "closeTab", F5: "hardReload" };

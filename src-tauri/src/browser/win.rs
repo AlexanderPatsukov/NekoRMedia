@@ -56,6 +56,8 @@ struct Tab {
     nav_uri: String,
     /// the tab sends the blocker all its requests
     ad_filter: bool,
+    /// what the person last pressed on the page (`CLICK_JS`): when, the link's address (empty: no link), a control
+    click: Option<(Instant, String, bool)>,
 }
 
 /// What the settings page sets for every page.
@@ -308,6 +310,7 @@ fn add_tab(app: &AppHandle, private: bool, url: Option<String>, opener: Option<u
         blocked_soon: false,
         nav_uri: String::new(),
         ad_filter: false,
+        click: None,
     };
     with_ui(|u| u.tabs.insert(id, tab)).ok_or("busy")?;
     Ok(id)
@@ -1194,14 +1197,48 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
             &mut tok,
         )?;
 
+        // what the person presses on the page, for telling their pop-ups from a page's own (`pressed_for`)
+        core.AddScriptToExecuteOnDocumentCreated(
+            &HSTRING::from(CLICK_JS),
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        )?;
+        core.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let json = pwstr(|p| args.WebMessageAsJson(p));
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                    if v.get("nvPress").is_some() {
+                        let link = v.get("link").and_then(|x| x.as_str()).unwrap_or("").chars().take(2048).collect::<String>();
+                        let ctl = v.get("ctl").and_then(|x| x.as_bool()).unwrap_or(false);
+                        with_ui(|u| u.tabs.get_mut(&id).map(|t| t.click = Some((Instant::now(), link, ctl))));
+                    }
+                }
+                Ok(())
+            })),
+            &mut tok,
+        )?;
+
         // window.open and target=_blank: a new tab after a click (kept as the page's window, so sign-in windows
         // work); by itself, a page only gets "pop-up blocked"
         let a = app.clone();
         core.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+            &NewWindowRequestedEventHandler::create(Box::new(move |w, args| {
                 let Some(args) = args else { return Ok(()) };
                 let uri = pwstr(|p| args.Uri(p));
                 if !flag(|b| args.IsUserInitiated(b)) {
+                    args.SetHandled(true)?;
+                    send(&a, "browser://popup", serde_json::json!({ "id": id, "url": uri }));
+                    return Ok(());
+                }
+                // with the blocker on, a window to another site after a click may be an ad the page opens on any click
+                let opener = w.as_ref().map(|w| pwstr(|p| w.Source(p))).unwrap_or_default();
+                let guard = super::adblock::guards(&opener) && uri.starts_with("http") && !super::adblock::same_site(&uri, &opener);
+                if guard && super::adblock::blocks_popup(&uri, &opener) {
+                    args.SetHandled(true)?;
+                    send(&a, "browser://popup", serde_json::json!({ "id": id, "url": uri }));
+                    return Ok(());
+                }
+                if guard && !pressed_for(id, &uri) {
                     args.SetHandled(true)?;
                     send(&a, "browser://popup", serde_json::json!({ "id": id, "url": uri }));
                     return Ok(());
@@ -1371,6 +1408,21 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
         )?;
     }
     Ok(())
+}
+
+/// Tells the app what the person presses on a page, before the page's own handlers run (the press comes before the
+/// click a pop-up is opened from): the link's address, or that it is a control (a button, a field, a menu item).
+const CLICK_JS: &str = r#"(()=>{if(window.top!==window)return;const w=window.chrome&&window.chrome.webview;if(!w)return;const f=e=>{let t=e.composedPath?e.composedPath()[0]:e.target;if(t&&t.nodeType!==1)t=t.parentElement;let link='',ctl=false;if(t&&t.closest){const a=t.closest('a[href]');if(a){const h=(a.getAttribute('href')||'').trim();if(h&&h[0]!=='#'&&!/^javascript:/i.test(h)){try{link=new URL(a.href,location.href).href}catch{}}else ctl=true}else ctl=!!t.closest('button,input,select,textarea,label,summary,[role=button],[role=link],[role=menuitem],[role=tab],[role=option]')}try{w.postMessage({nvPress:1,link,ctl})}catch{}};addEventListener('pointerdown',f,true);addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')f(e)},true)})()"#;
+
+/// With the blocker on, a window to another site that a click opens is let through when the click was on what opens
+/// it: a link to it (or to its site), or a control. A link to somewhere else, or a press on no control at all, is a
+/// page that opens an ad on any click. Nothing heard from the page (its script did not run): let through.
+fn pressed_for(id: u32, uri: &str) -> bool {
+    let Some((at, link, ctl)) = with_ui(|u| u.tabs.get(&id).and_then(|t| t.click.clone())).flatten() else { return true };
+    if at.elapsed() > Duration::from_secs(5) || ctl {
+        return true;
+    }
+    !link.is_empty() && super::adblock::same_site(&link, uri)
 }
 
 /// A page's window.open after a click: becomes a tab right after its opener, keeping the page's handle to it.

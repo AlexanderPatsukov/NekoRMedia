@@ -295,7 +295,14 @@ async function readPicture(data: string, host: string): Promise<Block[]> {
     ],
     { fast: true, temperature: 0.1, max: 3000 },
   );
-  const blocks = blocksOf(linesOf(seen.content));
+  const lines = linesOf(seen.content);
+  // an answer with no list at all is not "no text here": the model did not read the picture (it cannot see, or it
+  // spent its answer thinking); said, so it is not taken for a page without words
+  if (!lines.length && !/\[\s*\]|bbox/.test(seen.content)) {
+    const said = seen.content.replace(/\s+/g, " ").trim();
+    throw new Error(said ? tt("br.tr.noList", { a: said.length > 90 ? `${said.slice(0, 87)}…` : said }) : tt("br.tr.empty"));
+  }
+  const blocks = blocksOf(lines);
   if (!blocks.length) return [];
   const story = storyOf(host);
   const names = Object.entries(story.names);
@@ -394,6 +401,7 @@ export async function translateImages(id: number, url: string) {
   let unread = false;
   let lost = 0;
   let failed = 0;
+  let warned = false;
   try {
     while (!job.stop) {
       let list: PicInfo[];
@@ -431,6 +439,10 @@ export async function translateImages(id: number, url: string) {
       } catch (e) {
         // one picture the model could not read does not stop the rest; three in a row do (the server is down)
         if (job.stop) break;
+        if (!failed && !warned) {
+          warned = true;
+          toast(tt("br.tr.failed", { e: String(e instanceof Error ? e.message : e) }), "error");
+        }
         if (++failed >= 3) {
           toast(tt("br.tr.failed", { e: String(e) }), "error");
           break;
