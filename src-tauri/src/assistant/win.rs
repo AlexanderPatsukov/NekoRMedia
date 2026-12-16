@@ -334,7 +334,7 @@ pub async fn assistant_app_open(name: String) -> Result<Value> {
 
 /// A picture of the whole screen or of one window, at most `max` pixels on its longer side.
 #[tauri::command]
-pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>) -> Result<Value> {
+pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>, save: Option<String>) -> Result<Value> {
     off(move || {
         let (bgra, w, h, left, top) = imp::grab(window)?;
         let (w2, h2, scale) = fit(w, h, max.unwrap_or(1600).clamp(400, 2400));
@@ -356,6 +356,18 @@ pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>) -> Res
             let mut wr = enc.write_header().map_err(|e| e.to_string())?;
             wr.write_image_data(&rgba).map_err(|e| e.to_string())?;
         }
+        // kept as a file too, to attach it somewhere (the same picture the model sees)
+        if let Some(p) = save.filter(|p| !p.trim().is_empty()) {
+            let path = std::path::PathBuf::from(&p);
+            if super::fs::is_protected(&path) {
+                return Err("not done: the Assistant never writes in Windows' own folders".into());
+            }
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            std::fs::write(&path, &png_bytes).map_err(|e| format!("{p}: {e}"))?;
+            super::did(&format!("saved a picture of the screen to {p}"));
+        }
         let shot = Shot { left, top, scale };
         *LAST_SHOT.lock().map_err(|e| e.to_string())? = Some(shot);
         use base64::Engine;
@@ -366,8 +378,8 @@ pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>) -> Res
 
 /// The elements of a window, numbered; the numbers are used by ui_act until the next read.
 #[tauri::command]
-pub async fn assistant_ui_tree(window: i64, max: Option<usize>) -> Result<Value> {
-    off(move || imp::ui_tree(window, max.unwrap_or(300).clamp(20, 800))).await
+pub async fn assistant_ui_tree(window: i64, max: Option<usize>, find: Option<String>) -> Result<Value> {
+    off(move || imp::ui_tree(window, max.unwrap_or(300).clamp(20, 800), find)).await
 }
 
 /// What is known about a numbered element, for the rules.
@@ -443,8 +455,19 @@ pub async fn assistant_mouse(action: String, x: f64, y: f64, x2: Option<f64>, y2
 }
 
 #[tauri::command]
-pub async fn assistant_clipboard(text: Option<String>) -> Result<Value> {
-    off(move || match text {
+pub async fn assistant_clipboard(text: Option<String>, files: Option<Vec<String>>) -> Result<Value> {
+    off(move || match (text, files) {
+        (_, Some(f)) if !f.is_empty() => {
+            for p in &f {
+                if !std::path::Path::new(p).is_file() {
+                    return Err(format!("there is no file {p}"));
+                }
+            }
+            imp::clipboard_files(&f)?;
+            super::did(&format!("put {} file(s) on the clipboard: {}", f.len(), f.join(", ")));
+            Ok(json!({ "files": f.len() }))
+        }
+        (text, _) => match text {
         Some(t) => {
             imp::clipboard_set(&t)?;
             super::did(&format!("put {} characters on the clipboard", t.chars().count()));
@@ -456,6 +479,7 @@ pub async fn assistant_clipboard(text: Option<String>) -> Result<Value> {
             let cut: String = t.chars().take(20_000).collect();
             Ok(json!({ "text": cut, "chars": n, "cut": n > 20_000 }))
         }
+        },
     })
     .await
 }
@@ -548,7 +572,7 @@ mod imp {
     pub fn grab(_: Option<i64>) -> Result<(Vec<u8>, u32, u32, i32, i32)> {
         Err(NO.into())
     }
-    pub fn ui_tree(_: i64, _: usize) -> Result<Value> {
+    pub fn ui_tree(_: i64, _: usize, _: Option<String>) -> Result<Value> {
         Err(NO.into())
     }
     pub fn ui_facts(_: usize) -> Result<Value> {
@@ -568,6 +592,9 @@ mod imp {
         Err(NO.into())
     }
     pub fn clipboard_set(_: &str) -> Result<()> {
+        Err(NO.into())
+    }
+    pub fn clipboard_files(_: &[String]) -> Result<()> {
         Err(NO.into())
     }
     pub fn processes() -> Result<Value> {
