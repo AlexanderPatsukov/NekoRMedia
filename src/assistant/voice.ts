@@ -1,6 +1,8 @@
 // The Assistant's voice input, from the page's side: the speech engine and models (src-tauri/src/assistant/models.rs)
 // and the listening itself (whisper.rs: the microphone, and whisper.cpp's server on this computer). What is heard goes
 // to the Assistant like typed words (or waits in the widget's box for Enter); answers stay text, nothing is said aloud.
+// While the program is open it can also listen for the person's own call ("эй, собака, включи трек"); a talk (the
+// talk key or the widget's microphone) takes the microphone from it for a moment, and it comes back after.
 import { invoke, log } from "../applog";
 import { isTauri } from "../backend";
 import { t, type I18nKey } from "../i18n";
@@ -52,19 +54,20 @@ export function sizeText(bytes: number): string {
 }
 
 // ------------------------------------------------------------------ listening
+type Kind = "talk" | "wake";
 interface VoiceEv {
   sid: number;
-  state: "listen" | "speech" | "think" | "final" | "idle" | "error";
+  state: "listen" | "speech" | "wake" | "sleep" | "think" | "final" | "idle" | "error";
   level: number;
   text: string;
 }
 
 let sid = 0;
-let on = false;
+let kind: Kind | null = null;
 let starting = false;
 /** endTalk came before the talk had started: done once it has */
 let endWanted: boolean | null = null;
-const now: AswVoice = { state: "off", level: 0, text: "", can: false };
+const now: AswVoice = { state: "off", level: 0, text: "", wake: false, can: false };
 const subs = new Set<(e: "change" | "fill", text?: string) => void>();
 /** The voice's changes (for the widget); "fill": heard words to put in the box (they do not go by themselves). */
 export function onVoice(f: (e: "change" | "fill", text?: string) => void) {
@@ -72,7 +75,7 @@ export function onVoice(f: (e: "change" | "fill", text?: string) => void) {
 }
 const tellAll = (e: "change" | "fill", text?: string) => subs.forEach((f) => f(e, text));
 export const voiceNow = (): AswVoice => ({ ...now });
-export const talking = () => on;
+export const talking = () => kind === "talk";
 
 function set(state: AswVoiceState, level = 0, text = now.text) {
   now.state = state;
@@ -89,22 +92,41 @@ async function wire() {
   await listen("asst-voice", (e: { payload: VoiceEv }) => onEv(e.payload));
 }
 
+/** the call came alone: the next phrase is the request */
+let woke = false;
+
 function onEv(e: VoiceEv) {
   if (e.sid !== sid) return;
   switch (e.state) {
     case "listen":
     case "speech":
-      return set(e.state, e.level);
+      // waiting for the call shows only the ear, not a wave
+      if (kind === "wake" && !woke) return;
+      return set(e.state === "speech" ? "speech" : kind === "wake" ? "woke" : "listen", e.level);
+    case "wake":
+      woke = true;
+      return set("woke", 0, "");
+    case "sleep":
+      woke = false;
+      return set("off", 0, "");
     case "think":
       return set("think", 0);
     case "final":
-      return deliver(e.text);
+      deliver(e.text);
+      // the call stays on: back to waiting for it
+      if (kind === "wake") {
+        woke = false;
+        set("off", 0, "");
+      }
+      return;
     case "error":
       return say(e.text);
     case "idle":
       sid = 0;
-      on = false;
+      kind = null;
+      woke = false;
       set("off", 0, "");
+      void resumeWake();
       laterUnload();
       return;
   }
@@ -115,7 +137,7 @@ let unloadTimer = 0;
 function laterUnload() {
   window.clearTimeout(unloadTimer);
   unloadTimer = window.setTimeout(() => {
-    if (!on && !starting) void invoke("assistant_voice_unload").catch(() => {});
+    if (!kind && !starting) void invoke("assistant_voice_unload").catch(() => {});
   }, 5 * 60_000);
 }
 
@@ -130,17 +152,19 @@ function deliver(text: string) {
 function say(code: string) {
   if (code === "nomodel") return toast(t("as.vo.e.nomodel"), "error");
   if (code === "noengine") return toast(t("as.vo.e.noengine"), "error");
+  if (code === "nowake") return toast(t("as.vo.e.nowake"), "error");
   if (code.startsWith("mic")) return toast(t("as.vo.e.mic", { e: code.replace(/^mic:\s*/, "") }), "error");
   toast(t("as.vo.e.other", { e: code }), "error");
 }
 
-/** Starts a talk: `hold` until endTalk (the key let go), `pause` until a pause. False when there is no voice. */
-export async function startTalk(mode: "hold" | "pause"): Promise<boolean> {
-  if (on) return true;
+/** The words that wake the Assistant: the person's own, or the language's default. */
+export const callWords = () => asstPrefs().voiceCall.trim() || t("as.vo.callDef");
+
+async function begin(k: Kind, mode: "hold" | "pause" | "wake"): Promise<boolean> {
   if (!isTauri() || starting) return false;
   starting = true;
   endWanted = null;
-  on = true;
+  kind = k;
   window.clearTimeout(unloadTimer);
   let ok = false;
   try {
@@ -149,14 +173,15 @@ export async function startTalk(mode: "hold" | "pause"): Promise<boolean> {
     const model = modelToUse(info);
     now.can = info.built && !!model;
     if (!info.built || !model) {
-      say(info.built ? "nomodel" : "noengine");
+      // the call waits quietly until there is a voice; a talk says what is missing
+      if (k === "talk") say(info.built ? "nomodel" : "noengine");
       return false;
     }
     const p = asstPrefs();
     now.text = "";
-    sid = await invoke<number>("assistant_voice_start", { opts: { model, lang: p.voiceLang === "auto" ? "" : p.voiceLang, mic: p.voiceMic || null, mode } });
+    sid = await invoke<number>("assistant_voice_start", { opts: { model, lang: p.voiceLang === "auto" ? "" : p.voiceLang, mic: p.voiceMic || null, mode, wake: k === "wake" ? callWords() : "" } });
     ok = true;
-    set("loading", 0, "");
+    if (k === "talk") set("loading", 0, "");
     // the key was let go while it was starting
     if (endWanted !== null) void invoke("assistant_voice_stop", { send: endWanted }).catch(() => {});
     return true;
@@ -166,15 +191,29 @@ export async function startTalk(mode: "hold" | "pause"): Promise<boolean> {
   } finally {
     starting = false;
     if (!ok) {
-      on = false;
+      kind = null;
       sid = 0;
     }
   }
 }
 
+/** Starts a talk: `hold` until endTalk (the key let go), `pause` until a pause. False when there is no voice. */
+export async function startTalk(mode: "hold" | "pause"): Promise<boolean> {
+  if (kind === "talk") return true;
+  // the call's listening makes way (one microphone); it comes back when the talk is over
+  if (kind === "wake") {
+    // its last events (its "idle") are not this talk's
+    sid = 0;
+    kind = null;
+    woke = false;
+    await invoke("assistant_voice_stop", { send: false }).catch(() => {});
+  }
+  return begin("talk", mode);
+}
+
 /** Ends a talk: `send` turns what was said into text (and sends it), else it is dropped. */
 export function endTalk(send = true) {
-  if (!on) return;
+  if (kind !== "talk") return;
   if (starting) {
     endWanted = send;
     return;
@@ -189,6 +228,31 @@ export async function refreshVoice(): Promise<boolean> {
   now.can = !!info && info.built && !!modelToUse(info);
   tellAll("change");
   return now.can;
+}
+
+/** The call listened for or not, as the settings say (at the start, after a change, when a voice appears). */
+export async function applyWake(): Promise<void> {
+  if (!isTauri()) return;
+  const on = asstPrefs().voiceWake;
+  const can = await refreshVoice();
+  now.wake = on && can;
+  tellAll("change");
+  if (!on && kind === "wake") await invoke("assistant_voice_stop", { send: false }).catch(() => {});
+  if (on && can && !kind) await begin("wake", "wake");
+}
+
+async function resumeWake() {
+  if (asstPrefs().voiceWake && !kind) {
+    // a moment for the microphone to be let go
+    await new Promise((r) => window.setTimeout(r, 300));
+    if (!kind) await begin("wake", "wake");
+  }
+}
+
+/** The call's listening again with the settings as they are now (other words, microphone, language or model). */
+export function restartWake() {
+  // its "idle" brings it back (resumeWake) with the new settings
+  if (kind === "wake") void invoke("assistant_voice_stop", { send: false }).catch(() => {});
 }
 
 /** A download's failure as words, for the settings. */

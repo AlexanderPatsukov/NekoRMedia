@@ -6,7 +6,7 @@ import { comboLabel, comboOf } from "../capconfig";
 import { h, iconButton, toast } from "../ui";
 import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type ToolGroup } from "./prefs";
 import { api } from "../backend";
-import { cancelModel, fetchModel, modelName, modelToUse, pauseModel, refreshVoice, removeModel, sizeText, suggestedModel, voiceErr, voiceInfo, type ModelState, type VoiceInfo } from "./voice";
+import { applyWake, callWords, cancelModel, fetchModel, modelName, modelToUse, pauseModel, removeModel, restartWake, sizeText, suggestedModel, voiceErr, voiceInfo, type ModelState, type VoiceInfo } from "./voice";
 import { applyAssistantKeys, closeAssistantWidget, openAssistantWidget } from "./widget";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -226,7 +226,7 @@ async function wireModels() {
 const LANGS = ["auto", "ru", "uk", "en", "de", "fr", "es", "it", "pl", "pt", "tr", "ja", "zh", "ko"];
 
 /** the speech engine and models (download, pause, cancel, delete; the model to use), the language, the microphone,
- *  the talk key's way, and sending by itself */
+ *  the talk key's way, sending by itself, and the call that wakes the Assistant (on or off, and its words) */
 function voiceSection(): HTMLElement {
   const body = h("div", { class: "as-vo" }, h("small", { class: "as-st" }, t("br.set.ai.checking")));
   const sec = h("div", { class: "as-set-sec" }, h("h3", {}, t("as.set.voice")), h("p", { class: "as-note" }, t("as.set.voiceD")), body);
@@ -265,6 +265,7 @@ function voiceSection(): HTMLElement {
           disabled: m.state !== "ready",
           onchange: () => {
             setAsstPrefs({ voiceModel: m.id });
+            restartWake();
             draw();
           },
         });
@@ -300,12 +301,34 @@ function voiceSection(): HTMLElement {
   };
 
   const p = asstPrefs();
-  const lang = h("select", { class: "sel grow", onchange: (e: Event) => setAsstPrefs({ voiceLang: (e.target as HTMLSelectElement).value }) }, ...LANGS.map((l) => h("option", { value: l, selected: l === p.voiceLang }, l === "auto" ? t("as.vo.auto") : l.toUpperCase())));
-  const mic = h("select", { class: "sel grow", onchange: (e: Event) => setAsstPrefs({ voiceMic: (e.target as HTMLSelectElement).value }) }, h("option", { value: "" }, t("as.vo.micSys")));
+  const lang = h("select", { class: "sel grow", onchange: (e: Event) => (setAsstPrefs({ voiceLang: (e.target as HTMLSelectElement).value }), restartWake()) }, ...LANGS.map((l) => h("option", { value: l, selected: l === p.voiceLang }, l === "auto" ? t("as.vo.auto") : l.toUpperCase())));
+  const mic = h("select", { class: "sel grow", onchange: (e: Event) => (setAsstPrefs({ voiceMic: (e.target as HTMLSelectElement).value }), restartWake()) }, h("option", { value: "" }, t("as.vo.micSys")));
   const mode = (v: "hold" | "pause", label: I18nKey, note: I18nKey) =>
     h("label", { class: "as-radio" }, h("input", { type: "radio", name: "as-vo-mode", checked: p.voiceMode === v, onchange: () => setAsstPrefs({ voiceMode: v }) }), h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
   const check = (on: boolean, label: I18nKey, note: I18nKey, set: (on: boolean) => void) =>
     h("label", { class: "as-radio" }, h("input", { type: "checkbox", class: "chk", checked: on, onchange: (e: Event) => set((e.target as HTMLInputElement).checked) }), h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
+  // the call's own words ("" : the language's default); fewer than three letters cannot be told from talk
+  const call = h("input", {
+    class: "inp grow",
+    type: "text",
+    maxlength: 60,
+    spellcheck: false,
+    value: p.voiceCall,
+    placeholder: t("as.vo.callDef"),
+    "aria-label": t("as.vo.callWords"),
+    onchange: (e: Event) => {
+      const el = e.target as HTMLInputElement;
+      const v = el.value.trim();
+      if (v && (v.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 3) {
+        toast(t("as.vo.e.nowake"), "error");
+        el.value = asstPrefs().voiceCall;
+        return;
+      }
+      setAsstPrefs({ voiceCall: v });
+      restartWake();
+    },
+    onkeydown: (e: KeyboardEvent) => e.key === "Enter" && (e.target as HTMLInputElement).blur(),
+  }) as HTMLInputElement;
 
   void (async () => {
     try {
@@ -322,8 +345,8 @@ function voiceSection(): HTMLElement {
       info.engines = info.engines.map((x) => (x.id === m.id ? m : x));
       info.built = info.engines.some((x) => x.state === "ready");
       draw();
-      // a model or an engine came or went: the widget's microphone shows or hides
-      if (m.state === "ready" || m.state === "none") void refreshVoice();
+      // a model or an engine came or went: the widget's microphone shows or hides, the call starts or stops
+      if (m.state === "ready" || m.state === "none") void applyWake();
     };
     modelSubs.add(onModel);
     await wireModels();
@@ -340,6 +363,10 @@ function voiceSection(): HTMLElement {
       mode("hold", "as.vo.hold", "as.vo.holdD"),
       mode("pause", "as.vo.pauseMode", "as.vo.pauseModeD"),
       check(p.voiceSend, "as.vo.autoSend", "as.vo.autoSendD", (on) => setAsstPrefs({ voiceSend: on })),
+      h("span", { class: "as-vo-h" }, t("as.vo.call")),
+      check(p.voiceWake, "as.vo.wake", "as.vo.wakeD", (on) => (setAsstPrefs({ voiceWake: on }), void applyWake())),
+      field(t("as.vo.callWords"), call),
+      h("p", { class: "as-note" }, t("as.vo.callD")),
       h("p", { class: "as-note" }, t("as.vo.noVoice")),
     );
     const devs = await api.captureDevices().catch(() => null);
