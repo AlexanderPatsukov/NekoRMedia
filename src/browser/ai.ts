@@ -193,20 +193,28 @@ export interface Turn {
 }
 /** One call with tools whose answer comes in pieces (the Assistant): `onText` gets the text and reasoning so far; the
  * tools it calls come at the end. `signal` stops it. */
-/** a server that refused parallel_tool_calls: asked without it from then on */
-let parallelOff = false;
-/** One turn with tools: several calls in one answer are asked for (llama.cpp gives only one without it). */
+/** what a server refused (parallel_tool_calls, cache_prompt): asked without it from then on */
+const refused = new Set<string>();
+/** a server on this computer or the home network (llama.cpp and the like), not a cloud API that refuses fields it does
+ *  not know */
+const localServer = (base: string) => /^https?:\/\/(localhost|127\.|\[::1\]|0\.0\.0\.0|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(base.trim());
+/** One turn with tools: several calls in one answer are asked for (llama.cpp gives only one without it), and a local
+ *  server is asked to keep what it read of the start (llama.cpp's cache_prompt; newer ones do it anyway). */
 export async function streamTurn(messages: unknown[], tools: unknown[], onText: (text: string, think: string) => void, o: { signal?: AbortSignal; temperature?: number; model?: string } = {}): Promise<Turn> {
-  const parallel = tools.length > 0 && !parallelOff;
-  try {
-    return await turnOnce(messages, tools, onText, o, parallel);
-  } catch (e) {
-    if (!parallel || o.signal?.aborted || !/parallel/i.test(String(e))) throw e;
-    parallelOff = true;
-    return turnOnce(messages, tools, onText, o, false);
+  for (;;) {
+    const extra: Record<string, unknown> = {};
+    if (tools.length && !refused.has("parallel_tool_calls")) extra.parallel_tool_calls = true;
+    if (localServer(aiPrefs().base) && !refused.has("cache_prompt")) extra.cache_prompt = true;
+    try {
+      return await turnOnce(messages, tools, onText, o, extra);
+    } catch (e) {
+      const k = Object.keys(extra).find((x) => String(e).includes(x) || (x === "parallel_tool_calls" && /parallel/i.test(String(e))));
+      if (!k || o.signal?.aborted) throw e;
+      refused.add(k);
+    }
   }
 }
-async function turnOnce(messages: unknown[], tools: unknown[], onText: (text: string, think: string) => void, o: { signal?: AbortSignal; temperature?: number; model?: string }, parallel: boolean): Promise<Turn> {
+async function turnOnce(messages: unknown[], tools: unknown[], onText: (text: string, think: string) => void, o: { signal?: AbortSignal; temperature?: number; model?: string }, extra: Record<string, unknown>): Promise<Turn> {
   const p = aiPrefs();
   const model = o.model ?? (await modelFor("chat"));
   const rid = seq++;
@@ -233,7 +241,7 @@ async function turnOnce(messages: unknown[], tools: unknown[], onText: (text: st
   try {
     const body: Record<string, unknown> = { model, messages, temperature: o.temperature ?? 0.4, max_tokens: 8192 };
     if (tools.length) body.tools = tools;
-    if (parallel) body.parallel_tool_calls = true;
+    Object.assign(body, extra);
     await invoke("llm_stream", { rid, base: p.base, key: p.key, body });
     return await end;
   } finally {
