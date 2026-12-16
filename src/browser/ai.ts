@@ -4,6 +4,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../applog";
 import { isTauri } from "../backend";
+import { modelPrefs, setModelPrefs } from "../assistant/prefs";
 
 export interface AiPrefs {
   /** the API's address, up to `/v1` */
@@ -29,16 +30,21 @@ export interface AiPrefs {
 const KEY = "nv.browser.ai";
 const DEFAULTS: AiPrefs = { base: "http://127.0.0.1:8888/v1", key: "", model: "", fast: "", engine: "google", msKey: "", msRegion: "", to: "ru", auto: [], autoPics: [] };
 
+/** the translator's settings here, the model's from the Assistant's settings (one model for both) */
 export function aiPrefs(): AiPrefs {
+  let own: Partial<AiPrefs> = {};
   try {
-    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") };
-  } catch {
-    return { ...DEFAULTS };
-  }
+    own = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+  } catch {}
+  return { ...DEFAULTS, ...own, ...modelPrefs() };
 }
 export function setAiPrefs(p: Partial<AiPrefs>) {
+  const { base, key, model, fast, ...rest } = p;
+  const m = Object.fromEntries(Object.entries({ base, key, model, fast }).filter(([, v]) => v !== undefined));
+  if (Object.keys(m).length) setModelPrefs(m);
   try {
-    localStorage.setItem(KEY, JSON.stringify({ ...aiPrefs(), ...p }));
+    const own = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    localStorage.setItem(KEY, JSON.stringify({ ...own, ...rest }));
   } catch {}
   if ("base" in p || "key" in p) listed = null;
 }
@@ -177,6 +183,60 @@ export async function stream(messages: Msg[], onText: (text: string, think: stri
     un1();
     un2();
   }
+}
+
+/** What a streamed call with tools ends with: the text, the model's reasoning and the tools it calls. */
+export interface Turn {
+  content: string;
+  think: string;
+  tool_calls: ToolCall[];
+}
+/** One call with tools whose answer comes in pieces (the Assistant): `onText` gets the text and reasoning so far; the
+ * tools it calls come at the end. `signal` stops it. */
+export async function streamTurn(messages: unknown[], tools: unknown[], onText: (text: string, think: string) => void, o: { signal?: AbortSignal; temperature?: number; model?: string } = {}): Promise<Turn> {
+  const p = aiPrefs();
+  const model = o.model ?? (await modelFor("chat"));
+  const rid = seq++;
+  let text = "";
+  let think = "";
+  let done!: (v: Turn) => void;
+  let fail!: (e: Error) => void;
+  const end = new Promise<Turn>((res, rej) => ((done = res), (fail = rej)));
+  const un1 = await listen<{ id: number; text: string; think: string }>("llm://delta", (e) => {
+    if (e.payload.id !== rid) return;
+    text += e.payload.text;
+    think += e.payload.think;
+    onText(text, think);
+  });
+  const un2 = await listen<{ id: number; error: string | null; cancelled: boolean; tool_calls?: ToolCall[]; content?: string | null }>("llm://done", (e) => {
+    if (e.payload.id !== rid) return;
+    if (e.payload.cancelled) fail(new DOMException("stopped", "AbortError"));
+    else if (e.payload.error) fail(new Error(e.payload.error));
+    else done({ content: typeof e.payload.content === "string" ? e.payload.content : text, think, tool_calls: e.payload.tool_calls ?? [] });
+  });
+  const stop = () => void invoke("llm_cancel", { rid }).catch(() => {});
+  if (o.signal?.aborted) throw new DOMException("stopped", "AbortError");
+  o.signal?.addEventListener("abort", stop);
+  try {
+    const body: Record<string, unknown> = { model, messages, temperature: o.temperature ?? 0.4, max_tokens: 8192 };
+    if (tools.length) body.tools = tools;
+    await invoke("llm_stream", { rid, base: p.base, key: p.key, body });
+    return await end;
+  } finally {
+    o.signal?.removeEventListener("abort", stop);
+    un1();
+    un2();
+  }
+}
+
+/** The reasoning a model writes into its text (`<think>…</think>`, or up to `</think>` when the server cut the opening
+ * tag) apart from the answer; while it is still thinking (no closing tag yet) all of it is reasoning. */
+export function splitThink(s: string): { think: string; text: string } {
+  const a = s.indexOf("<think>");
+  const b = s.indexOf("</think>");
+  if (b < 0) return a >= 0 ? { think: s.slice(a + 7), text: s.slice(0, a) } : { think: "", text: s };
+  const from = a >= 0 && a < b ? a + 7 : 0;
+  return { think: s.slice(from, b), text: (a >= 0 && a < b ? s.slice(0, a) : "") + s.slice(b + 8) };
 }
 
 export function stripThink(s: string): string {

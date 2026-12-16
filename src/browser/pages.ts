@@ -497,61 +497,6 @@ A.onAdState(() => redrawAd?.());
 function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void, note?: string) => HTMLElement): HTMLElement {
   const p = AI.aiPrefs();
   const box = h("div", { class: "brp-ai" });
-  const status = h("small", { class: "brp-ai-st" });
-  const base = h("input", { class: "inp grow", value: p.base, placeholder: "http://127.0.0.1:8888/v1", spellcheck: false }) as HTMLInputElement;
-  // a known server by its address, or "your own"
-  const norm = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
-  const provider = h("select", { class: "sel" }) as HTMLSelectElement;
-  const drawProvider = () => {
-    const cur = norm(AI.aiPrefs().base);
-    const known = AI.PROVIDERS.findIndex((x) => norm(x.base) === cur);
-    provider.replaceChildren(
-      ...AI.PROVIDERS.map((x, i) => h("option", { value: String(i), selected: i === known }, x.name)),
-      h("option", { value: "", selected: known < 0 }, tt("br.set.ai.own")),
-    );
-  };
-  drawProvider();
-  provider.addEventListener("change", () => {
-    const x = AI.PROVIDERS[Number(provider.value)];
-    if (!provider.value || !x) return void base.focus();
-    base.value = x.base;
-    // another server: its own model names
-    AI.setAiPrefs({ base: x.base, model: "", fast: "" });
-    if (x.key && !key.value) key.focus();
-    void load();
-  });
-  const key = h("input", { class: "inp grow", type: "password", value: p.key, placeholder: tt("br.set.ai.keyPh"), autocomplete: "off" }) as HTMLInputElement;
-  const chatSel = h("select", { class: "sel grow" }) as HTMLSelectElement;
-  const fastSel = h("select", { class: "sel grow" }) as HTMLSelectElement;
-  const load = async () => {
-    status.textContent = tt("br.set.ai.checking");
-    status.className = "brp-ai-st";
-    try {
-      const list = await AI.models(true);
-      const label = (m: AI.ModelInfo) => [AI.modelName(m), m.vision ? tt("br.set.ai.sees") : "", m.loaded ? tt("br.set.ai.loaded") : ""].filter(Boolean).join(" · ");
-      const opts = (cur: string) => [h("option", { value: "" }, tt("br.ai.auto")), ...list.map((m) => h("option", { value: m.id }, label(m)))].map((o) => ((o as HTMLOptionElement).selected = (o as HTMLOptionElement).value === cur, o));
-      chatSel.replaceChildren(...opts(AI.aiPrefs().model));
-      fastSel.replaceChildren(...opts(AI.aiPrefs().fast));
-      status.textContent = tt("br.set.ai.ok", { n: list.length });
-      status.classList.add("ok");
-    } catch (e) {
-      chatSel.replaceChildren(h("option", { value: "" }, tt("br.ai.auto")));
-      fastSel.replaceChildren(h("option", { value: "" }, tt("br.ai.auto")));
-      status.textContent = tt("br.set.ai.bad", { e: String(e) });
-      status.classList.add("bad");
-    }
-  };
-  base.addEventListener("change", () => {
-    AI.setAiPrefs({ base: base.value.trim() });
-    drawProvider();
-    void load();
-  });
-  key.addEventListener("change", () => {
-    AI.setAiPrefs({ key: key.value.trim() });
-    void load();
-  });
-  chatSel.addEventListener("change", () => AI.setAiPrefs({ model: chatSel.value }));
-  fastSel.addEventListener("change", () => AI.setAiPrefs({ fast: fastSel.value }));
   const field = (label: string, ...kids: HTMLElement[]) => h("label", { class: "field" }, h("span", {}, label), h("div", { class: "form-row" }, ...kids));
 
   const lang = h("select", { class: "sel" }, ...AI.LANGS.map(([c, n]) => h("option", { value: c, selected: c === p.to }, n))) as HTMLSelectElement;
@@ -600,12 +545,23 @@ function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void
   drawNames();
 
   box.append(
-    h("p", { class: "brp-note" }, tt("br.set.ai.d")),
-    field(tt("br.set.ai.provider"), provider, base),
-    status,
-    field(tt("br.set.ai.key"), key),
-    field(tt("br.set.ai.chat"), chatSel),
-    field(tt("br.set.ai.fast"), fastSel),
+    // the model is the Assistant's (one for both): its settings are there
+    h("p", { class: "brp-note" }, tt("br.set.ai.moved")),
+    h(
+      "div",
+      { class: "form-row" },
+      h(
+        "button",
+        {
+          class: "btn",
+          onclick: () => {
+            window.dispatchEvent(new CustomEvent("nv-workspace", { detail: "assistant" }));
+            window.dispatchEvent(new Event("nv:assistantSettings"));
+          },
+        },
+        tt("br.set.ai.open"),
+      ),
+    ),
     h("h3", {}, tt("br.set.ai.pages")),
     field(tt("br.tr.to"), lang),
     engine("google", tt("br.tr.engine.google"), tt("br.set.ai.googleD")),
@@ -619,7 +575,6 @@ function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void
     names,
   );
   void check;
-  void load();
   return box;
 }
 

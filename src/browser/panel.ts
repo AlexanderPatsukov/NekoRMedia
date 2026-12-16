@@ -16,6 +16,7 @@ import { bookmarkDialog, clearData, folderName, nodeMenu, newFolder, pageOf, pag
 import * as B from "./store";
 import { aiPrefs, LANGS, setAiPrefs } from "./ai";
 import { buildHelper, helperOpen, toggleHelper } from "./helper";
+import { REPLACE_JS } from "./replace";
 import { onTranslate, pageChanged, showOriginal, stopImages, tabClosed, translateImageAt, translateImages, translatePage, translateSelection, translating, translatingImages } from "./translate";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -1822,7 +1823,7 @@ export function buildBrowser(): HTMLElement {
   const helperEl = buildHelper({
     tab: () => {
       const x = cur();
-      return x && !ownPage(x) ? { id: x.id, url: x.url, title: x.title } : null;
+      return x && !ownPage(x) ? { id: x.id, url: x.url, title: x.title, private: x.private } : null;
     },
     translatePage: () => {
       const x = cur();
@@ -1832,11 +1833,6 @@ export function buildBrowser(): HTMLElement {
       const x = cur();
       if (x && !ownPage(x)) void translateImages(x.id, x.url);
     },
-    showOriginal: () => {
-      const x = cur();
-      if (x) void showOriginal(x.id);
-    },
-    open: (url) => void go(url, true),
   });
   onTranslate(render);
   root = h("section", { class: "br", hidden: true, "aria-label": tt("ws.browser") }, stripEl, barEl, barBm, permEl, findEl, h("div", { class: "br-body" }, pageEl, helperEl));
@@ -1996,5 +1992,162 @@ export const browserMcp = {
     if (!visible(byId(id))) throw new Error(`no tab ${id}`);
     aiTabs.delete(id);
     closeTab(id);
+  },
+};
+
+// ------------------------------------------------------------------ for the Assistant (never for outside AI apps)
+
+/** what the Assistant sees: private tabs too only when the person asked it from a private tab */
+const seen = (x: Tab | null | undefined, priv: boolean): x is Tab => !!x && (priv || !x.private);
+const tabFull = (x: Tab) => {
+  const g = groupOf(x);
+  return {
+    ...brief(x),
+    group: g ? g.name || tt("br.grp.unnamed") : undefined,
+    audible: x.audible || undefined,
+    muted: x.muted || undefined,
+    asleep: x.asleep || undefined,
+    private: x.private || undefined,
+    ownPage: ownPage(x) ? (x.page ?? "new tab") : undefined,
+  };
+};
+/** the shown tab first, then the others from the one seen last */
+const byRecent = () => {
+  const c = cur();
+  const rest = tabs.filter((x) => x !== c).sort((a, b) => (hiddenAt.get(b.id) ?? 0) - (hiddenAt.get(a.id) ?? 0));
+  return c ? [c, ...rest] : rest;
+};
+
+/** The Browser for the Assistant: everything the person does with tabs (see, show, close, open, go back, group). */
+export const browserAsst = {
+  ready: () => browserMcp.ready(),
+  /** made already (the Assistant does not make the Browser just to say what is open) */
+  built: () => !!root,
+  /** the shown tab, for the Assistant's picture of what is open */
+  shown(): { id: number; url: string; title: string; private: boolean } | null {
+    const x = cur();
+    return x && !ownPage(x) ? { id: x.id, url: x.url, title: x.title, private: x.private } : null;
+  },
+  tabs(priv: boolean) {
+    return tabs.filter((x) => seen(x, priv)).map(tabFull);
+  },
+  switchTo(id: number, priv: boolean) {
+    const x = byId(id);
+    if (!seen(x, priv)) throw new Error(`no tab ${id}`);
+    const g = groupOf(x);
+    if (g?.collapsed) g.collapsed = false;
+    show(id);
+    return brief(x);
+  },
+  /** closes them; they go to the list Ctrl+Shift+T opens again (all but private ones) */
+  close(ids: number[], priv: boolean) {
+    const closedNow: { id: number; title: string; url: string }[] = [];
+    const missing: number[] = [];
+    for (const id of ids) {
+      const x = byId(id);
+      if (!seen(x, priv)) {
+        missing.push(id);
+        continue;
+      }
+      closedNow.push({ id, title: x.title, url: x.url });
+      aiTabs.delete(id);
+      closeTab(id);
+    }
+    return { closed: closedNow, missing };
+  },
+  /** opens an address or a search: in a tab already on that site (by default), the shown tab or a new one */
+  async open(input: string, where: "existing" | "current" | "new", priv: boolean) {
+    const text = input.trim();
+    if (!text) throw new Error("an address or a search is required");
+    if (pageOf(text)) throw new Error("the browser's own pages are not open to the assistant");
+    const url = await invoke<string>("browser_resolve", { input: text, engine: engine() });
+    if (/^chrome-extension:/i.test(url)) throw new Error("extension pages are not open to the assistant");
+    let x: Tab | null = null;
+    let reused = false;
+    if (where === "existing") {
+      const list = byRecent().filter((y) => seen(y, priv) && y.url && !y.page && !y.cert);
+      const pick = await invoke<{ id: number; navigate: boolean } | null>("assistant_pick_tab", { tabs: list.map((y) => ({ id: y.id, url: y.url, private: y.private })), url, privateOk: priv });
+      const y = pick ? byId(pick.id) : null;
+      if (pick && y) {
+        x = y;
+        reused = true;
+        if (pick.navigate || y.home) navigate(y, url);
+        const g = groupOf(y);
+        if (g?.collapsed) g.collapsed = false;
+        show(y.id);
+      }
+    } else if (where === "current") {
+      const c = cur();
+      if (seen(c, priv) && !(c.pinned && !aiTabs.has(c.id))) {
+        x = c;
+        navigate(c, url);
+      }
+    }
+    if (!x) {
+      x = await newTab(url, priv && !!cur()?.private, true);
+      if (!x) throw new Error("the tab was not opened");
+      aiTabs.add(x.id);
+      x.loading = true;
+    }
+    await invoke("browser_load", { id: x.id }).catch(() => {});
+    await loaded(x.id).catch(() => {});
+    return { ...brief(byId(x.id) ?? x), reused: reused || undefined };
+  },
+  nav(id: number | undefined, what: "back" | "forward" | "reload", priv: boolean) {
+    const x = id === undefined ? cur() : byId(id);
+    if (!seen(x, priv)) throw new Error(id === undefined ? "no tab is shown" : `no tab ${id}`);
+    if (what === "back") {
+      if (!x.canBack && !(x.home && x.url)) throw new Error("this tab has no page to go back to");
+      if (x.id === active) goBack();
+      else void invoke("browser_back", { id: x.id });
+    } else if (what === "forward") {
+      if (!x.canForward) throw new Error("this tab has no page to go forward to");
+      void invoke("browser_forward", { id: x.id });
+    } else void invoke("browser_reload", { id: x.id, hard: false });
+    return brief(x);
+  },
+  /** puts tabs in a group (a new one, or the one with that name), or renames a group */
+  group(ids: number[], group: string | undefined, name: string | undefined, color: string | undefined, priv: boolean) {
+    const find = (n: string | undefined) => (n ? (groups.find((g) => g.name.toLowerCase() === n.trim().toLowerCase()) ?? null) : null);
+    const list = ids.map((id) => byId(id)).filter((x): x is Tab => seen(x, priv));
+    if (ids.length && !list.length) throw new Error("none of those tabs is open");
+    const there = find(group) ?? (list.length ? null : find(name));
+    if (list.length) {
+      if (there) {
+        for (const x of list) addToGroup(x, there);
+        if (name) there.name = name;
+        if (color && GROUP_COLORS[color]) there.color = color;
+        render();
+        saveSession();
+        return { group: there.name, tabs: inGroup(there).map((x) => x.id) };
+      }
+      const g = newGroup(list, name ?? group ?? "", color);
+      return { group: g.name, tabs: inGroup(g).map((x) => x.id) };
+    }
+    if (!there) throw new Error(`no group named ${group ?? name ?? "?"}`);
+    if (name) there.name = name;
+    if (color && GROUP_COLORS[color]) there.color = color;
+    render();
+    saveSession();
+    return { group: there.name, tabs: inGroup(there).map((x) => x.id) };
+  },
+  /** the shown page, for the page's tools (translating, changing its words) */
+  page(priv: boolean): Tab {
+    const x = cur();
+    if (!seen(x, priv) || ownPage(x)) throw new Error("no web page is shown in the browser");
+    return x;
+  },
+  translatePage(priv: boolean) {
+    startTranslate(this.page(priv));
+  },
+  translateImages(priv: boolean) {
+    const x = this.page(priv);
+    void translateImages(x.id, x.url);
+  },
+  showOriginal(priv: boolean) {
+    void showOriginal(this.page(priv).id);
+  },
+  async replaceText(find: string, rep: string, priv: boolean) {
+    return invoke<number>("browser_eval", { id: this.page(priv).id, js: REPLACE_JS(find, rep) }).catch(() => 0);
   },
 };

@@ -55,7 +55,7 @@ pub fn root(app: &AppHandle) -> PathBuf {
     .clone()
 }
 
-fn writable(dir: &Path) -> bool {
+pub(crate) fn writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }

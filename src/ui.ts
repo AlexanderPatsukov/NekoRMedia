@@ -28,7 +28,7 @@ import {
   Slice, Atom, Workflow, Boxes,
   Shuffle, Repeat1, ListMusic, Library, ExternalLink, Disc3, RefreshCw, Headphones, CloudDownload,
   PictureInPicture2, Pin, PinOff, MonitorUp, Maximize2, LayoutList, EllipsisVertical, GripVertical, ThumbsUp, Heart, MessageSquare,
-  House, Cloud, ArrowRight, AudioLines,
+  House, Cloud, ArrowRight, AudioLines, Paperclip, PanelRight,
   FileText, FileSpreadsheet, FileDown, Presentation, List, IndentIncrease, IndentDecrease, AlignJustify, Table, SeparatorHorizontal,
   ALargeSmall, RemoveFormatting, Pilcrow, TextSelect, CalendarDays, Omega, Hash, ZoomOut, RectangleVertical, ChartColumn, ChartLine, ChartPie, ChartBar,
   Filter, ArrowDownAZ, Sigma, Percent, Snowflake, StickyNote, MonitorPlay, Rows3, Columns3, ListFilter, TableProperties,
@@ -93,6 +93,7 @@ const ICONS = {
   distV: AlignVerticalDistributeCenter, group: Group, ungroup: Ungroup, toFront: BringToFront, toBack: SendToBack, cellMerge: TableCellsMerge, layout: LayoutDashboard, convert: ArrowRightLeft, voice: MicVocal,
   bot: Bot, squirrel: Squirrel, footprints: Footprints, rocket: Rocket, radioTower: RadioTower, megaphone: Megaphone, landmark: Landmark, ban: Ban, mic: Mic,
   shield: Shield, shieldOff: ShieldOff,
+  sparkles: Sparkles, paperclip: Paperclip, panelRight: PanelRight,
 } satisfies Record<string, IconNode>;
 export type IconName = keyof typeof ICONS;
 
