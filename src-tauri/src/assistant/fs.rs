@@ -181,6 +181,276 @@ pub fn write(path: &Path, text: &str, append: bool) -> Result<Value> {
     Ok(json!({ "path": path, "bytes": text.len() }))
 }
 
+// ---- big files: their lines by number, a text's lines, an outline, a part changed -----------------------------------
+
+/// A file's lines with numbers, at most this many a read (a long web page is read in parts).
+pub const LINES_MAX: usize = 400;
+const LINE_CUT: usize = 400;
+
+fn whole_text(path: &Path) -> Result<(String, std::fs::Metadata)> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.is_dir() {
+        return Err(format!("{} is a folder", path.display()));
+    }
+    if meta.len() > 32 * 1024 * 1024 {
+        return Err(format!("{} is too big ({} MB)", path.display(), meta.len() / 1024 / 1024));
+    }
+    let v = read(path, meta.len() as usize + 1)?;
+    Ok((v["text"].as_str().unwrap_or_default().to_string(), meta))
+}
+
+/// One line for the model: its number and text, a very long one cut (around `at`, a char index, when given).
+fn numbered(n: usize, l: &str, at: Option<usize>) -> String {
+    let len = l.chars().count();
+    if len <= LINE_CUT {
+        return format!("{n:>5}| {l}");
+    }
+    let start = at.map(|a| a.saturating_sub(LINE_CUT / 2)).unwrap_or(0).min(len - LINE_CUT);
+    let s: String = l.chars().skip(start).take(LINE_CUT).collect();
+    format!("{n:>5}| {}{s}… (the line has {len} characters)", if start > 0 { "…" } else { "" })
+}
+
+/// where (a char index) the text is in a line, case left aside
+fn char_at(line: &str, f: &str) -> Option<usize> {
+    let low: Vec<char> = line.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+    let f: Vec<char> = f.chars().collect();
+    if f.is_empty() || f.len() > low.len() {
+        return None;
+    }
+    (0..=low.len() - f.len()).find(|&i| low[i..i + f.len()] == f[..])
+}
+
+/// Lines `from`..=`to` (1-based, at most LINES_MAX), or with `find` the lines that have it with `around` lines about
+/// them; and how many lines the file has, its size and when it changed.
+pub fn lines(path: &Path, from: usize, to: usize, find: &str, around: usize) -> Result<Value> {
+    let (text, meta) = whole_text(path)?;
+    let all: Vec<&str> = text.lines().collect();
+    let total = all.len();
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let mut out = Vec::new();
+    let mut hits = 0;
+    let (mut first, mut last) = (0, 0);
+    let f = find.trim().to_lowercase();
+    if !f.is_empty() {
+        let mut ranges: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        for (i, l) in all.iter().enumerate() {
+            if char_at(l, &f).is_none() {
+                continue;
+            }
+            hits += 1;
+            if ranges.len() >= 40 {
+                continue;
+            }
+            let (a, b) = (i.saturating_sub(around), (i + around).min(total - 1));
+            match ranges.last_mut() {
+                Some(r) if a <= r.1 + 1 => {
+                    r.1 = b;
+                    r.2.push(i);
+                }
+                _ => ranges.push((a, b, vec![i])),
+            }
+        }
+        for (k, (a, b, hit)) in ranges.iter().enumerate() {
+            if k > 0 {
+                out.push("  ...".to_string());
+            }
+            for i in *a..=*b {
+                out.push(numbered(i + 1, all[i], if hit.contains(&i) { char_at(all[i], &f) } else { None }));
+            }
+        }
+    } else if from >= 1 && to >= from && from <= total {
+        let b = to.min(total).min(from - 1 + LINES_MAX);
+        for i in from - 1..b {
+            out.push(numbered(i + 1, all[i], None));
+        }
+        (first, last) = (from, b);
+    }
+    Ok(json!({ "path": path, "total": total, "size": meta.len(), "modified": modified, "hits": hits, "from": first, "to": last, "text": out.join("\n") }))
+}
+
+fn ident(s: &str) -> &str {
+    let end = s.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(s.len());
+    &s[..end]
+}
+fn strip_tags(s: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for c in s.chars() {
+        match c {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect()
+}
+fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let i = tag.find(&format!("{name}=\""))? + name.len() + 2;
+    let rest = &tag[i..];
+    Some(&rest[..rest.find('"')?])
+}
+
+fn js_item(t: &str) -> Option<String> {
+    let mut s = t;
+    for p in ["export ", "default ", "async "] {
+        s = s.strip_prefix(p).unwrap_or(s);
+    }
+    if let Some(r) = s.strip_prefix("function") {
+        let r = r.trim_start_matches('*').trim_start();
+        return Some(format!("function {}", ident(r)));
+    }
+    if let Some(r) = s.strip_prefix("class ") {
+        return Some(format!("class {}", ident(r)));
+    }
+    for k in ["const ", "let ", "var "] {
+        if let Some(r) = s.strip_prefix(k) {
+            let name = ident(r);
+            let after = r[name.len()..].trim_start();
+            let v = after.strip_prefix('=').map(str::trim_start).unwrap_or("");
+            let v = v.strip_prefix("async ").unwrap_or(v);
+            if !name.is_empty() && (v.starts_with("function") || v.starts_with('(') && v.contains("=>") || ident(v).len() == v.find("=>").map(|i| v[..i].trim_end().len()).unwrap_or(usize::MAX) || v.starts_with("class")) {
+                return Some(format!("function {name}"));
+            }
+        }
+    }
+    None
+}
+fn css_item(line: &str) -> Option<String> {
+    let t = line.trim();
+    let indent = line.len() - line.trim_start().len();
+    // a rule's selector, on its own line or with the rule on one line ("body { margin: 0 }")
+    let i = t.find('{').filter(|&i| i > 0)?;
+    (!t.starts_with('}') && indent <= 4).then(|| t[..i].trim().chars().take(80).collect())
+}
+
+/// The parts of a file with their line numbers: a web page's headings, sections, ids, scripts and styles (and the
+/// functions and selectors in them), a script's functions and classes, a text's headings.
+pub fn outline(path: &Path) -> Result<Value> {
+    let (text, _) = whole_text(path)?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    #[derive(PartialEq)]
+    enum K {
+        Html,
+        Js,
+        Css,
+        Py,
+        Rs,
+        Md,
+    }
+    let kind = match ext.as_str() {
+        "html" | "htm" | "xhtml" | "vue" | "svelte" => K::Html,
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => K::Js,
+        "css" | "scss" | "less" => K::Css,
+        "py" => K::Py,
+        "rs" => K::Rs,
+        "md" | "markdown" => K::Md,
+        _ => return Err(format!("no outline for .{ext} files: use fs_read with find to get the lines that have a text")),
+    };
+    let mut items = Vec::new();
+    let mut total = 0;
+    let (mut script, mut style) = (false, false);
+    for (i, line) in text.lines().enumerate() {
+        total = i + 1;
+        let t = line.trim_start();
+        let low = t.to_lowercase();
+        let item = match kind {
+            K::Html if script => {
+                if low.contains("</script") {
+                    script = false;
+                    Some("</script>".to_string())
+                } else {
+                    js_item(t).map(|s| format!("  {s}"))
+                }
+            }
+            K::Html if style => {
+                if low.contains("</style") {
+                    style = false;
+                    Some("</style>".to_string())
+                } else {
+                    css_item(line).map(|s| format!("  {s}"))
+                }
+            }
+            K::Html => {
+                if low.starts_with("<script") {
+                    script = !low.contains("</script");
+                    Some(match attr(t, "src") { Some(s) => format!("<script src=\"{s}\">"), None => "<script>".into() })
+                } else if low.starts_with("<style") {
+                    style = !low.contains("</style");
+                    Some("<style>".into())
+                } else if low.len() > 3 && low.starts_with("<h") && low.as_bytes()[2].is_ascii_digit() {
+                    Some(format!("{} \"{}\"", &low[1..3], strip_tags(t)))
+                } else if t.starts_with('<') && !t.starts_with("</") {
+                    let tag = ident(&t[1..]).to_lowercase();
+                    let big = matches!(tag.as_str(), "section" | "header" | "footer" | "nav" | "main" | "article" | "aside" | "form" | "dialog" | "canvas" | "table" | "template" | "body");
+                    let id = attr(t, "id");
+                    (big || id.is_some()).then(|| {
+                        let mut s = format!("<{tag}");
+                        if let Some(id) = id {
+                            s.push_str(&format!(" id=\"{id}\""));
+                        }
+                        if let Some(c) = attr(t, "class").filter(|_| big) {
+                            s.push_str(&format!(" class=\"{}\"", c.chars().take(40).collect::<String>()));
+                        }
+                        s + ">"
+                    })
+                } else {
+                    None
+                }
+            }
+            K::Js => js_item(t).map(|s| format!("{}{s}", " ".repeat((line.len() - t.len()).min(8)))),
+            K::Css => css_item(line),
+            K::Py => (t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ")).then(|| format!("{}{}", " ".repeat((line.len() - t.len()).min(8)), t.trim_end_matches(':').chars().take(100).collect::<String>())),
+            K::Rs => {
+                let mut s = t;
+                if s.starts_with("pub") {
+                    s = s.split_once(' ').map(|x| x.1).unwrap_or(s);
+                }
+                let s = s.strip_prefix("async ").unwrap_or(s);
+                ["fn ", "struct ", "enum ", "trait ", "impl", "mod "].iter().any(|k| s.starts_with(k)).then(|| t.trim_end_matches('{').trim().chars().take(100).collect())
+            }
+            K::Md => t.starts_with('#').then(|| t.chars().take(100).collect()),
+        };
+        if let Some(it) = item {
+            if items.len() < 400 {
+                items.push(format!("{:>5}| {it}", i + 1));
+            }
+        }
+    }
+    Ok(json!({ "path": path, "total": total, "count": items.len(), "text": items.join("\n") }))
+}
+
+/// Changes a part of a text file: `old` (its exact text, once, or each time with `all`) becomes `new`; the rest of
+/// the file stays as it is. Line breaks are matched whether the file has \r\n or \n.
+pub fn edit(path: &Path, old: &str, new: &str, all: bool) -> Result<Value> {
+    if old.is_empty() {
+        return Err("give old: the exact text to change".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
+    let text = String::from_utf8(bytes[if bom { 3 } else { 0 }..].to_vec()).map_err(|_| format!("{} is not UTF-8 text: fs_edit changes UTF-8 text files", path.display()))?;
+    let (o, n) = if !text.contains(old) && text.contains("\r\n") && old.contains('\n') {
+        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+        (crlf(old), crlf(new))
+    } else {
+        (old.to_string(), new.to_string())
+    };
+    let count = text.matches(o.as_str()).count();
+    if count == 0 {
+        return Err(format!("old is not in {}: it must be the file's exact text, its spaces and line breaks as they are. Get those lines with fs_read find and copy them (without the numbers)", path.display()));
+    }
+    if count > 1 && !all {
+        return Err(format!("old is in {} {count} times: give more of the text around it so it is one place, or all true to change each", path.display()));
+    }
+    let at = text.find(o.as_str()).unwrap_or(0);
+    let line = text[..at].matches('\n').count() + 1;
+    let out = if all { text.replace(o.as_str(), &n) } else { text.replacen(o.as_str(), &n, 1) };
+    let mut b = if bom { vec![0xef, 0xbb, 0xbf] } else { Vec::new() };
+    b.extend_from_slice(out.as_bytes());
+    crate::browser::write_atomic(path, &b).map_err(|e| e.to_string())?;
+    Ok(json!({ "path": path, "changed": if all { count } else { 1 }, "line": line, "total": out.lines().count() }))
+}
+
 fn copy_all(from: &Path, to: &Path) -> std::io::Result<u64> {
     if from.is_dir() {
         std::fs::create_dir_all(to)?;
@@ -391,6 +661,31 @@ pub async fn assistant_fs_write(path: String, text: String, append: Option<bool>
 }
 
 #[tauri::command]
+pub async fn assistant_fs_lines(path: String, from: Option<usize>, to: Option<usize>, find: Option<String>, around: Option<usize>) -> Result<Value> {
+    off(move || lines(&expand(&path), from.unwrap_or(0), to.unwrap_or(0), find.as_deref().unwrap_or(""), around.unwrap_or(2).min(20))).await
+}
+
+#[tauri::command]
+pub async fn assistant_fs_outline(path: String) -> Result<Value> {
+    off(move || outline(&expand(&path))).await
+}
+
+#[tauri::command]
+pub async fn assistant_fs_edit(path: String, old: String, new: String, all: Option<bool>) -> Result<Value> {
+    off(move || {
+        let p = expand(&path);
+        writable(&p)?;
+        if !p.is_file() {
+            return Err(format!("{} is not there: fs_write makes a new file", p.display()));
+        }
+        let r = edit(&p, &old, &new, all.unwrap_or(false))?;
+        super::did(&format!("changed a part of {}", p.display()));
+        Ok(r)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn assistant_fs_move(from: String, to: String, overwrite: Option<bool>, copy: Option<bool>) -> Result<Value> {
     off(move || {
         let (f, t) = (expand(&from), expand(&to));
@@ -456,6 +751,49 @@ pub async fn assistant_fs_places() -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn big_files_by_lines_text_outline_and_parts() {
+        let dir = std::env::temp_dir().join(format!("nv-asst-lines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("page.html");
+        let mut page = String::from("<!doctype html>\r\n<html>\r\n<head>\r\n<style>\r\n  body { margin: 0 }\r\n  .card {\r\n    color: red;\r\n  }\r\n</style>\r\n</head>\r\n<body>\r\n<header id=\"top\">\r\n<h1>Рейму <b>сайт</b></h1>\r\n</header>\r\n<section class=\"gallery\">\r\n");
+        for i in 0..500 {
+            page.push_str(&format!("<p>item {i}</p>\r\n"));
+        }
+        page.push_str("</section>\r\n<script>\r\nconst draw = () => {\r\n  return 1;\r\n};\r\nasync function load(url) {\r\n}\r\nclass Slider {\r\n}\r\n</script>\r\n</body>\r\n</html>\r\n");
+        std::fs::write(&p, &page).unwrap();
+        let v = lines(&p, 13, 14, "", 2).unwrap();
+        assert_eq!(v["total"], 527);
+        assert_eq!(v["text"], "   13| <h1>Рейму <b>сайт</b></h1>\n   14| </header>");
+        let v = lines(&p, 1, 10_000, "", 2).unwrap();
+        assert_eq!(v["to"], LINES_MAX as u64);
+        let v = lines(&p, 0, 0, "ITEM 250<", 1).unwrap();
+        assert_eq!(v["hits"], 1);
+        assert_eq!(v["text"], "  265| <p>item 249</p>\n  266| <p>item 250</p>\n  267| <p>item 251</p>");
+        let o = outline(&p).unwrap();
+        let t = o["text"].as_str().unwrap();
+        for want in ["    4| <style>", "    5|   body", "    6|   .card", "   12| <header id=\"top\">", "   13| h1 \"Рейму сайт\"", "   15| <section class=\"gallery\">", "  518|   function draw", "  521|   function load", "  523|   class Slider", "  525| </script>"] {
+            assert!(t.contains(want), "{want} in\n{t}");
+        }
+        assert!(!t.contains("item 3"));
+        // a part changed, with \n where the file has \r\n; the rest as it was
+        let r = edit(&p, "<header id=\"top\">\n<h1>", "<header id=\"top\">\n<h1 class=\"big\">", false).unwrap();
+        assert_eq!(r["line"], 12);
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.contains("<header id=\"top\">\r\n<h1 class=\"big\">Рейму"));
+        assert_eq!(now.len(), page.len() + 12);
+        assert!(edit(&p, "<p>item", "<p>x", false).unwrap_err().contains("500 times"));
+        assert!(edit(&p, "nothing like it", "x", false).unwrap_err().contains("not in"));
+        assert_eq!(edit(&p, "<p>item", "<p>x", true).unwrap()["changed"], 500);
+        // a minified line: cut around what was found
+        let m = dir.join("min.js");
+        std::fs::write(&m, format!("{}needle{}", "a".repeat(5000), "b".repeat(5000))).unwrap();
+        let v = lines(&m, 0, 0, "needle", 0).unwrap();
+        let t = v["text"].as_str().unwrap();
+        assert!(t.contains("needle") && t.contains("(the line has 10006 characters)") && t.len() < 600, "{t}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {

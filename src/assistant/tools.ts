@@ -9,6 +9,7 @@ import { TOOLS as MCP, type Ctx, type ImageResult, type Mode } from "../mcp/tool
 import { page, readText, type Facts } from "../browser/act";
 import { asstPrefs, sendsFreely, type ToolGroup } from "./prefs";
 import { COMPUTER } from "./computer";
+import { guardAfter, guardBefore } from "./guards";
 
 type Json = Record<string, unknown>;
 /** what a tool gets besides its arguments */
@@ -520,14 +521,20 @@ export async function runTool(name: string, rawArgs: string, ctx: ToolCtx, offer
         await new Promise((r) => setTimeout(r, 120));
       }
     }
+    const g = await guardBefore(name, a, !!tool.read).catch(() => null);
+    if (g) return { text: g.text, line: tt("as.line.guard", { what: tt(`as.guard.${g.why}`) }), ok: false };
     const out = await tool.run(a, ctx);
     if (out && typeof out === "object" && typeof (out as ImageResult).mcpImage === "string") {
       const r = out as ImageResult;
+      await guardAfter(name, a, true, r.text ?? "", true);
       return { text: r.text ?? "The picture is attached below.", line: line(out), ok: true, image: r.mcpImage };
     }
     const s = text(out);
+    await guardAfter(name, a, true, s, false);
     return { text: s.length > MAX_RESULT ? `${s.slice(0, MAX_RESULT)}\n[…cut]` : s, line: line(out), ok: true };
   } catch (e) {
-    return { text: e instanceof Error ? e.message : String(e), line: line(undefined), ok: false };
+    const msg = e instanceof Error ? e.message : String(e);
+    await guardAfter(name, a, false, msg, false).catch(() => {});
+    return { text: msg, line: line(undefined), ok: false };
   }
 }
