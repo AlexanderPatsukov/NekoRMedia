@@ -6,7 +6,7 @@ import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import type { ImageResult } from "../mcp/tools";
 import type { ATool, ToolCtx } from "./tools";
-import { asstPrefs } from "./prefs";
+import { asstPrefs, sendsFreely } from "./prefs";
 
 type Json = Record<string, unknown>;
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -74,7 +74,7 @@ const NO = "The person said no, so it was not done. Do not try another way to do
 async function allowed(ctx: ToolCtx, act: PcAct, what: string, where = "") {
   const v = await invoke<Verdict>("assistant_judge_pc", { act });
   if (v.verdict === "never") throw new Error(NEVER[v.why] ?? "The Assistant never does that.");
-  if (v.verdict === "ask" || (v.verdict === "careful" && ctx.mode !== "free")) {
+  if ((v.verdict === "ask" && !sendsFreely(v.why, ctx.mode)) || (v.verdict === "careful" && ctx.mode !== "free")) {
     // a command is shown whole: the person says yes to exactly what runs
     const w = v.why === "shell" ? what : cut(what, 120);
     if (!(await ctx.ask(tt(`as.q.${v.why}`, { what: w, site: where || act.program || "" })))) throw new Error(NO);

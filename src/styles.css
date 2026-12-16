@@ -3327,6 +3327,10 @@ span.brp-ext-ic { background: var(--line); }
 .as-radio span { display: flex; flex-direction: column; gap: 2px; }
 .as-radio b { font-weight: 600; color: var(--text); }
 .as-radio small { color: var(--text-3); font-size: 11.5px; }
+/* «Отправлять без вопроса»: under Free, which it belongs to; greyed in the other modes */
+.as-radio.as-sendfree { margin-left: 24px; }
+.as-radio.as-sendfree.off { opacity: 0.45; cursor: default; }
+.as-radio.as-sendfree.off:hover { background: none; }
 /* an engine's row: no choice to make, only room where a model's radio is */
 .as-radio .as-vo-dot { flex: none; width: 21px; }
 /* the voice's models */

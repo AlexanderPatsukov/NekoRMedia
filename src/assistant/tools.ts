@@ -7,7 +7,7 @@ import { t, type I18nKey } from "../i18n";
 import { mcpHost } from "../mcp/host";
 import { TOOLS as MCP, type Ctx, type ImageResult, type Mode } from "../mcp/tools";
 import { page, readText, type Facts } from "../browser/act";
-import { asstPrefs, type ToolGroup } from "./prefs";
+import { asstPrefs, sendsFreely, type ToolGroup } from "./prefs";
 import { COMPUTER } from "./computer";
 
 type Json = Record<string, unknown>;
@@ -212,7 +212,7 @@ async function allowed(ctx: ToolCtx, tab: { url: string; private: boolean }, kin
   const act = { kind, ...(f ?? {}), host, private: tab.private, ...extra, banks: asstPrefs().banks };
   const v = await invoke<Verdict>("assistant_judge", { act });
   if (v.verdict === "never") throw new Error(NEVER[v.why] ?? "The Assistant never does that.");
-  if (v.verdict === "ask" || (v.verdict === "careful" && ctx.mode !== "free")) {
+  if ((v.verdict === "ask" && !sendsFreely(v.why, ctx.mode)) || (v.verdict === "careful" && ctx.mode !== "free")) {
     const what = f?.label || extra.keys || "";
     if (!(await ctx.ask(tt(`as.q.${v.why}`, { what: what.slice(0, 80), site: host })))) throw new Error(NO);
   }
