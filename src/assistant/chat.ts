@@ -2,7 +2,7 @@
 // the model and its tools (the model calls tools until it answers in words, 60 steps at a go), and the person's say
 // over risky steps. The views only draw what is here and listen for changes.
 import { log } from "../applog";
-import { chat as llmChat, models, modelFor, splitThink, streamTurn } from "../browser/ai";
+import { chat as llmChat, models, modelFor, splitThink, streamTurn, type ToolCall } from "../browser/ai";
 import { getLang, t } from "../i18n";
 import { mcpHost } from "../mcp/host";
 import { INSTRUCTIONS } from "../mcp/tools";
@@ -10,7 +10,7 @@ import { dialog, h } from "../ui";
 import { asstPrefs, setAsstPrefs } from "./prefs";
 import { deleteChat, listChats, loadChat, newId, picUrl, saveChat, type Chat, type ChatInfo, type Entry } from "./store";
 import { hush, readAnswer } from "./speech";
-import { runTool, schemaOf, toolsFor, type ToolCtx } from "./tools";
+import { appName, BATCH, runTool, schemaOf, toolsFor, type ATool, type ToolCtx } from "./tools";
 import { newRequest } from "./computer";
 
 /** where the person asked from: the Assistant's tab, or the Browser beside a page (that page is in the picture) */
@@ -232,6 +232,7 @@ async function systemPrompt(c: Chat, origin: Origin, auto = false): Promise<ApiM
     "- After acting, say in a line what you did (which tabs you closed, what you opened).",
     '- Browser: for a site that is open already, browser_open with where "existing" (the default) goes there instead of opening the site again. To search a site, open its search address (YouTube: https://www.youtube.com/results?search_query=…). Closed tabs come back with Ctrl+Shift+T.',
     "- To work on a web page: page_read lists what can be pressed or filled, each with a ref; then page_click, page_type (enter true runs a site's search), page_select, page_key, page_scroll; read the page again to check what changed. To find something on a site that is open, type into its own search box. page_image shows you one picture of the page, page_screenshot what the tab shows.",
+    "- Several steps whose arguments you already know go in one answer: call the tools together, or batch them (PowerShell commands: shell_run commands). Read first when a step needs what a read gives back.",
     "- NekoRMedia itself (its Player, editor, converter, Browser tab…): first its own tools (music_ for the Player: music_control stage shows the playing track's video large; video_, docs_, convert_…). Its window's buttons are app_ui_list, then app_ui_click / app_ui_set / app_ui_type / app_ui_key with those #ids, and screenshot shows it. ui_tree / ui_click / ui_type / ui_key are for other programs' windows, with their own numbers: never give one list's numbers to the other's tools.",
     "- Programs: when the person names a program or a service (Telegram, Discord, Steam, Word, Spotify…), they mean the program on their computer: app_open brings its open window to the front or starts it. Open its site in the Browser only when app_open says there is no such program, or when they ask for the site.",
     "- On the computer: fs_list with no path gives the person's own folders (desktop, documents, downloads, screenshots…): use those paths, not guessed ones. To delete, fs_trash is the only way (the Recycle Bin). To work in a program: open it, find its window with windows_list, read it with ui_tree, then ui_click, ui_type and ui_key with the numbers; use screen_shot and the mouse tools only when ui_tree does not show what you need. Check the result after (ui_tree or screen_shot again).",
@@ -265,7 +266,7 @@ async function systemPrompt(c: Chat, origin: Origin, auto = false): Promise<ApiM
     } catch {}
   }
   if (c.summary) lines.push(`Earlier in this talk (a summary of the part no longer shown to you):\n${c.summary}`);
-  if (p.groups.app) lines.push(`About the app and its tools:\n${INSTRUCTIONS}`);
+  if (p.groups.app) lines.push(`About the app and its tools:\n${appName(INSTRUCTIONS)}`);
   return { role: "system", content: lines.join("\n") };
 }
 
@@ -366,6 +367,45 @@ async function retrying<T>(f: () => Promise<T>, signal: AbortSignal): Promise<T>
       });
     }
   }
+}
+
+/** batch: its steps run one by one, each checked, asking and shown as if it were called alone (their entries are only
+ *  for the person: the model gets them back together as the batch's answer) */
+async function runBatch(c: Chat, call: ToolCall, ctx: ToolCtx, offered: ATool[]) {
+  let steps: { tool?: unknown; args?: unknown }[] = [];
+  let keep = false;
+  try {
+    const a = JSON.parse(call.function.arguments || "{}") as { steps?: unknown; keep_going?: unknown };
+    steps = Array.isArray(a.steps) ? (a.steps as typeof steps) : [];
+    keep = a.keep_going === true;
+  } catch {
+    return { text: `The arguments are not JSON: ${call.function.arguments.slice(0, 200)}`, line: t("as.line.batch", { n: "0" }), ok: false };
+  }
+  if (!steps.length) return { text: "steps is empty: give a list of {tool, args}.", line: t("as.line.batch", { n: "0" }), ok: false };
+  if (steps.length > 20) return { text: "At most 20 steps in one batch.", line: t("as.line.batch", { n: String(steps.length) }), ok: false };
+  const said: string[] = [];
+  let done = 0;
+  let image: string | undefined;
+  for (const [i, s] of steps.entries()) {
+    if (ctx.signal?.aborted) throw new DOMException("stopped", "AbortError");
+    const name = String(s?.tool ?? "");
+    const args = typeof s?.args === "string" ? s.args : JSON.stringify(s?.args ?? {});
+    const sub: Entry & { role: "tool" } = { role: "tool", id: `${call.id}:${i + 1}`, name, args, result: "", line: "", ok: true, at: Date.now() };
+    push(c, sub);
+    const out = name === BATCH.name ? { text: "A batch cannot hold a batch.", line: name, ok: false } : await runTool(name, args, ctx, offered);
+    Object.assign(sub, { result: out.text, line: out.line, ok: out.ok, image: "image" in out ? out.image : undefined });
+    touch(sub);
+    log(out.ok ? "info" : "warn", "assistant", `batch ${i + 1}/${steps.length} ${name}: ${out.line}${out.ok ? "" : ` (${out.text.slice(0, 200)})`}`);
+    if ("image" in out && out.image) image = out.image;
+    said.push(`${i + 1}. ${name}${out.ok ? "" : " (FAILED)"}: ${out.text.length > 6000 ? `${out.text.slice(0, 6000)}\n[…cut]` : out.text}`);
+    if (out.ok) done++;
+    // a "no" from the person always ends it: the rest is not tried around them
+    else if (!keep || /person said no/i.test(out.text)) {
+      if (i + 1 < steps.length) said.push(`Steps ${i + 2} to ${steps.length} were not run.`);
+      break;
+    }
+  }
+  return { text: said.join("\n\n").slice(0, 24_000), line: t("as.line.batchDone", { n: String(done), of: String(steps.length) }), ok: done === steps.length, image };
 }
 
 // ------------------------------------------------------------------ one request
@@ -566,7 +606,7 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
         if (ac.signal.aborted) throw new DOMException("stopped", "AbortError");
         const r: Entry & { role: "tool" } = { role: "tool", id: call.id, name: call.function.name, args: call.function.arguments, result: "", line: "", ok: true, at: Date.now() };
         push(c, r);
-        const out = await runTool(call.function.name, call.function.arguments, ctx, offered);
+        const out = call.function.name === BATCH.name && offered.includes(BATCH) ? await runBatch(c, call, ctx, offered) : await runTool(call.function.name, call.function.arguments, ctx, offered);
         Object.assign(r, { result: out.text, line: out.line, ok: out.ok, image: out.image });
         touch(r);
         log(out.ok ? "info" : "warn", "assistant", `${call.function.name}: ${out.line}${out.ok ? "" : ` (${out.text.slice(0, 200)})`}`);

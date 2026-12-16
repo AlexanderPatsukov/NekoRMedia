@@ -433,7 +433,7 @@ const OWN = new Set([...BROWSER, ...PAGE, ...COMPUTER].map((x) => x.name));
  *  program's window through Windows with numbers of their own (one list's numbers given to the other's tool fail,
  *  or press in another program) */
 const APP_UI = /\bui_(list|read|click|set|type|key|drag)\b/g;
-const appName = (n: string) => n.replace(APP_UI, "app_ui_$1");
+export const appName = (n: string) => n.replace(APP_UI, "app_ui_$1");
 const fromMcp: ATool[] = MCP.filter((x) => /^ui_/.test(x.name) || !OWN.has(x.name)).map((x) => ({
   name: appName(x.name),
   description: x.name === "screenshot" || /^ui_/.test(x.name) ? `NekoRMedia's own window only. ${appName(x.description)}` : appName(x.description),
@@ -454,13 +454,33 @@ const fromMcp: ATool[] = MCP.filter((x) => /^ui_/.test(x.name) || !OWN.has(x.nam
   },
 }));
 
-export const ALL: ATool[] = [...fromMcp, ...BROWSER, ...PAGE, ...COMPUTER];
+/** Several steps in one: the talk runs them itself (chat.ts), each checked and shown as if called alone. */
+export const BATCH: ATool = {
+  name: "batch",
+  group: "app",
+  description:
+    "Runs several tool calls one after another in one step, when you already know every step's arguments: open a folder, list it and copy two files; type in a box, then press Enter; switch the Player to a playlist, then play. steps is a list of {tool, args}. Each step is checked and asks the person just as it would alone. It stops at the first step that fails (keep_going true: goes on with the rest) and answers every step's result, numbered. Not for a step that needs what an earlier one gives back (element numbers from ui_tree or page_read): read first, then batch what you do with them.",
+  parameters: obj(
+    {
+      steps: { type: "array", items: { type: "object", properties: { tool: str("a tool's name"), args: { type: "object", description: "its arguments" } }, required: ["tool"] }, description: "the calls, in order (at most 20)" },
+      keep_going: bool("go on after a step fails"),
+    },
+    ["steps"],
+  ),
+  read: true,
+  run() {
+    throw new Error("batch is run by the talk");
+  },
+  line: (a) => tt("as.line.batch", { n: String(Array.isArray(a.steps) ? a.steps.length : 0) }),
+};
+
+export const ALL: ATool[] = [...fromMcp, ...BROWSER, ...PAGE, ...COMPUTER, BATCH];
 
 /** the tools the model is offered: the groups switched on, and in Look-only mode only the ones that change nothing */
 export function toolsFor(mode: Mode, groups: Record<ToolGroup, boolean>): ATool[] {
   // PowerShell only when the person switched it on
   const shell = asstPrefs().shell;
-  return ALL.filter((x) => groups[x.group] !== false && (mode !== "read" || x.read) && (x.name !== "shell_run" || shell));
+  return ALL.filter((x) => (x === BATCH || groups[x.group] !== false) && (mode !== "read" || x.read) && (x.name !== "shell_run" || shell));
 }
 /** the OpenAI form of the list */
 export const schemaOf = (list: ATool[]) => list.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.parameters } }));
@@ -476,6 +496,10 @@ export async function runTool(name: string, rawArgs: string, ctx: ToolCtx, offer
   try {
     a = rawArgs?.trim() ? (JSON.parse(rawArgs) as Json) : {};
   } catch {
+    // a long call that stops half way: the model's answer hit its length limit (a whole web page in one fs_write)
+    const t = rawArgs?.trim() ?? "";
+    if (t.length > 4000 && !t.endsWith("}"))
+      return { text: `Not done: your call was cut off. Your answer hit the model's length limit after ${t.length} characters, so its arguments end half way. Sending it again whole is cut off the same way. Write long text in parts instead: fs_write with the first part (under 12000 characters), then fs_write with append true for each next part, in separate calls.`, line: tt("as.line.cutOff", { what: name }), ok: false };
     return { text: `The arguments are not JSON: ${rawArgs.slice(0, 200)}`, line: name, ok: false };
   }
   if (!tool) return { text: `There is no tool ${name}.`, line: name, ok: false };

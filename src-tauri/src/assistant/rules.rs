@@ -257,8 +257,9 @@ pub fn judge_pc(a: &PcAct) -> Verdict {
         if k == "fs_trash" {
             return Verdict::Careful("trash");
         }
+        // over a file that is there: asked in Ask mode (Free writes, as the app's own tools do; the old file is gone)
         if a.exists && k != "fs_mkdir" {
-            return Verdict::Ask("overwrite");
+            return Verdict::Careful("overwrite");
         }
         return Verdict::Ok;
     }
@@ -490,7 +491,7 @@ mod tests {
         a.path = "F:\\test\\a.txt".into();
         assert_eq!(judge_pc(&a), Verdict::Ok);
         a.exists = true;
-        assert_eq!(judge_pc(&a), Verdict::Ask("overwrite"));
+        assert_eq!(judge_pc(&a), Verdict::Careful("overwrite"));
         let mut a = pc("fs_trash");
         a.path = "F:\\test\\Отчёт".into();
         assert_eq!(judge_pc(&a), Verdict::Careful("trash"));
