@@ -526,6 +526,9 @@ pub fn browser_adblock_site(app: AppHandle, site: String, allow: bool) -> AdStat
         });
         save(&app);
         send_state(&app);
+        // the pages' own scripts (YouTube's) follow the exception
+        #[cfg(windows)]
+        cmd::refilter(&app);
     }
     snapshot(&app)
 }
