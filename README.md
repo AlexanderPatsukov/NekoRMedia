@@ -31,6 +31,7 @@ A fast desktop video editor for YouTube: Rust core (Tauri 2) with a Premiere-sty
 - [Rust](https://rustup.rs) with the MSVC toolchain (`rust-toolchain.toml` pins 1.95) and Visual Studio Build Tools (C++)
 - Node.js 20+
 - `ffmpeg` and `ffprobe` on `PATH`, or next to the executable, or in the folder named by `NEKOVIDEO_FFMPEG_DIR`
+- For the Assistant's voice input (the `whisper` feature, on by default): [CMake](https://cmake.org) and [LLVM](https://llvm.org) (libclang, for whisper.cpp's bindings) on `PATH`, or `LIBCLANG_PATH` set to LLVM's `bin`. On the graphics card: `--features whisper-vulkan` and the [Vulkan SDK](https://vulkan.lunarg.com) (`VULKAN_SDK`). Without them, build without the voice: `npx tauri build -- --no-default-features` (the app then says the voice is not in this build)
 
 ## Run
 
@@ -95,6 +96,8 @@ What matters before the app is **distributed** (an installer given or sold to ot
 | [@pixiv/three-vrm](https://github.com/pixiv/three-vrm) 3.5.5 (VRM avatars) | MIT | Bundled JavaScript | Keep its licence text |
 | lucide (icons) | ISC | Bundled JavaScript | Keep its licence text |
 | [cpal](https://github.com/RustAudio/cpal) (microphone and system sound for recording) | Apache-2.0 | Compiled into the app | Keep its licence and notices |
+| [whisper.cpp](https://github.com/ggml-org/whisper.cpp) through [whisper-rs](https://codeberg.org/tazz4843/whisper-rs) (the Assistant's voice input) | MIT (whisper-rs: Unlicense) | Compiled into the app | Keep its licence text |
+| Whisper models (GGML files from Hugging Face `ggerganov/whisper.cpp`, OpenAI's weights) | MIT | Downloaded by the user from the Assistant's settings into `assistant\models\` beside the app; not shipped | Nothing while they are not shipped |
 | [windows-sys](https://github.com/microsoft/windows-rs) (DPAPI for stream keys) | MIT or Apache-2.0 | Compiled into the app | Keep its licence text |
 | Inter (`@fontsource-variable/inter`) | OFL-1.1 | Bundled font | Keep its licence text; the font may not be sold on its own |
 | Dela Gothic One (`@fontsource/dela-gothic-one`, the Player's Anime look; its vertical text uses a small subset of it, `src/music/art/tategaki.woff`) | OFL-1.1 | Bundled font | Keep its licence text; the font may not be sold on its own |

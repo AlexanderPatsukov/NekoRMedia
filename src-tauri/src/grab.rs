@@ -48,7 +48,7 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-fn quiet(cmd: &mut Command) {
+pub(crate) fn quiet(cmd: &mut Command) {
     #[cfg(windows)]
     cmd.creation_flags(NO_WINDOW);
     cmd.stdin(Stdio::null());
@@ -301,7 +301,7 @@ fn pump(mut r: impl Read + Send + 'static, mut f: impl FnMut(String) + Send + 's
 }
 
 /// Stops a process and its children by process id.
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
         let mut c = Command::new("taskkill");

@@ -1,8 +1,8 @@
 // The Assistant's widget, from the main window's side: its own small window (no frame, always on top, see-through
 // around a round face) that shows what the Assistant is doing and takes requests while another program is in front.
 // The talk itself stays here (chat.ts): the widget is sent the state and sends back what was typed or pressed.
-// Two system-wide keys: one opens or hides it, the other is held to talk (until there is a voice, it opens the widget
-// with the box ready to type in). The page itself is src/assistant-widget/main.ts (assistant-widget.html).
+// Two system-wide keys: one opens or hides it, the other talks (voice.ts: held while speaking, or pressed once; with
+// no voice it opens the widget with the box ready to type in). The page itself is src/assistant-widget/main.ts.
 import { register as registerShortcut, unregister as unregisterShortcut } from "@tauri-apps/plugin-global-shortcut";
 import { log } from "../applog";
 import { isTauri } from "../backend";
@@ -11,6 +11,7 @@ import { t, type I18nKey } from "../i18n";
 import { toast } from "../ui";
 import { addViewer, asst, asstReady, newChat, onAsst, send, stop } from "./chat";
 import { asstPrefs } from "./prefs";
+import { applyWake, endTalk, onVoice, startTalk, talking, voiceNow } from "./voice";
 import type { Entry } from "./store";
 import { ASW_CMD, ASW_DO, ASW_FACE, ASW_LABEL, ASW_STATE, loadAswPos, type AswAct, type AswCmd, type AswDo, type AswMsg, type AswPhase, type AswState } from "./wproto";
 
@@ -85,6 +86,7 @@ function stateNow(): AswState {
     busy,
     title: c?.title ?? "",
     keys: { toggle: p.hotkey ? comboLabel(p.hotkey) : "", talk: p.talkKey ? comboLabel(p.talkKey) : "" },
+    voice: voiceNow(),
   };
 }
 
@@ -129,6 +131,11 @@ async function onCmd(c: AswCmd) {
       break;
     case "stop":
       stop();
+      break;
+    case "mic":
+      // the widget's microphone (and Enter while listening): starts a talk until a pause, or ends the one going
+      if (talking()) endTalk(true);
+      else void startTalk("pause");
       break;
     case "answer":
       asst.asking()?.answer(c.yes);
@@ -277,9 +284,10 @@ export async function applyAssistantKeys(report = false): Promise<void> {
     if (k === "talk" && combo === keysSet.toggle) continue;
     try {
       await registerShortcut(combo, (e) => {
-        if (e.state !== "Pressed") return;
-        if (k === "toggle") void toggleWidget();
-        else void openAssistantWidget({ do: "type" });
+        if (k === "toggle") {
+          if (e.state === "Pressed") void toggleWidget();
+        } else if (e.state === "Pressed") void talkDown();
+        else talkUp();
       });
       keysSet[k] = combo;
     } catch (e) {
@@ -288,6 +296,25 @@ export async function applyAssistantKeys(report = false): Promise<void> {
     }
   }
   push();
+}
+
+/** The talk key pressed: a talk starts (pressed again in "press and speak", it ends); with no voice the widget
+ *  opens ready to type. A held key may repeat: a press soon after the last one while it is down does not count
+ *  (and a release that never came does not lock the key). */
+let keyDown = false;
+let lastDown = 0;
+async function talkDown() {
+  const repeat = keyDown && performance.now() - lastDown < 600;
+  lastDown = performance.now();
+  if (repeat) return;
+  keyDown = true;
+  const mode = asstPrefs().voiceMode;
+  if (mode === "pause" && talking()) return endTalk(true);
+  if (!(await startTalk(mode))) void openAssistantWidget({ do: "type" });
+}
+function talkUp() {
+  keyDown = false;
+  if (asstPrefs().voiceMode === "hold") endTalk(true);
 }
 
 /** The open-or-hide key: opens the widget unfolded; folds it when it is unfolded. */
@@ -317,6 +344,14 @@ export async function startAssistantWidget(): Promise<void> {
   });
   // a question goes into the widget while it is open (it unfolds for it), not into a dialog of the main window
   addViewer(() => isOpen);
+  // the voice: its wave and words in the widget (which appears for them), words to finish in the box
+  onVoice((e, text) => {
+    if (e === "fill" && text) return void openAssistantWidget({ do: "fill", text });
+    const v = voiceNow();
+    if (v.state !== "off" && !isOpen) void openAssistantWidget();
+    push(v.state === "think");
+  });
   await applyAssistantKeys(false);
   if (asstPrefs().widget) await openAssistantWidget();
+  await applyWake();
 }
