@@ -761,17 +761,24 @@ export const TOOLS: Tool[] = [
   {
     name: "music_control",
     title: "Player controls",
-    description: "Works what plays (a track, or the web video on screen): toggle, play, pause, next, prev, seek (value: seconds), volume (value: 0 to 100), mute (on: true or false), shuffle (on), repeat (value: 0 off, 1 all, 2 one), speed (value: 0.5 to 2). widget opens or closes the desktop widget (a small always-on-top window with the controls; on: true or false), mini the small player over every tab. Gives the Player's state after.",
+    description: "Works what plays (a track, or the web video on screen): toggle, play, pause, next, prev, seek (value: seconds), volume (value: 0 to 100), mute (on: true or false), shuffle (on), repeat (value: 0 off, 1 all, 2 one), speed (value: 0.5 to 2). widget opens or closes the desktop widget (a small always-on-top window with the controls; on: true or false), mini the small player over every tab. stage opens (on true) or closes the large view of what plays in the Player: its video, or its cover when it has none; full puts that view over the whole Player. Gives the Player's state after (video: whether the track has a picture to show).",
     inputSchema: obj(
       {
-        action: str("what to do", { enum: ["toggle", "play", "pause", "next", "prev", "seek", "volume", "mute", "shuffle", "repeat", "speed", "widget", "mini"] }),
+        action: str("what to do", { enum: ["toggle", "play", "pause", "next", "prev", "seek", "volume", "mute", "shuffle", "repeat", "speed", "widget", "mini", "stage", "full"] }),
         value: num("for seek, volume, repeat, speed"),
-        on: bool("for mute, shuffle, widget, mini (left out: switch it)"),
+        on: bool("for mute, shuffle, widget, mini, stage, full (left out: switch it)"),
       },
       ["action"],
     ),
     async run(a) {
-      return (await music()).control({ action: need(optStr(a, "action"), "action"), value: optNum(a, "value"), on: typeof a.on === "boolean" ? a.on : undefined });
+      const action = need(optStr(a, "action"), "action");
+      const m = await music();
+      // the large view is for the person to see: the Player comes to the front with it
+      if ((action === "stage" || action === "full") && a.on !== false) {
+        mcpHost().show("music");
+        await sleep(150);
+      }
+      return m.control({ action, value: optNum(a, "value"), on: typeof a.on === "boolean" ? a.on : undefined });
     },
   },
   {

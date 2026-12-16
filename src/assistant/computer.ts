@@ -90,6 +90,10 @@ async function noteOf(text: string) {
 }
 /** the window read last with ui_tree: keys with no element go there */
 let lastWindow: Facts = {};
+/** A new request: the window read for an earlier one is not where its keys go (they went to an old chat) */
+export function newRequest() {
+  lastWindow = {};
+}
 
 const winArg = { window: int("a window's id from windows_list") };
 const pathArg = (what: string) => str(`${what}: a full path (C:\\…, F:\\…), %USERPROFILE%\\… or ~\\…; a path with no disk is in the person's home folder`);
@@ -229,6 +233,7 @@ export const COMPUTER: ATool[] = [
       "Opens one of the person's programs by its name (\"Telegram\", \"Discord\", \"Steam\", \"Word\", \"Блокнот\"): brings its window to the front when it is open, else starts it from the Start menu (a program waiting in the tray shows its window). Use this, not a site, when the person names a program or a service they have a program for.",
     parameters: obj({ name: str("the program's name as the Start menu shows it, in its own language (Telegram, not «телега»)") }, ["name"]),
     async run(a) {
+      lastWindow = {};
       return invoke("assistant_app_open", { name: need(a, "name") });
     },
     line: (a, out) => {
@@ -261,7 +266,10 @@ export const COMPUTER: ATool[] = [
     description: "Brings a window to the front (and back from minimized).",
     parameters: obj(winArg, ["window"]),
     async run(a) {
-      return invoke("assistant_window", { id: needNum(a, "window"), action: "focus" });
+      const id = needNum(a, "window");
+      // keys without an element go to the window read last: not to it once another is brought up
+      if ((lastWindow as { id?: number }).id !== id) lastWindow = {};
+      return invoke("assistant_window", { id, action: "focus" });
     },
     line: (_a, out) => tt("as.line.winFocus", { what: cut((out as { title?: string })?.title ?? "") }),
   },
@@ -370,7 +378,7 @@ export const COMPUTER: ATool[] = [
       const keys = need(a, "keys");
       const id = optNum(a, "ref");
       const f = id !== undefined ? await invoke<Facts>("assistant_ui_facts", { id }) : lastWindow;
-      if (id === undefined && !f.program) throw new Error("read a window with ui_tree first, or give ref");
+      if (id === undefined && !f.program) throw new Error("no window read for this request: read the window you mean with ui_tree first (for NekoRMedia's own window: app_ui_key), or give ref");
       await allowed(ctx, { kind: "ui_key", ...f, keys }, keys, f.program);
       await invoke("assistant_ui_act", { id, action: "key", keys });
       return { pressed: keys, program: f.program };

@@ -11,6 +11,7 @@ import { asstPrefs, setAsstPrefs } from "./prefs";
 import { deleteChat, listChats, loadChat, newId, picUrl, saveChat, type Chat, type ChatInfo, type Entry } from "./store";
 import { hush, readAnswer } from "./speech";
 import { runTool, schemaOf, toolsFor, type ToolCtx } from "./tools";
+import { newRequest } from "./computer";
 
 /** where the person asked from: the Assistant's tab, or the Browser beside a page (that page is in the picture) */
 export type Origin = { from: "app" } | { from: "browser"; tab: { id: number; url: string; title: string; private: boolean } | null };
@@ -231,6 +232,7 @@ async function systemPrompt(c: Chat, origin: Origin, auto = false): Promise<ApiM
     "- After acting, say in a line what you did (which tabs you closed, what you opened).",
     '- Browser: for a site that is open already, browser_open with where "existing" (the default) goes there instead of opening the site again. To search a site, open its search address (YouTube: https://www.youtube.com/results?search_query=…). Closed tabs come back with Ctrl+Shift+T.',
     "- To work on a web page: page_read lists what can be pressed or filled, each with a ref; then page_click, page_type (enter true runs a site's search), page_select, page_key, page_scroll; read the page again to check what changed. To find something on a site that is open, type into its own search box. page_image shows you one picture of the page, page_screenshot what the tab shows.",
+    "- NekoRMedia itself (its Player, editor, converter, Browser tab…): first its own tools (music_ for the Player: music_control stage shows the playing track's video large; video_, docs_, convert_…). Its window's buttons are app_ui_list, then app_ui_click / app_ui_set / app_ui_type / app_ui_key with those #ids, and screenshot shows it. ui_tree / ui_click / ui_type / ui_key are for other programs' windows, with their own numbers: never give one list's numbers to the other's tools.",
     "- Programs: when the person names a program or a service (Telegram, Discord, Steam, Word, Spotify…), they mean the program on their computer: app_open brings its open window to the front or starts it. Open its site in the Browser only when app_open says there is no such program, or when they ask for the site.",
     "- On the computer: fs_list with no path gives the person's own folders (desktop, documents, downloads, screenshots…): use those paths, not guessed ones. To delete, fs_trash is the only way (the Recycle Bin). To work in a program: open it, find its window with windows_list, read it with ui_tree, then ui_click, ui_type and ui_key with the numbers; use screen_shot and the mouse tools only when ui_tree does not show what you need. Check the result after (ui_tree or screen_shot again).",
     "- In a program's window: its title often says what is open in it (the chat, the document): look before you search for it. A window with long lists (a messenger's chats and messages) is long to read whole: ui_tree with find gets only the elements you look for (the search box, a name). After the window changes, the numbers are old: read it again. To attach a file or a picture (to a chat, a mail): clipboard_set with files, ui_click the message box, ui_key Ctrl+V; a picture of the screen or a window is made with screen_shot save.",
@@ -495,6 +497,7 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
     await squeeze(c, ac.signal);
     // /auto: pushes to go on given in a row (the model stopped without saying it is done)
     let nudges = 0;
+    newRequest();
     for (let step = 0; step < (auto ? AUTO_STEPS : MAX_STEPS); step++) {
       if (auto) await squeezeRun(c, ac.signal);
       const sys = await systemPrompt(c, origin, auto);

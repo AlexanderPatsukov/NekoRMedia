@@ -429,9 +429,14 @@ const PAGE: ATool[] = [
 // ------------------------------------------------------------------ the app (MCP's list)
 /** MCP tools the Assistant has its own, richer ones for */
 const OWN = new Set([...BROWSER, ...PAGE, ...COMPUTER].map((x) => x.name));
-const fromMcp: ATool[] = MCP.filter((x) => !OWN.has(x.name)).map((x) => ({
-  name: x.name,
-  description: x.description,
+/** MCP's tools for the app's own window: here they are app_ui_…, apart from ui_tree / ui_click…, which work any
+ *  program's window through Windows with numbers of their own (one list's numbers given to the other's tool fail,
+ *  or press in another program) */
+const APP_UI = /\bui_(list|read|click|set|type|key|drag)\b/g;
+const appName = (n: string) => n.replace(APP_UI, "app_ui_$1");
+const fromMcp: ATool[] = MCP.filter((x) => /^ui_/.test(x.name) || !OWN.has(x.name)).map((x) => ({
+  name: appName(x.name),
+  description: x.name === "screenshot" || /^ui_/.test(x.name) ? `NekoRMedia's own window only. ${appName(x.description)}` : appName(x.description),
   parameters: x.inputSchema,
   read: x.read,
   destructive: x.destructive,
