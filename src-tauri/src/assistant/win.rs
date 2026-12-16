@@ -547,7 +547,7 @@ pub async fn assistant_notify(app: tauri::AppHandle, title: String, text: String
 }
 
 #[cfg(not(windows))]
-mod imp {
+pub(super) mod imp {
     use super::Result;
     use serde_json::Value;
     const NO: &str = "this works on Windows only";
@@ -612,11 +612,17 @@ mod imp {
     pub fn notify(_: isize, _: &str, _: &str) -> Result<()> {
         Err(NO.into())
     }
+    pub fn snapshot() -> (Vec<(i64, String, String, bool)>, i64) {
+        (Vec::new(), 0)
+    }
+    pub fn ui_has(_: i64, _: &str) -> Result<Vec<String>> {
+        Err(NO.into())
+    }
 }
 
 #[cfg(windows)]
 #[path = "win_imp.rs"]
-mod imp;
+pub(super) mod imp;
 
 #[cfg(test)]
 mod tests {
