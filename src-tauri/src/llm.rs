@@ -1,0 +1,479 @@
+//! A language model the person runs (or pays for) behind an OpenAI-style API: the browser's translator and helper
+//! talk to it through here. The app page cannot call it itself (a local server sends no CORS headers), so every call
+//! goes out with the curl.exe that ships with Windows 10+ (no TLS stack compiled in), the request body on its stdin
+//! (a page picture is megabytes; a command line is not).
+//!
+//! Also the Microsoft Translator API with the person's own key, for translating pages without a model.
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use tauri::{AppHandle, Emitter};
+
+type Result<T, E = String> = std::result::Result<T, E>;
+
+/// The calls running now, by the page's id for them, so a call can be stopped.
+fn running() -> &'static Mutex<HashMap<u32, Child>> {
+    static R: OnceLock<Mutex<HashMap<u32, Child>>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// `base` with no slash at the end, and only http or https (the address comes from the settings page).
+fn base_of(base: &str) -> Result<String> {
+    let b = base.trim().trim_end_matches('/');
+    let low = b.to_ascii_lowercase();
+    if !(low.starts_with("http://") || low.starts_with("https://")) {
+        return Err("the model's address must start with http:// or https://".into());
+    }
+    Ok(b.to_string())
+}
+
+/// curl for one call: no window, quiet but with errors, the headers from a file (a key never shows on a command line).
+fn curl(url: &str, headers: &[(String, String)], max_secs: u32) -> Result<(Command, Option<tempfile_path::TempPath>)> {
+    let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c.args(["-sS", "-N", "--no-buffer", "--max-time", &max_secs.to_string()]);
+    let mut file = None;
+    if !headers.is_empty() {
+        let text: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        let p = tempfile_path::TempPath::write(&text).map_err(|e| e.to_string())?;
+        c.arg("-H").arg(format!("@{}", p.path().display()));
+        file = Some(p);
+    }
+    c.arg("--url").arg(url);
+    Ok((c, file))
+}
+
+/// A file in the temp folder that is removed when dropped (the headers for one call).
+mod tempfile_path {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    pub struct TempPath(PathBuf);
+    impl TempPath {
+        pub fn write(text: &str) -> std::io::Result<Self> {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let p = std::env::temp_dir().join(format!("nekor-h-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            std::fs::write(&p, text)?;
+            Ok(Self(p))
+        }
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+fn auth(key: &str) -> Vec<(String, String)> {
+    let mut h = vec![("Content-Type".to_string(), "application/json".to_string())];
+    if !key.trim().is_empty() {
+        h.push(("Authorization".into(), format!("Bearer {}", key.trim())));
+    }
+    h
+}
+
+/// Runs a call to its end: the body on stdin, the answer's bytes back. `rid` lets the page stop it.
+fn run(rid: u32, mut cmd: Command, body: &[u8]) -> Result<Vec<u8>> {
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("curl: {e}"))?;
+    let mut stdin = child.stdin.take();
+    let mut out = child.stdout.take().ok_or("no output")?;
+    let mut errp = child.stderr.take();
+    running().lock().unwrap_or_else(|e| e.into_inner()).insert(rid, child);
+    let body = body.to_vec();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut s) = stdin.take() {
+            let _ = s.write_all(&body);
+        }
+    });
+    let mut bytes = Vec::new();
+    let _ = out.read_to_end(&mut bytes);
+    let _ = writer.join();
+    let mut err = String::new();
+    if let Some(e) = errp.as_mut() {
+        let _ = e.read_to_string(&mut err);
+    }
+    let child = running().lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
+    let ok = match child {
+        Some(mut c) => c.wait().map(|s| s.success()).unwrap_or(false),
+        None => return Err("cancelled".into()),
+    };
+    if !ok && bytes.is_empty() {
+        return Err(if err.trim().is_empty() { "the model did not answer".into() } else { err.trim().to_string() });
+    }
+    Ok(bytes)
+}
+
+/// The error a server put in its answer (`{"error": …}`), if any.
+fn api_error(v: &Value) -> Option<String> {
+    let e = v.get("error")?;
+    Some(e.get("message").and_then(|m| m.as_str()).map(str::to_string).unwrap_or_else(|| e.to_string()))
+}
+
+/// What a chat answer says: the text without a thinking part a model may put in front of it.
+pub fn answer_text(v: &Value) -> Option<String> {
+    let c = v.pointer("/choices/0/message/content")?;
+    let s = match c {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(""),
+        _ => return None,
+    };
+    Some(strip_think(&s))
+}
+
+/// `<think>…</think>` before the answer (models that write their reasoning into the text) is dropped.
+pub fn strip_think(s: &str) -> String {
+    match (s.find("<think>"), s.find("</think>")) {
+        (Some(a), Some(b)) if a < b => format!("{}{}", &s[..a], &s[b + 8..]).trim().to_string(),
+        (None, Some(b)) => s[b + 8..].trim().to_string(),
+        _ => s.trim().to_string(),
+    }
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    /// the server says it reads pictures (llama.cpp-style servers do; others say nothing: then it may)
+    pub vision: Option<bool>,
+}
+
+/// The models a server lists (`/models`).
+pub fn models_of(v: &Value) -> Vec<ModelInfo> {
+    let list = v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+    list.iter()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?.to_string();
+            let vision = m
+                .pointer("/architecture/input_modalities")
+                .and_then(|a| a.as_array())
+                .map(|a| a.iter().any(|x| x.as_str() == Some("image")));
+            Some(ModelInfo { id, vision })
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn llm_models(base: String, key: String) -> Result<Vec<ModelInfo>> {
+    let base = base_of(&base)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (mut c, _h) = curl(&format!("{base}/models"), &auth(&key), 15)?;
+        c.stdin(Stdio::null());
+        let o = c.output().map_err(|e| format!("curl: {e}"))?;
+        if !o.status.success() {
+            return Err(format!("the model server did not answer at {base} ({})", String::from_utf8_lossy(&o.stderr).trim()));
+        }
+        let v: Value = serde_json::from_slice(&o.stdout).map_err(|_| "the server's answer is not a model list".to_string())?;
+        if let Some(e) = api_error(&v) {
+            return Err(e);
+        }
+        Ok(models_of(&v))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// One chat call to its end: the answer as `{content, tool_calls}` (the text without its thinking part; the tools the
+/// model asks for, if any). `body` is the OpenAI request (model, messages, tools, …).
+#[tauri::command]
+pub async fn llm_chat(rid: u32, base: String, key: String, mut body: Value) -> Result<Value> {
+    let base = base_of(&base)?;
+    body["stream"] = json!(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (c, _h) = curl(&format!("{base}/chat/completions"), &auth(&key), 600)?;
+        let c = with_body(c);
+        let bytes = run(rid, c, body.to_string().as_bytes())?;
+        let v: Value = serde_json::from_slice(&bytes).map_err(|_| format!("the model's answer is not JSON: {}", String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>()))?;
+        if let Some(e) = api_error(&v) {
+            return Err(e);
+        }
+        let calls = v.pointer("/choices/0/message/tool_calls").cloned().unwrap_or(Value::Null);
+        let text = answer_text(&v).unwrap_or_default();
+        if text.is_empty() && !calls.is_array() {
+            return Err("the model's answer has no text".into());
+        }
+        Ok(json!({ "content": text, "tool_calls": calls }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn with_body(mut c: Command) -> Command {
+    c.args(["-X", "POST", "--data-binary", "@-"]);
+    c
+}
+
+/// One piece of a streamed answer (`data: {…}` lines): new text and new reasoning.
+#[derive(Debug, Default, PartialEq)]
+pub struct Piece {
+    pub text: String,
+    pub think: String,
+    pub error: Option<String>,
+    pub done: bool,
+}
+
+pub fn piece_of(line: &str) -> Option<Piece> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with(':') {
+        return None;
+    }
+    let Some(data) = line.strip_prefix("data:") else {
+        // not a stream at all: a server's error body
+        let v: Value = serde_json::from_str(line).ok()?;
+        return Some(Piece { error: Some(api_error(&v).unwrap_or_else(|| line.chars().take(300).collect())), ..Default::default() });
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return Some(Piece { done: true, ..Default::default() });
+    }
+    let v: Value = serde_json::from_str(data).ok()?;
+    if let Some(e) = api_error(&v) {
+        return Some(Piece { error: Some(e), ..Default::default() });
+    }
+    let d = v.pointer("/choices/0/delta")?;
+    let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let think = if d.get("reasoning_content").is_some() { s("reasoning_content") } else { s("reasoning") };
+    Some(Piece { text: s("content"), think, ..Default::default() })
+}
+
+/// A chat call whose answer comes in pieces: `llm://delta` {id, text, think} as it is written, then `llm://done`
+/// {id, error}. Answers at once; `llm_cancel` stops it.
+#[tauri::command]
+pub async fn llm_stream(app: AppHandle, rid: u32, base: String, key: String, mut body: Value) -> Result<()> {
+    let base = base_of(&base)?;
+    body["stream"] = json!(true);
+    let (c, h) = curl(&format!("{base}/chat/completions"), &auth(&key), 1800)?;
+    let mut c = with_body(c);
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| format!("curl: {e}"))?;
+    let stdin = child.stdin.take();
+    let out = child.stdout.take().ok_or("no output")?;
+    let mut errp = child.stderr.take();
+    running().lock().unwrap_or_else(|e| e.into_inner()).insert(rid, child);
+    let bytes = body.to_string().into_bytes();
+    std::thread::spawn(move || {
+        if let Some(mut s) = stdin {
+            let _ = s.write_all(&bytes);
+        }
+    });
+    std::thread::spawn(move || {
+        let _keep = h;
+        let mut error: Option<String> = None;
+        for line in BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            let Some(p) = piece_of(&line) else { continue };
+            if let Some(e) = p.error {
+                error = Some(e);
+                continue;
+            }
+            if p.done {
+                break;
+            }
+            if !p.text.is_empty() || !p.think.is_empty() {
+                let _ = app.emit("llm://delta", json!({ "id": rid, "text": p.text, "think": p.think }));
+            }
+        }
+        let child = running().lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
+        let cancelled = child.is_none();
+        if let Some(mut c) = child {
+            let ok = c.wait().map(|s| s.success()).unwrap_or(false);
+            if !ok && error.is_none() {
+                let mut e = String::new();
+                if let Some(p) = errp.as_mut() {
+                    let _ = p.read_to_string(&mut e);
+                }
+                error = Some(if e.trim().is_empty() { "the model did not answer".into() } else { e.trim().to_string() });
+            }
+        }
+        let _ = app.emit("llm://done", json!({ "id": rid, "error": error, "cancelled": cancelled }));
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn llm_cancel(rid: u32) {
+    if let Some(mut c) = running().lock().unwrap_or_else(|e| e.into_inner()).remove(&rid) {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Stops every call (the app is closing).
+pub fn cancel_all() {
+    for (_, mut c) in running().lock().unwrap_or_else(|e| e.into_inner()).drain() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+// ------------------------------------------------------------ Microsoft Translator (the person's own key)
+
+/// Translates texts to `to` with the Microsoft Translator API and the person's Azure key (and its region, for a
+/// regional resource). HTML is kept as HTML (`html`), so a paragraph's links and bold stay in place.
+#[tauri::command]
+pub async fn translate_ms(key: String, region: String, texts: Vec<String>, to: String, html: bool) -> Result<Vec<String>> {
+    if key.trim().is_empty() {
+        return Err("no Microsoft Translator key".into());
+    }
+    let to: String = to.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string()), ("Ocp-Apim-Subscription-Key".to_string(), key.trim().to_string())];
+        if !region.trim().is_empty() {
+            headers.push(("Ocp-Apim-Subscription-Region".into(), region.trim().to_string()));
+        }
+        let url = format!("https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to={to}{}", if html { "&textType=html" } else { "" });
+        let (c, _h) = curl(&url, &headers, 60)?;
+        let body: Vec<Value> = texts.iter().map(|t| json!({ "Text": t })).collect();
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 30);
+        let rid = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bytes = run(rid, with_body(c), Value::Array(body).to_string().as_bytes())?;
+        let v: Value = serde_json::from_slice(&bytes).map_err(|_| "Microsoft Translator's answer is not JSON".to_string())?;
+        if let Some(e) = api_error(&v) {
+            return Err(format!("Microsoft Translator: {e}"));
+        }
+        ms_texts(&v, texts.len())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Google's free translator (the one Chrome's own page translation used): no key, many texts per request, HTML tags
+/// kept. Sent in parts of about 9 KB, as a long request is refused.
+#[tauri::command]
+pub async fn translate_google(texts: Vec<String>, to: String, html: bool) -> Result<Vec<String>> {
+    let to: String = to.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let url = format!("https://translate.googleapis.com/translate_a/t?client=gtx&sl=auto&tl={to}&format={}", if html { "html" } else { "text" });
+        let headers = vec![("Content-Type".to_string(), "application/x-www-form-urlencoded;charset=UTF-8".to_string())];
+        let mut out = Vec::with_capacity(texts.len());
+        let mut i = 0;
+        while i < texts.len() {
+            let mut body = String::new();
+            let mut n = 0;
+            while i + n < texts.len() {
+                let q = format!("q={}", form_encode(&texts[i + n]));
+                if n > 0 && body.len() + q.len() > 9000 {
+                    break;
+                }
+                if n > 0 {
+                    body.push('&');
+                }
+                body.push_str(&q);
+                n += 1;
+            }
+            let (mut c, _h) = curl(&url, &headers, 60)?;
+            c.args(["-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"]);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3 << 29);
+            let rid = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let bytes = run(rid, with_body(c), body.as_bytes())?;
+            let v: Value = serde_json::from_slice(&bytes).map_err(|_| "Google Translate did not answer (too many requests?)".to_string())?;
+            out.extend(google_texts(&v, n)?);
+            i += n;
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// `[["перевод","en"], …]` (or plain strings), one per text; the space it puts between a tag and the stop after it goes.
+pub fn google_texts(v: &Value, n: usize) -> Result<Vec<String>> {
+    let list = v.as_array().ok_or("Google Translate's answer is not a list")?;
+    if list.len() != n {
+        return Err("Google Translate answered a different number of texts".into());
+    }
+    Ok(list
+        .iter()
+        .map(|x| {
+            let t = x.as_str().or_else(|| x.get(0).and_then(|t| t.as_str())).unwrap_or("");
+            let mut s = t.to_string();
+            for p in [".", ",", "!", "?", ":", ";", "…", ")"] {
+                s = s.replace(&format!("</span> {p}"), &format!("</span>{p}"));
+            }
+            s
+        })
+        .collect())
+}
+
+/// `application/x-www-form-urlencoded`: letters, digits and `-_.*` as they are, a space as `+`, the rest as `%XX` bytes.
+fn form_encode(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => o.push(b as char),
+            b' ' => o.push('+'),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
+pub fn ms_texts(v: &Value, n: usize) -> Result<Vec<String>> {
+    let list = v.as_array().ok_or("Microsoft Translator's answer is not a list")?;
+    if list.len() != n {
+        return Err("Microsoft Translator answered a different number of texts".into());
+    }
+    Ok(list.iter().map(|x| x.pointer("/translations/0/text").and_then(|t| t.as_str()).unwrap_or("").to_string()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn google_answers_are_read() {
+        let v: Value = serde_json::from_str(r#"[["Привет, <span n=\"0\">мир</span> .","en"],"Доброе утро"]"#).unwrap();
+        assert_eq!(google_texts(&v, 2).unwrap(), vec!["Привет, <span n=\"0\">мир</span>.", "Доброе утро"]);
+        assert!(google_texts(&v, 3).is_err());
+        assert_eq!(form_encode("a b&c=д"), "a+b%26c%3D%D0%B4");
+    }
+
+    #[test]
+    fn a_stream_is_read_line_by_line() {
+        assert_eq!(piece_of(""), None);
+        assert_eq!(piece_of(": keep-alive"), None);
+        assert_eq!(piece_of(r#"data: {"choices":[{"delta":{"content":"При"}}]}"#).unwrap().text, "При");
+        let t = piece_of(r#"data: {"choices":[{"delta":{"reasoning_content":"hm"}}]}"#).unwrap();
+        assert_eq!((t.text.as_str(), t.think.as_str()), ("", "hm"));
+        assert!(piece_of("data: [DONE]").unwrap().done);
+        assert_eq!(piece_of(r#"{"error":{"message":"no such model"}}"#).unwrap().error.as_deref(), Some("no such model"));
+        assert_eq!(piece_of(r#"data: {"error":{"message":"busy"}}"#).unwrap().error.as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn an_answer_loses_its_thinking() {
+        let v = json!({"choices":[{"message":{"content":"<think>let me see</think>\n[{\"a\":1}]"}}]});
+        assert_eq!(answer_text(&v).unwrap(), "[{\"a\":1}]");
+        assert_eq!(strip_think("plain"), "plain");
+        assert_eq!(strip_think("half</think> rest"), "rest");
+    }
+
+    #[test]
+    fn models_say_whether_they_see() {
+        let v = json!({"data":[{"id":"Qwen","architecture":{"input_modalities":["text","image"]}},{"id":"plain"}]});
+        assert_eq!(models_of(&v), vec![ModelInfo { id: "Qwen".into(), vision: Some(true) }, ModelInfo { id: "plain".into(), vision: None }]);
+    }
+
+    #[test]
+    fn only_web_addresses() {
+        assert_eq!(base_of(" http://127.0.0.1:8081/v1/ ").unwrap(), "http://127.0.0.1:8081/v1");
+        assert!(base_of("file:///C:/x").is_err());
+        assert!(base_of("127.0.0.1:8081").is_err());
+    }
+
+    #[test]
+    fn microsoft_texts_in_order() {
+        let v = json!([{"translations":[{"text":"Привет","to":"ru"}]},{"translations":[{"text":"Мир","to":"ru"}]}]);
+        assert_eq!(ms_texts(&v, 2).unwrap(), vec!["Привет", "Мир"]);
+        assert!(ms_texts(&v, 3).is_err());
+    }
+}

@@ -31,6 +31,8 @@ pub mod adblock;
 pub mod extensions;
 /// History and bookmarks on disk.
 pub mod data;
+/// The tabs open in other browsers, to open here.
+pub mod tabs_in;
 
 // ------------------------------------------------------------ where the browser keeps its things
 
@@ -568,6 +570,14 @@ pub mod cmd {
     }
     #[tauri::command]
     pub async fn browser_read(_id: u32, _max: usize) -> Result<serde_json::Value, String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn browser_eval(_id: u32, _js: String) -> Result<serde_json::Value, String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn browser_clip(_id: u32, _x: f64, _y: f64, _w: f64, _h: f64, _scale: f64) -> Result<String, String> {
         Err(NO.into())
     }
     pub fn parent_moved(_app: &AppHandle) {}

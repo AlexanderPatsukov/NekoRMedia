@@ -18,6 +18,7 @@ mod lut;
 mod mcp;
 mod convert;
 mod browser;
+mod llm;
 mod voice_live;
 mod voicefx;
 mod files;
@@ -1080,6 +1081,14 @@ pub fn run() {
             browser::data::browser_bookmarks_sources,
             browser::data::browser_bookmarks_import,
             browser::data::browser_bookmarks_export,
+            browser::tabs_in::browser_tabs_sources,
+            browser::tabs_in::browser_tabs_import,
+            llm::llm_models,
+            llm::llm_chat,
+            llm::llm_stream,
+            llm::llm_cancel,
+            llm::translate_ms,
+            llm::translate_google,
             browser::cmd::browser_options,
             browser::cmd::browser_clear_data,
             browser::cmd::browser_clear_site,
@@ -1115,6 +1124,8 @@ pub fn run() {
             browser::cmd::browser_menu_labels,
             browser::cmd::browser_shot,
             browser::cmd::browser_read,
+            browser::cmd::browser_eval,
+            browser::cmd::browser_clip,
             browser::browser_fetch_image,
             browser::browser_save_png,
             applog::log_write,
@@ -1142,6 +1153,7 @@ pub fn run() {
                 grab::cancel_all();
                 convert::cancel_all();
                 voice_live::halt();
+                llm::cancel_all();
             }
             _ => {}
         });

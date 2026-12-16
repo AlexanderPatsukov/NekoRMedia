@@ -122,6 +122,9 @@ export function sendMenuLabels() {
     grabLink: tt("br.cm.grabLink"),
     grabPage: tt("br.cm.grabPage"),
     shotEdit: tt("br.cm.shotEdit"),
+    translateSel: tt("br.cm.translateSel"),
+    translateImage: tt("br.cm.translateImage"),
+    translatePage: tt("br.cm.translatePage"),
   };
   void invoke("browser_menu_labels", { labels }).catch(() => {});
 }

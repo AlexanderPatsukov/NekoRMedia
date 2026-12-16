@@ -7,6 +7,8 @@ import { dialog, h, icon, iconButton, showMenu, toast } from "../ui";
 import * as A from "./adblock";
 import * as X from "./extensions";
 import * as B from "./store";
+import * as AI from "./ai";
+import { setStory, storyOf } from "./translate";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 
@@ -25,6 +27,8 @@ export interface PageCtx {
   open: (url: string, how: "here" | "new" | "back") => void;
   /** the downloads list the browser keeps (cleared with the history) */
   clearDownloads: () => void;
+  /** opens the tabs open in another browser */
+  importTabs: () => void;
 }
 
 const hostOf = (url: string) => {
@@ -485,6 +489,133 @@ const PERM_KINDS = ["camera", "mic", "location", "notifications", "clipboard", "
 let redrawAd: (() => void) | null = null;
 A.onAdState(() => redrawAd?.());
 
+/** The language model and the translator: where the model is, which one, what translates pages, the comics' names. */
+function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void, note?: string) => HTMLElement): HTMLElement {
+  const p = AI.aiPrefs();
+  const box = h("div", { class: "brp-ai" });
+  const status = h("small", { class: "brp-ai-st" });
+  const base = h("input", { class: "inp grow", value: p.base, placeholder: "http://127.0.0.1:8080/v1", spellcheck: false }) as HTMLInputElement;
+  const key = h("input", { class: "inp grow", type: "password", value: p.key, placeholder: tt("br.set.ai.keyPh"), autocomplete: "off" }) as HTMLInputElement;
+  const chatSel = h("select", { class: "sel grow" }) as HTMLSelectElement;
+  const fastSel = h("select", { class: "sel grow" }) as HTMLSelectElement;
+  const load = async () => {
+    status.textContent = tt("br.set.ai.checking");
+    status.className = "brp-ai-st";
+    try {
+      const list = await AI.models(true);
+      const opts = (cur: string) => [h("option", { value: "" }, tt("br.ai.auto")), ...list.map((m) => h("option", { value: m.id }, m.vision ? `${m.id} · ${tt("br.set.ai.sees")}` : m.id))].map((o) => ((o as HTMLOptionElement).selected = (o as HTMLOptionElement).value === cur, o));
+      chatSel.replaceChildren(...opts(AI.aiPrefs().model));
+      fastSel.replaceChildren(...opts(AI.aiPrefs().fast));
+      status.textContent = tt("br.set.ai.ok", { n: list.length });
+      status.classList.add("ok");
+    } catch (e) {
+      chatSel.replaceChildren(h("option", { value: "" }, tt("br.ai.auto")));
+      fastSel.replaceChildren(h("option", { value: "" }, tt("br.ai.auto")));
+      status.textContent = tt("br.set.ai.bad", { e: String(e) });
+      status.classList.add("bad");
+    }
+  };
+  base.addEventListener("change", () => {
+    AI.setAiPrefs({ base: base.value.trim() });
+    void load();
+  });
+  key.addEventListener("change", () => {
+    AI.setAiPrefs({ key: key.value.trim() });
+    void load();
+  });
+  chatSel.addEventListener("change", () => AI.setAiPrefs({ model: chatSel.value }));
+  fastSel.addEventListener("change", () => AI.setAiPrefs({ fast: fastSel.value }));
+  const field = (label: string, ...kids: HTMLElement[]) => h("label", { class: "field" }, h("span", {}, label), h("div", { class: "form-row" }, ...kids));
+
+  const lang = h("select", { class: "sel" }, ...AI.LANGS.map(([c, n]) => h("option", { value: c, selected: c === p.to }, n))) as HTMLSelectElement;
+  lang.addEventListener("change", () => AI.setAiPrefs({ to: lang.value }));
+  const msKey = h("input", { class: "inp grow", type: "password", value: p.msKey, placeholder: tt("br.set.ai.msKey"), autocomplete: "off" }) as HTMLInputElement;
+  const msRegion = h("input", { class: "inp", value: p.msRegion, placeholder: tt("br.set.ai.msRegion"), spellcheck: false, style: "width: 140px" }) as HTMLInputElement;
+  msKey.addEventListener("change", () => AI.setAiPrefs({ msKey: msKey.value.trim() }));
+  msRegion.addEventListener("change", () => AI.setAiPrefs({ msRegion: msRegion.value.trim() }));
+  const engine = (v: "llm" | "ms" | "google", label: string, note: string) =>
+    h("label", { class: "brp-chk" }, h("input", { type: "radio", name: "br-tr-engine", checked: p.engine === v, onchange: () => AI.setAiPrefs({ engine: v }) }), h("span", {}, h("b", {}, label), h("small", {}, note)));
+
+  // sites translated as soon as they open
+  const auto = h("div", { class: "brp-perms" });
+  const drawAuto = () => {
+    const list = AI.aiPrefs().auto;
+    auto.replaceChildren(
+      ...(list.length
+        ? list.map((host) => h("div", { class: "brp-perm" }, h("span", { class: "brp-title" }, host), iconButton("x", tt("br.set.forget"), () => (AI.setAiPrefs({ auto: AI.aiPrefs().auto.filter((x) => x !== host) }), drawAuto()))))
+        : [h("div", { class: "brp-empty sm" }, tt("br.set.ai.autoNone"))]),
+    );
+  };
+  drawAuto();
+
+  // the comics' names, by site
+  const names = h("div", { class: "brp-perms" });
+  const drawNames = () => {
+    let hosts: string[] = [];
+    try {
+      hosts = Object.keys(JSON.parse(localStorage.getItem("nv.browser.story") ?? "{}"));
+    } catch {}
+    names.replaceChildren(
+      ...(hosts.length
+        ? hosts.map((host) =>
+            h(
+              "div",
+              { class: "brp-perm" },
+              h("span", { class: "brp-title" }, host),
+              h("span", { class: "brp-host" }, tt("br.set.ai.namesN", { n: Object.keys(storyOf(host).names).length })),
+              h("button", { class: "btn sm", onclick: () => editNames(host, drawNames) }, tt("br.set.ai.namesEdit")),
+              iconButton("x", tt("br.set.ai.namesForget"), () => (setStory(host, null), drawNames())),
+            ),
+          )
+        : [h("div", { class: "brp-empty sm" }, tt("br.set.ai.namesNone"))]),
+    );
+  };
+  drawNames();
+
+  box.append(
+    h("p", { class: "brp-note" }, tt("br.set.ai.d")),
+    field(tt("br.set.ai.base"), base),
+    status,
+    field(tt("br.set.ai.key"), key),
+    field(tt("br.set.ai.chat"), chatSel),
+    field(tt("br.set.ai.fast"), fastSel),
+    h("h3", {}, tt("br.set.ai.pages")),
+    field(tt("br.tr.to"), lang),
+    engine("google", tt("br.tr.engine.google"), tt("br.set.ai.googleD")),
+    engine("llm", tt("br.tr.engine.llm"), tt("br.set.ai.llmD")),
+    engine("ms", tt("br.tr.engine.ms"), tt("br.set.ai.msD")),
+    h("div", { class: "form-row" }, msKey, msRegion),
+    h("h3", {}, tt("br.set.ai.auto")),
+    auto,
+    h("h3", {}, tt("br.set.ai.names")),
+    h("p", { class: "brp-note" }, tt("br.set.ai.namesD")),
+    names,
+  );
+  void check;
+  void load();
+  return box;
+}
+
+/** The names the translator keeps for a site's comic, one `original = translation` a line. */
+function editNames(host: string, after: () => void) {
+  const s = storyOf(host);
+  const area = h("textarea", { class: "inp", rows: 12, spellcheck: false, style: "width: 100%; font-family: var(--mono, monospace)" }, Object.entries(s.names).map(([a, b]) => `${a} = ${b}`).join("\n")) as HTMLTextAreaElement;
+  const done = () => {
+    const out: Record<string, string> = {};
+    for (const line of area.value.split(/\r?\n/)) {
+      const m = line.split("=");
+      if (m.length >= 2 && m[0].trim() && m.slice(1).join("=").trim()) out[m[0].trim()] = m.slice(1).join("=").trim();
+    }
+    setStory(host, { names: out, lines: storyOf(host).lines });
+    d.close();
+    after();
+  };
+  const d = dialog(tt("br.set.ai.namesT", { host }), h("div", { class: "form" }, h("p", {}, tt("br.set.ai.namesHow")), area), [
+    h("button", { class: "btn", onclick: () => d.close() }, tt("br.cancel")),
+    h("button", { class: "btn primary", onclick: done }, tt("br.bm.done")),
+  ]);
+}
+
 function adSection(check: (label: string, on: boolean, set: (v: boolean) => void, note?: string) => HTMLElement): HTMLElement {
   const box = h("div", { class: "brp-ad" });
   const fill = () => {
@@ -670,6 +801,7 @@ function settingsPage(el: HTMLElement, ctx: PageCtx) {
         check(tt("br.set.passwords"), p.passwords, (v) => B.setPrefs({ passwords: v }), tt("br.set.passwordsD")),
         check(tt("br.set.autofill"), p.autofill, (v) => B.setPrefs({ autofill: v })),
       ),
+      section(tt("br.set.ai"), aiSection(check)),
       section(tt("br.ad.title"), adSection(check)),
       section(tt("br.ext.title"), extSection(ctx)),
       section(tt("br.set.perms"), perms),
@@ -689,6 +821,8 @@ function settingsPage(el: HTMLElement, ctx: PageCtx) {
         tt("br.set.tabs"),
         check(tt("br.set.sleep"), p.sleep, (v) => B.setPrefs({ sleep: v }), tt("br.set.sleepD")),
         check(tt("br.set.appLinks"), p.appLinks, (v) => B.setPrefs({ appLinks: v }), tt("br.set.appLinksD")),
+        h("div", { class: "form-row" }, h("button", { class: "btn", onclick: () => ctx.importTabs() }, tt("br.tabsIn.open"))),
+        h("p", { class: "brp-note" }, tt("br.set.profileD")),
       ),
     ),
   );

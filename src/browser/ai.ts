@@ -1,0 +1,197 @@
+// The browser's language model: one the person runs (Basalt, llama.cpp, LM Studio, Ollama…) or pays for, behind an
+// OpenAI-style API. The translator (pages and pictures) and the helper talk to it through src-tauri/src/llm.rs (the
+// app page cannot call a local server itself). Also the Microsoft Translator key, for pages without a model.
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "../applog";
+import { isTauri } from "../backend";
+
+export interface AiPrefs {
+  /** the API's address, up to `/v1` */
+  base: string;
+  /** an API key, when the server wants one */
+  key: string;
+  /** the model the helper talks with ("" : the first the server lists) */
+  model: string;
+  /** the model for translating ("" : one with `:none` in its name if the server has one, so it does not think long) */
+  fast: string;
+  /** what pages are translated with */
+  engine: "llm" | "ms" | "google";
+  /** the Microsoft Translator key and its region (Azure, a free tier of 2 million characters a month) */
+  msKey: string;
+  msRegion: string;
+  /** the language pages and pictures are translated to */
+  to: string;
+  /** sites whose pages are translated as soon as they open */
+  auto: string[];
+}
+const KEY = "nv.browser.ai";
+const DEFAULTS: AiPrefs = { base: "http://127.0.0.1:8081/v1", key: "", model: "", fast: "", engine: "google", msKey: "", msRegion: "", to: "ru", auto: [] };
+
+export function aiPrefs(): AiPrefs {
+  try {
+    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") };
+  } catch {
+    return { ...DEFAULTS };
+  }
+}
+export function setAiPrefs(p: Partial<AiPrefs>) {
+  try {
+    localStorage.setItem(KEY, JSON.stringify({ ...aiPrefs(), ...p }));
+  } catch {}
+  if ("base" in p || "key" in p) listed = null;
+}
+
+export const LANGS: [string, string][] = [
+  ["ru", "Русский"],
+  ["en", "English"],
+  ["uk", "Українська"],
+  ["de", "Deutsch"],
+  ["fr", "Français"],
+  ["es", "Español"],
+  ["ja", "日本語"],
+  ["ko", "한국어"],
+  ["zh-Hans", "中文"],
+];
+export const langName = (code: string) => LANGS.find((l) => l[0] === code)?.[1] ?? code;
+/** the language's name in English, for the model's instructions */
+export const LANG_EN: Record<string, string> = { ru: "Russian", en: "English", uk: "Ukrainian", de: "German", fr: "French", es: "Spanish", ja: "Japanese", ko: "Korean", "zh-Hans": "Simplified Chinese" };
+
+export interface ModelInfo {
+  id: string;
+  vision: boolean | null;
+}
+let listed: Promise<ModelInfo[]> | null = null;
+/** the server's models (asked once; again after the address changes or a failure) */
+export function models(again = false): Promise<ModelInfo[]> {
+  if (!isTauri()) return Promise.resolve([]);
+  if (!listed || again) {
+    const p = aiPrefs();
+    listed = invoke<ModelInfo[]>("llm_models", { base: p.base, key: p.key });
+    listed.catch(() => (listed = null));
+  }
+  return listed;
+}
+/** the model to use: the chosen one, else one the server lists (for translating, one that does not think) */
+export async function modelFor(kind: "chat" | "fast"): Promise<string> {
+  const p = aiPrefs();
+  const chosen = kind === "fast" ? p.fast || p.model : p.model;
+  if (chosen) return chosen;
+  const list = await models();
+  if (!list.length) throw new Error("no models");
+  const seeing = list.filter((m) => m.vision !== false);
+  const pool = seeing.length ? seeing : list;
+  if (kind === "fast") return (pool.find((m) => /:none$/i.test(m.id)) ?? pool.find((m) => !m.id.includes(":")) ?? pool[0]).id;
+  return (pool.find((m) => !m.id.includes(":")) ?? pool[0]).id;
+}
+
+export type Msg =
+  | { role: "system" | "user"; content: string | Part[] }
+  | { role: "assistant"; content: string; tool_calls?: ToolCall[] }
+  | { role: "tool"; content: string; tool_call_id: string };
+export type Part = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
+export interface ToolCall {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
+}
+export interface Answer {
+  content: string;
+  tool_calls: ToolCall[] | null;
+}
+
+let seq = 1;
+/** One call to its end. `signal` stops it. */
+export async function chat(messages: Msg[], o: { fast?: boolean; tools?: unknown[]; temperature?: number; max?: number; signal?: AbortSignal; json?: boolean } = {}): Promise<Answer> {
+  const p = aiPrefs();
+  const model = await modelFor(o.fast ? "fast" : "chat");
+  const rid = seq++;
+  const body: Record<string, unknown> = { model, messages, temperature: o.temperature ?? 0.3, max_tokens: o.max ?? 4096 };
+  if (o.tools?.length) body.tools = o.tools;
+  const stop = () => void invoke("llm_cancel", { rid }).catch(() => {});
+  o.signal?.addEventListener("abort", stop);
+  try {
+    return await invoke<Answer>("llm_chat", { rid, base: p.base, key: p.key, body });
+  } finally {
+    o.signal?.removeEventListener("abort", stop);
+  }
+}
+
+/** One call whose answer comes in pieces: `onText` gets the text so far (and the reasoning so far). */
+export async function stream(messages: Msg[], onText: (text: string, think: string) => void, o: { temperature?: number; signal?: AbortSignal } = {}): Promise<string> {
+  const p = aiPrefs();
+  const model = await modelFor("chat");
+  const rid = seq++;
+  let text = "";
+  let think = "";
+  let done!: (v: string) => void;
+  let fail!: (e: Error) => void;
+  const end = new Promise<string>((res, rej) => ((done = res), (fail = rej)));
+  const un1 = await listen<{ id: number; text: string; think: string }>("llm://delta", (e) => {
+    if (e.payload.id !== rid) return;
+    text += e.payload.text;
+    think += e.payload.think;
+    onText(text, think);
+  });
+  const un2 = await listen<{ id: number; error: string | null; cancelled: boolean }>("llm://done", (e) => {
+    if (e.payload.id !== rid) return;
+    if (e.payload.error && !e.payload.cancelled) fail(new Error(e.payload.error));
+    else done(text);
+  });
+  const stop = () => void invoke("llm_cancel", { rid }).catch(() => {});
+  o.signal?.addEventListener("abort", stop);
+  try {
+    await invoke("llm_stream", { rid, base: p.base, key: p.key, body: { model, messages, temperature: o.temperature ?? 0.5, max_tokens: 8192 } });
+    return stripThink(await end);
+  } finally {
+    o.signal?.removeEventListener("abort", stop);
+    un1();
+    un2();
+  }
+}
+
+export function stripThink(s: string): string {
+  const b = s.indexOf("</think>");
+  if (b < 0) return s.trim();
+  const a = s.indexOf("<think>");
+  return (a >= 0 && a < b ? s.slice(0, a) + s.slice(b + 8) : s.slice(b + 8)).trim();
+}
+
+/** The JSON in a model's answer: without a ``` fence and text around it; a list cut short loses its last item. */
+export function parseJson<T = unknown>(text: string): T | null {
+  let s = stripThink(text).replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim();
+  const start = s.search(/[[{]/);
+  if (start < 0) return null;
+  s = s.slice(start);
+  try {
+    return JSON.parse(s) as T;
+  } catch {}
+  // the end of the outermost value
+  const close = s[0] === "[" ? "]" : "}";
+  const end = s.lastIndexOf(close);
+  if (end > 0) {
+    try {
+      return JSON.parse(s.slice(0, end + 1)) as T;
+    } catch {}
+  }
+  // cut short: up to the last whole item
+  for (let i = s.length - 1; i > 0; i--) {
+    if (s[i] !== "}") continue;
+    for (const tail of ["]", "]}", "}"]) {
+      try {
+        return JSON.parse(s.slice(0, i + 1) + tail) as T;
+      } catch {}
+    }
+  }
+  return null;
+}
+
+/** Google's free translator: texts (HTML kept, or plain) to `to`. */
+export function translateGoogle(texts: string[], to: string, html = true): Promise<string[]> {
+  return invoke<string[]>("translate_google", { texts, to, html });
+}
+
+/** Microsoft Translator with the person's key: texts (HTML kept) to `to`. */
+export function translateMs(texts: string[], to: string): Promise<string[]> {
+  const p = aiPrefs();
+  return invoke<string[]>("translate_ms", { key: p.msKey, region: p.msRegion, texts, to, html: true });
+}
