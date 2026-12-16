@@ -1174,10 +1174,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running NekoVideo")
         .run(|app, event| match event {
-            // the Player's desktop widget (its own window) does not outlive the main one
+            // the Player's and the Assistant's widgets (windows of their own) do not outlive the main one
             tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == "main" => {
-                if let Some(w) = app.get_webview_window("music-widget") {
-                    let _ = w.destroy();
+                for l in ["music-widget", "assistant-widget"] {
+                    if let Some(w) = app.get_webview_window(l) {
+                        let _ = w.destroy();
+                    }
                 }
             }
             // downloads (curl, yt-dlp), conversions (ffmpeg) and the live voice do not outlive the app

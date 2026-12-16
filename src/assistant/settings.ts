@@ -1,9 +1,11 @@
 // The Assistant's settings, on the right of its tab: the model (shared with the Browser's translator), the access
-// mode and the groups of tools. The model's part was the Browser's settings before.
+// mode, the groups of tools, and its widget with the two system-wide keys. The model's part was the Browser's settings before.
 import * as AI from "../browser/ai";
 import { t, type I18nKey } from "../i18n";
-import { h } from "../ui";
+import { comboLabel, comboOf } from "../capconfig";
+import { h, iconButton, toast } from "../ui";
 import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type ToolGroup } from "./prefs";
+import { applyAssistantKeys, closeAssistantWidget, openAssistantWidget } from "./widget";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 const field = (label: string, ...kids: HTMLElement[]) => h("label", { class: "field" }, h("span", {}, label), h("div", { class: "form-row" }, ...kids));
@@ -121,7 +123,76 @@ export function settingsColumn(): HTMLElement {
         h("span", {}, h("b", {}, t("as.set.shell")), h("small", {}, t("as.set.shellD"))),
       ),
     ),
+    widgetSection(),
     banksSection(),
+  );
+}
+
+/** A field that takes a key combo when pressed (Esc leaves it, the cross clears it). */
+function keyField(get: () => string, set: (combo: string) => void): HTMLElement {
+  const shown = () => (get() ? comboLabel(get()) : "");
+  const inp = h("input", {
+    class: "inp grow as-key",
+    readonly: true,
+    value: shown(),
+    placeholder: t("cap.hk.none"),
+    onfocus: () => (inp.placeholder = t("cap.hk.press")),
+    onblur: () => ((inp.placeholder = t("cap.hk.none")), (inp.value = shown())),
+    onkeyup: () => {
+      if (document.activeElement === inp) inp.value = shown();
+    },
+    onkeydown: (e: KeyboardEvent) => {
+      const bare = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+      if (e.key === "Tab" && bare) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape" && bare) return void inp.blur();
+      const c = comboOf(e);
+      if (c === null) {
+        inp.value = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean).join("+") + "+…";
+        return;
+      }
+      if (!c) return void toast(t("cap.hk.bad"));
+      set(c);
+      inp.value = shown();
+    },
+  }) as HTMLInputElement;
+  const clear = iconButton("x", t("as.set.keyClear"), () => {
+    set("");
+    inp.value = shown();
+  });
+  return h("div", { class: "form-row" }, inp, clear);
+}
+
+/** the widget over other programs and its keys */
+function widgetSection(): HTMLElement {
+  const p = asstPrefs();
+  const keys = (k: "hotkey" | "talkKey") => (combo: string) => {
+    setAsstPrefs({ [k]: combo });
+    void applyAssistantKeys(true);
+  };
+  return h(
+    "div",
+    { class: "as-set-sec" },
+    h("h3", {}, t("as.set.widget")),
+    h(
+      "label",
+      { class: "as-radio" },
+      h("input", {
+        type: "checkbox",
+        class: "chk",
+        checked: p.widget,
+        onchange: (e: Event) => {
+          const on = (e.target as HTMLInputElement).checked;
+          setAsstPrefs({ widget: on });
+          void (on ? openAssistantWidget() : closeAssistantWidget());
+        },
+      }),
+      h("span", {}, h("b", {}, t("as.set.widgetOn")), h("small", {}, t("as.set.widgetOnD"))),
+    ),
+    h("label", { class: "field" }, h("span", {}, t("as.set.hotkey")), keyField(() => asstPrefs().hotkey, keys("hotkey"))),
+    h("label", { class: "field" }, h("span", {}, t("as.set.talkKey")), keyField(() => asstPrefs().talkKey, keys("talkKey"))),
+    h("p", { class: "as-note" }, t("as.set.keysD")),
   );
 }
 

@@ -57,11 +57,17 @@ export interface AsstPrefs {
   banks: string[];
   /** PowerShell may be offered (off until the person switches it on; each command is still asked about) */
   shell: boolean;
+  /** the round face over other programs (src/assistant-widget), from the start */
+  widget: boolean;
+  /** the system-wide key that opens or hides the widget ("" : none), as normCombo spells it */
+  hotkey: string;
+  /** the key held to talk ("" : none); until there is a voice it opens the widget ready to type */
+  talkKey: string;
 }
 /** banks and payment sites the Assistant keeps its hands off; the person edits the list in the settings */
 export const DEFAULT_BANKS = ["sberbank.ru", "online.sberbank.ru", "tinkoff.ru", "tbank.ru", "vtb.ru", "alfabank.ru", "gazprombank.ru", "raiffeisen.ru", "sovcombank.ru", "privatbank.ua", "privat24.ua", "monobank.ua", "oschadbank.ua", "pumb.ua", "kaspi.kz", "halykbank.kz", "paypal.com", "wise.com", "revolut.com", "qiwi.com", "yoomoney.ru", "payoneer.com", "stripe.com", "chase.com", "bankofamerica.com", "wellsfargo.com", "citi.com", "hsbc.com", "barclays.co.uk", "santander.com", "ing.com", "n26.com", "binance.com", "coinbase.com", "bybit.com", "kraken.com"];
 const KEY = "nv.assistant";
-const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true, computer: true }, chat: "", banks: DEFAULT_BANKS, shell: false };
+const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true, computer: true }, chat: "", banks: DEFAULT_BANKS, shell: false, widget: true, hotkey: "Ctrl+Alt+Space", talkKey: "" };
 export function asstPrefs(): AsstPrefs {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<AsstPrefs>;
@@ -71,6 +77,9 @@ export function asstPrefs(): AsstPrefs {
       chat: typeof v.chat === "string" ? v.chat : "",
       banks: Array.isArray(v.banks) ? v.banks.filter((x): x is string => typeof x === "string") : DEFAULT_BANKS,
       shell: v.shell === true,
+      widget: v.widget !== false,
+      hotkey: typeof v.hotkey === "string" ? v.hotkey : DEFAULTS.hotkey,
+      talkKey: typeof v.talkKey === "string" ? v.talkKey : "",
     };
   } catch {
     return { ...DEFAULTS, groups: { ...DEFAULTS.groups } };
