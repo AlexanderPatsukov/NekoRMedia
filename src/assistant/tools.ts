@@ -1,12 +1,14 @@
 // The Assistant's tools: one list for the whole Assistant. The app's own come straight from MCP's list (the same code:
-// a tool added to MCP is the Assistant's too), called here without HTTP; the browser's are the Assistant's alone (AI
-// apps outside never get them: they move between the person's tabs and close them).
+// a tool added to MCP is the Assistant's too), called here without HTTP; the browser's and the computer's
+// (computer.ts) are the Assistant's alone (AI apps outside never get them: they reach the person's tabs, files and
+// programs).
 import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import { mcpHost } from "../mcp/host";
 import { TOOLS as MCP, type Ctx, type ImageResult, type Mode } from "../mcp/tools";
 import { page, readText, type Facts } from "../browser/act";
 import { asstPrefs, type ToolGroup } from "./prefs";
+import { COMPUTER } from "./computer";
 
 type Json = Record<string, unknown>;
 /** what a tool gets besides its arguments */
@@ -426,7 +428,7 @@ const PAGE: ATool[] = [
 
 // ------------------------------------------------------------------ the app (MCP's list)
 /** MCP tools the Assistant has its own, richer ones for */
-const OWN = new Set([...BROWSER, ...PAGE].map((x) => x.name));
+const OWN = new Set([...BROWSER, ...PAGE, ...COMPUTER].map((x) => x.name));
 const fromMcp: ATool[] = MCP.filter((x) => !OWN.has(x.name)).map((x) => ({
   name: x.name,
   description: x.description,
@@ -447,11 +449,13 @@ const fromMcp: ATool[] = MCP.filter((x) => !OWN.has(x.name)).map((x) => ({
   },
 }));
 
-export const ALL: ATool[] = [...fromMcp, ...BROWSER, ...PAGE];
+export const ALL: ATool[] = [...fromMcp, ...BROWSER, ...PAGE, ...COMPUTER];
 
 /** the tools the model is offered: the groups switched on, and in Look-only mode only the ones that change nothing */
 export function toolsFor(mode: Mode, groups: Record<ToolGroup, boolean>): ATool[] {
-  return ALL.filter((x) => groups[x.group] !== false && (mode !== "read" || x.read));
+  // PowerShell only when the person switched it on
+  const shell = asstPrefs().shell;
+  return ALL.filter((x) => groups[x.group] !== false && (mode !== "read" || x.read) && (x.name !== "shell_run" || shell));
 }
 /** the OpenAI form of the list */
 export const schemaOf = (list: ATool[]) => list.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.parameters } }));
