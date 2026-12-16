@@ -3,6 +3,8 @@
 //! `browser\`), its talks on disk (one JSON file each in `assistant\chats\`, written whole or not at all) and the
 //! choice of a browser tab that is already on a site.
 
+pub mod rules;
+
 use crate::browser::adblock::same_site;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

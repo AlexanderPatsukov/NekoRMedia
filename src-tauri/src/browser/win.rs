@@ -561,8 +561,12 @@ fn cosmetic(core: &ICoreWebView2) {
 
 // ------------------------------------------------------------ the page and the app's other programs
 
+/// Is there a picture under the point (the menu's place, in the page's pixels times the screen's scale)? A comic page
+/// often lies under a see-through layer, or is drawn on a canvas: the menu then reads as the page's, not a picture's.
+const PIC_AT_JS: &str = r#"(()=>{const d=devicePixelRatio||1;for(const e of document.elementsFromPoint(__X__/d,__Y__/d)){if((e.tagName==='IMG'||e.tagName==='CANVAS')&&!e.hasAttribute('data-nekor-layer')){const b=e.getBoundingClientRect();if(b.width>=80&&b.height>=80)return true}}return false})()"#;
+
 /// Adds the app's items to a page's right-click menu; a choice comes back to the page as `browser://menu`.
-unsafe fn own_menu(app: &AppHandle, id: u32, env9: &ICoreWebView2Environment9, args: &ICoreWebView2ContextMenuRequestedEventArgs) -> windows::core::Result<()> {
+unsafe fn own_menu(app: &AppHandle, id: u32, core: &ICoreWebView2, env9: &ICoreWebView2Environment9, args: &ICoreWebView2ContextMenuRequestedEventArgs) -> windows::core::Result<()> {
     let target = args.ContextMenuTarget()?;
     let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE;
     target.Kind(&mut kind)?;
@@ -576,14 +580,15 @@ unsafe fn own_menu(app: &AppHandle, id: u32, env9: &ICoreWebView2Environment9, a
     let sel = if flag(|b| target.HasSelection(b)) { pwstr(|p| target.SelectionText(p)) } else { String::new() };
     let mut at = windows::Win32::Foundation::POINT::default();
     let _ = args.Location(&mut at);
-    let mut wanted: Vec<(&str, String)> = Vec::new();
+    let mut wanted: Vec<(&'static str, String)> = Vec::new();
     if !sel.trim().is_empty() {
         wanted.push(("translateSel", sel.chars().take(8000).collect()));
     }
-    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE && web(&page) {
+    let image = kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE;
+    if image && web(&page) {
         wanted.push(("translateImage", src.clone()));
     }
-    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE && (web(&src) || src.starts_with("data:image/")) {
+    if image && (web(&src) || src.starts_with("data:image/")) {
         wanted.push(("paintImage", src.clone()));
     }
     if web(&link) {
@@ -598,6 +603,34 @@ unsafe fn own_menu(app: &AppHandle, id: u32, env9: &ICoreWebView2Environment9, a
     if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE && link.is_empty() && sel.trim().is_empty() && web(&page) {
         wanted.push(("translatePage", page.clone()));
     }
+    // not a picture by the menu's word: the page is asked whether one lies under the point, and the menu waits for it
+    if !image && kind != COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_VIDEO && web(&page) {
+        let deferral = args.GetDeferral()?;
+        let (a, e9, args2) = (app.clone(), env9.clone(), args.clone());
+        let js = PIC_AT_JS.replace("__X__", &at.x.to_string()).replace("__Y__", &at.y.to_string());
+        let d2 = deferral.clone();
+        let r = core.ExecuteScript(
+            &HSTRING::from(js),
+            &ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+                let mut wanted = wanted;
+                if hr.is_ok() && json.trim() == "true" {
+                    let at_sel = wanted.iter().position(|w| w.0 == "translateSel").map_or(0, |i| i + 1);
+                    wanted.insert(at_sel, ("translateImage", String::new()));
+                }
+                let _ = put_items(&a, id, &e9, &args2, wanted, at);
+                let _ = d2.Complete();
+                Ok(())
+            })),
+        );
+        if r.is_err() {
+            let _ = deferral.Complete();
+        }
+        return Ok(());
+    }
+    put_items(app, id, env9, args, wanted, at)
+}
+
+unsafe fn put_items(app: &AppHandle, id: u32, env9: &ICoreWebView2Environment9, args: &ICoreWebView2ContextMenuRequestedEventArgs, wanted: Vec<(&'static str, String)>, at: windows::Win32::Foundation::POINT) -> windows::core::Result<()> {
     if wanted.is_empty() {
         return Ok(());
     }
@@ -746,6 +779,38 @@ pub async fn browser_eval(app: AppHandle, id: u32, js: String) -> Result<serde_j
                 }));
             });
         }
+    })
+    .await
+}
+
+/// The Assistant's clicks, typing, keys and wheel on a tab's page, one after another, as the person's own input.
+#[tauri::command]
+pub async fn browser_input(app: AppHandle, id: u32, steps: Vec<super::input::Step>) -> Result<(), String> {
+    let mut list = std::collections::VecDeque::new();
+    for s in &steps {
+        list.extend(super::input::calls(s)?);
+    }
+    on_ui(&app, move |app, tx| {
+        let Some((_, core)) = ready_view(app, id) else {
+            let _ = tx.send(Err("no page".into()));
+            return;
+        };
+        fn next(core: ICoreWebView2, mut list: std::collections::VecDeque<(&'static str, serde_json::Value)>, tx: mpsc::Sender<Result<(), String>>) {
+            let Some((method, params)) = list.pop_front() else {
+                let _ = tx.send(Ok(()));
+                return;
+            };
+            let c2 = core.clone();
+            unsafe {
+                cdp(&core, method, params, move |r| match r {
+                    Ok(_) => next(c2, list, tx),
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                });
+            }
+        }
+        next(core, list, tx);
     })
     .await
 }
@@ -1073,10 +1138,11 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
         // the app's own items at the end of a page's right-click menu (to the Downloader, Paint and the video project)
         if let (Ok(c11), Ok(env9)) = (core.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>()) {
             let a = app.clone();
+            let core_m = core.clone();
             c11.add_ContextMenuRequested(
                 &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else { return Ok(()) };
-                    let _ = own_menu(&a, id, &env9, &args);
+                    let _ = own_menu(&a, id, &core_m, &env9, &args);
                     Ok(())
                 })),
                 &mut tok,

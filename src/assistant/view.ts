@@ -7,7 +7,7 @@ import { aiPrefs } from "../browser/ai";
 import { t, type I18nKey } from "../i18n";
 import { h, icon, iconButton, toast } from "../ui";
 import { addViewer, asst, asstReady, onAsst, revOf, send, stop, type Origin } from "./chat";
-import type { Entry } from "./store";
+import { picUrl, type Entry } from "./store";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 
@@ -94,7 +94,7 @@ function entryEl(e: Entry, last: boolean, openSettings: () => void): HTMLElement
       "details",
       { class: `as-tool${e.ok ? "" : " bad"}${running ? " run" : ""}` },
       h("summary", {}, running ? h("span", { class: "as-spin" }) : icon(e.ok ? "wand" : "warn", 12), h("span", {}, e.line || e.name)),
-      h("div", { class: "as-tool-body" }, h("div", { class: "as-tool-k" }, e.name), h("pre", {}, pretty(e.args || "{}")), e.result ? h("pre", {}, e.result.length > 4000 ? `${e.result.slice(0, 4000)}…` : e.result) : null, e.image ? h("img", { src: `data:image/png;base64,${e.image}`, alt: "" }) : null),
+      h("div", { class: "as-tool-body" }, h("div", { class: "as-tool-k" }, e.name), h("pre", {}, pretty(e.args || "{}")), e.result ? h("pre", {}, e.result.length > 4000 ? `${e.result.slice(0, 4000)}…` : e.result) : null, e.image ? h("img", { src: picUrl(e.image), alt: "" }) : null),
     );
   }
   const working = last && asst.busy() && !e.text && !e.error;

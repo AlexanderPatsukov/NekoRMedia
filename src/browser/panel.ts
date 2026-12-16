@@ -2131,6 +2131,26 @@ export const browserAsst = {
     saveSession();
     return { group: there.name, tabs: inGroup(there).map((x) => x.id) };
   },
+  /** a tab with a web page for the Assistant's page tools (the shown one without an id), made and loaded */
+  async pageTab(id: number | undefined, priv: boolean) {
+    const x = id === undefined ? cur() : byId(id);
+    if (!seen(x, priv)) throw new Error(id === undefined ? "no tab is shown" : `no tab ${id}`);
+    if (ownPage(x)) throw new Error("that tab shows no web page");
+    await invoke("browser_load", { id: x.id }).catch(() => {});
+    await loaded(x.id, 15_000).catch(() => {});
+    const y = byId(x.id) ?? x;
+    return { id: y.id, url: y.url, title: y.title, private: y.private };
+  },
+  /** the tab is brought into sight before the Assistant presses or types there, so the person sees it */
+  bring(id: number) {
+    const x = byId(id);
+    if (!x || x.id === active) return;
+    const g = groupOf(x);
+    if (g?.collapsed) g.collapsed = false;
+    show(id);
+  },
+  /** a PNG (base64) of what the tab shows */
+  shot: (id: number) => shotData(id, false),
   /** the shown page, for the page's tools (translating, changing its words) */
   page(priv: boolean): Tab {
     const x = cur();

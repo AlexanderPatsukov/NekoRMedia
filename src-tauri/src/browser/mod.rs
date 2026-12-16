@@ -27,6 +27,8 @@ use tauri::Manager;
 pub mod cmd;
 /// The ad and tracker blocker.
 pub mod adblock;
+/// The Assistant's clicks and typing on a page.
+pub mod input;
 /// Chromium extensions (installing, the list).
 pub mod extensions;
 /// History and bookmarks on disk.
@@ -570,6 +572,10 @@ pub mod cmd {
     }
     #[tauri::command]
     pub async fn browser_read(_id: u32, _max: usize) -> Result<serde_json::Value, String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn browser_input(_id: u32, _steps: Vec<crate::browser::input::Step>) -> Result<(), String> {
         Err(NO.into())
     }
     #[tauri::command]
