@@ -95,6 +95,8 @@ struct Ui {
     opts: Opts,
     /// downloads waiting for the person to pick where they go
     asking: HashMap<u32, (u32, ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Deferral)>,
+    /// the words of the app's own items in a page's right-click menu, in the person's language
+    menu_labels: HashMap<String, String>,
 }
 
 thread_local! {
@@ -527,6 +529,189 @@ fn cosmetic(core: &ICoreWebView2) {
     }
 }
 
+// ------------------------------------------------------------ the page and the app's other programs
+
+/// Adds the app's items to a page's right-click menu; a choice comes back to the page as `browser://menu`.
+unsafe fn own_menu(app: &AppHandle, id: u32, env9: &ICoreWebView2Environment9, args: &ICoreWebView2ContextMenuRequestedEventArgs) -> windows::core::Result<()> {
+    let target = args.ContextMenuTarget()?;
+    let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE;
+    target.Kind(&mut kind)?;
+    let page = pwstr(|p| target.PageUri(p));
+    let link = if flag(|b| target.HasLinkUri(b)) { pwstr(|p| target.LinkUri(p)) } else { String::new() };
+    let src = if flag(|b| target.HasSourceUri(b)) { pwstr(|p| target.SourceUri(p)) } else { String::new() };
+    let web = |u: &str| {
+        let l = u.to_ascii_lowercase();
+        l.starts_with("http://") || l.starts_with("https://")
+    };
+    let mut wanted: Vec<(&str, String)> = Vec::new();
+    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE && (web(&src) || src.starts_with("data:image/")) {
+        wanted.push(("paintImage", src.clone()));
+    }
+    if web(&link) {
+        wanted.push(("grabLink", link.clone()));
+    }
+    if (kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_VIDEO || kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE) && link.is_empty() && web(&page) {
+        wanted.push(("grabPage", page.clone()));
+    }
+    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE && link.is_empty() && web(&page) {
+        wanted.push(("shotEdit", page.clone()));
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let labels = with_ui(|u| u.menu_labels.clone()).unwrap_or_default();
+    let items = args.MenuItems()?;
+    let mut n = 0u32;
+    items.Count(&mut n)?;
+    let sep = env9.CreateContextMenuItem(&HSTRING::new(), None::<&IStream>, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)?;
+    items.InsertValueAtIndex(n, &sep)?;
+    for (action, url) in wanted {
+        let label = labels.get(action).cloned().unwrap_or_else(|| action.to_string());
+        let item = env9.CreateContextMenuItem(&HSTRING::from(label), None::<&IStream>, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?;
+        let a = app.clone();
+        let mut tok = 0i64;
+        item.add_CustomItemSelected(
+            &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                send(&a, "browser://menu", serde_json::json!({ "id": id, "action": action, "url": url }));
+                Ok(())
+            })),
+            &mut tok,
+        )?;
+        items.Count(&mut n)?;
+        items.InsertValueAtIndex(n, &item)?;
+    }
+    Ok(())
+}
+
+/// The tab's page, made if it never was and woken if asleep: reading or a picture needs it running.
+fn ready_view(app: &AppHandle, id: u32) -> Option<(ICoreWebView2Controller, ICoreWebView2)> {
+    let wants = with_ui(|u| u.tabs.get(&id).is_some_and(|t| t.view.is_none())).unwrap_or(false);
+    if wants {
+        open_first(app, id);
+    }
+    let (ctrl, core) = view(id)?;
+    if with_ui(|u| u.tabs.get_mut(&id).map(|t| std::mem::take(&mut t.asleep))).flatten().unwrap_or(false) {
+        wake(&core);
+        send_tab(app, id);
+    }
+    Some((ctrl, core))
+}
+
+/// A DevTools call; `done` gets its answer once.
+unsafe fn cdp(core: &ICoreWebView2, method: &str, params: serde_json::Value, done: impl FnOnce(Result<serde_json::Value>) + 'static) {
+    let slot = std::rc::Rc::new(RefCell::new(Some(Box::new(done) as Box<dyn FnOnce(Result<serde_json::Value>)>)));
+    let s2 = slot.clone();
+    let r = core.CallDevToolsProtocolMethod(
+        &HSTRING::from(method),
+        &HSTRING::from(params.to_string()),
+        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+            if let Some(d) = s2.borrow_mut().take() {
+                d(hr.map_err(|e| e.to_string()).and_then(|_| serde_json::from_str(&json).map_err(err)));
+            }
+            Ok(())
+        })),
+    );
+    if let Err(e) = r {
+        if let Some(d) = slot.borrow_mut().take() {
+            d(Err(e.to_string()));
+        }
+    }
+}
+
+/// Opens a tab's page if it never was (an AI client's tab opened in the background).
+#[tauri::command]
+pub async fn browser_load(app: AppHandle, id: u32) -> Result<(), String> {
+    on_ui(&app, move |app, tx| {
+        let _ = tx.send(ready_view(app, id).map(|_| ()).ok_or_else(|| "no such tab".to_string()));
+    })
+    .await
+}
+
+/// The words of the app's items in a page's right-click menu.
+#[tauri::command]
+pub fn browser_menu_labels(app: AppHandle, labels: HashMap<String, String>) -> Result<(), String> {
+    later(&app, move |_| {
+        with_ui(|u| u.menu_labels = labels);
+    })
+}
+
+/// A PNG of the page as base64: what shows (`full` false) or the whole page in one long picture. A tab out of sight is
+/// drawn for the picture and hidden again.
+#[tauri::command]
+pub async fn browser_shot(app: AppHandle, id: u32, full: bool) -> Result<String, String> {
+    on_ui(&app, move |app, tx| {
+        let Some((ctrl, core)) = ready_view(app, id) else {
+            let _ = tx.send(Err("no page".into()));
+            return;
+        };
+        let (shown, (_, _, bw, bh)) = with_ui(|u| (u.shown == Some(id), u.bounds)).unwrap_or((false, (0, 0, 0, 0)));
+        unsafe {
+            if !shown {
+                let (w, h) = if bw > 0 && bh > 0 { (bw, bh) } else { (1280, 800) };
+                let _ = ctrl.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
+                let _ = ctrl.SetIsVisible(true);
+            }
+        }
+        let c2 = ctrl.clone();
+        let finish = move |r: Result<serde_json::Value>| {
+            if !shown {
+                unsafe {
+                    let _ = c2.SetIsVisible(false);
+                }
+            }
+            let _ = tx.send(r.and_then(|v| v["data"].as_str().map(str::to_string).ok_or_else(|| "no picture".to_string())));
+        };
+        let core2 = core.clone();
+        unsafe {
+            if full {
+                cdp(&core, "Page.getLayoutMetrics", serde_json::json!({}), move |r| match r {
+                    Ok(m) => {
+                        let size = if m["cssContentSize"].is_object() { &m["cssContentSize"] } else { &m["contentSize"] };
+                        let w = size["width"].as_f64().unwrap_or(1280.0).clamp(1.0, 8192.0);
+                        // a taller picture than this is more than the graphics card draws in one piece
+                        let h = size["height"].as_f64().unwrap_or(800.0).clamp(1.0, 16384.0);
+                        let p = serde_json::json!({ "format": "png", "captureBeyondViewport": true, "clip": { "x": 0, "y": 0, "width": w, "height": h, "scale": 1 } });
+                        cdp(&core2, "Page.captureScreenshot", p, finish);
+                    }
+                    Err(e) => finish(Err(e)),
+                });
+            } else {
+                cdp(&core, "Page.captureScreenshot", serde_json::json!({ "format": "png" }), finish);
+            }
+        }
+    })
+    .await
+}
+
+/// The page's text for an AI client: its title, address, main text without menus, and its links (`max` characters
+/// of text at most). Read by the app's own script; a client never sends one.
+const READ_JS: &str = r#"(()=>{const max=__MAX__;const root=document.querySelector('main,article,[role=main]')||document.body;if(!root)return{title:document.title,url:location.href,text:'',truncated:false,links:[]};const c=root.cloneNode(true);c.querySelectorAll('nav,header,footer,aside,script,style,noscript,template,svg,iframe,form,button,[role=navigation],[role=banner],[role=contentinfo],[aria-hidden=true],[hidden]').forEach(e=>e.remove());c.querySelectorAll('p,div,li,h1,h2,h3,h4,h5,h6,tr,br,section,article,pre,blockquote,dt,dd,figcaption').forEach(e=>e.append('\n'));const text=(c.textContent||'').replace(/[ \t ]+/g,' ').replace(/ ?\n ?/g,'\n').replace(/\n{3,}/g,'\n\n').trim();const seen=new Set(),links=[];for(const a of root.querySelectorAll('a[href]')){const u=a.href;if(!/^https?:/i.test(u)||seen.has(u))continue;seen.add(u);links.push({text:(a.innerText||a.title||'').replace(/\s+/g,' ').trim().slice(0,120),url:u});if(links.length>=200)break}return{title:document.title,url:location.href,text:text.slice(0,max),truncated:text.length>max,links}})()"#;
+
+#[tauri::command]
+pub async fn browser_read(app: AppHandle, id: u32, max: usize) -> Result<serde_json::Value, String> {
+    on_ui(&app, move |app, tx| {
+        let Some((_, core)) = ready_view(app, id) else {
+            let _ = tx.send(Err("no page".into()));
+            return;
+        };
+        let js = READ_JS.replace("__MAX__", &max.clamp(1000, 200_000).to_string());
+        let tx2 = tx.clone();
+        let r = unsafe {
+            core.ExecuteScript(
+                &HSTRING::from(js),
+                &ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+                    let _ = tx2.send(hr.map_err(|e| e.to_string()).and_then(|_| serde_json::from_str(&json).map_err(err)));
+                    Ok(())
+                })),
+            )
+        };
+        if let Err(e) = r {
+            let _ = tx.send(Err(e.to_string()));
+        }
+    })
+    .await
+}
+
 /// Everything a tab listens to.
 fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWebView2, env: &ICoreWebView2Environment) -> windows::core::Result<()> {
     let mut tok = 0i64;
@@ -570,6 +755,19 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
             })),
             &mut tok,
         )?;
+
+        // the app's own items at the end of a page's right-click menu (to the Downloader, Paint and the video project)
+        if let (Ok(c11), Ok(env9)) = (core.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>()) {
+            let a = app.clone();
+            c11.add_ContextMenuRequested(
+                &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let _ = own_menu(&a, id, &env9, &args);
+                    Ok(())
+                })),
+                &mut tok,
+            )?;
+        }
 
         // what the blocker hides on the page: once its document is read, and again when it has loaded
         if let Ok(c2) = core.cast::<ICoreWebView2_2>() {

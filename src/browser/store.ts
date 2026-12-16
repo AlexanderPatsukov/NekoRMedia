@@ -45,9 +45,11 @@ export interface Prefs {
   bar: boolean;
   /** hidden tabs go to sleep after a while */
   sleep: boolean;
+  /** the app's own links (help, sites in the other programs) open here and not in the Windows browser */
+  appLinks: boolean;
 }
 const PREFS_KEY = "nv.browser.prefs";
-const DEFAULTS: Prefs = { home: "", startup: "restore", dlDir: "", dlAsk: false, passwords: true, autofill: true, suggest: false, bar: true, sleep: true };
+const DEFAULTS: Prefs = { home: "", startup: "restore", dlDir: "", dlAsk: false, passwords: true, autofill: true, suggest: false, bar: true, sleep: true, appLinks: false };
 
 export function prefs(): Prefs {
   try {

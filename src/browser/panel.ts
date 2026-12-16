@@ -3,12 +3,13 @@
 // the certificate warning and the permission bar are drawn here. App windows over the page: cover.ts.
 import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
-import { api, isTauri } from "../backend";
+import { api, isTauri, setOpenUrlHook } from "../backend";
 import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, isTyping, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { coverBrowser, coverTarget, isCovered, uncoverBrowser } from "./cover";
 import { adState, allowedOn, exceptionFor, onAdState, setAdblock, setSiteAllowed, siteOf, startAdblock } from "./adblock";
+import { grabVideo, paintImage, saveShot, sendMenuLabels, shotData, shotToEdit, videoPage } from "./links";
 import { attachOmni } from "./omni";
 import { bookmarkDialog, clearData, folderName, nodeMenu, newFolder, pageOf, pageTitle, pageUrl, renderPage, type PageCtx, type PageKind } from "./pages";
 import * as B from "./store";
@@ -105,11 +106,15 @@ let picEl: HTMLImageElement;
 let dlPanel: HTMLElement | null = null;
 let starBtn: HTMLButtonElement;
 let adBtn: HTMLButtonElement;
+let vidBtn: HTMLButtonElement;
 let barBm: HTMLElement;
 /** when each tab went out of sight (tabs asleep after a while) */
 const hiddenAt = new Map<number, number>();
 
 export const browserActive = () => shown;
+/** the tabs from last time are back (or a first tab is open): what comes from outside waits for it */
+let markReady: () => void = () => {};
+const ready = new Promise<void>((r) => (markReady = r));
 const cur = () => tabs.find((x) => x.id === active) ?? null;
 const byId = (id: number) => tabs.find((x) => x.id === id) ?? null;
 const engine = B.engine;
@@ -335,6 +340,14 @@ async function listenAll() {
     findCount.textContent = !findInput.value ? "" : n <= 0 ? tt("br.findNone") : tt("br.findN", { i: Math.min(n, Math.max(1, e.payload.index + 1)), n });
   });
   await listen<{ id: number; error: string }>("browser://failed", (e) => toast(tt("br.failed", { e: e.payload.error }), "error"));
+  await listen<{ id: number; action: string; url: string }>("browser://menu", (e) => {
+    const x = byId(e.payload.id);
+    if (!x) return;
+    const { action, url } = e.payload;
+    if (action === "paintImage") void paintImage(url, x.url);
+    else if (action === "grabLink" || action === "grabPage") grabVideo(url);
+    else if (action === "shotEdit") void shotToEdit(x, true);
+  });
 }
 
 function onTab(i: TabInfo) {
@@ -778,6 +791,18 @@ function mainMenu(e: MouseEvent) {
     { label: tt("br.find"), shortcut: "Ctrl+F", disabled: !page, run: openFind },
     { label: tt("br.print"), shortcut: "Ctrl+P", disabled: !page, run: () => x && void invoke("browser_print", { id: x.id }).catch(() => {}) },
     { label: tt("br.pdf"), disabled: !page, run: () => x && void savePdf(x) },
+    {
+      label: tt("br.shot"),
+      disabled: !page,
+      sub: () => [
+        { label: tt("br.shot.visEdit"), run: () => x && void shotToEdit(x, false) },
+        { label: tt("br.shot.fullEdit"), run: () => x && void shotToEdit(x, true) },
+        { sep: true },
+        { label: tt("br.shot.visSave"), run: () => x && void saveShot(x, false) },
+        { label: tt("br.shot.fullSave"), run: () => x && void saveShot(x, true) },
+      ],
+    },
+    { label: tt("br.vid"), disabled: !page, run: () => x && grabVideo(x.url) },
     { sep: true },
     { label: tt("br.page.history"), shortcut: "Ctrl+H", run: () => openPage("history", "new") },
     { label: tt("br.dl.title"), shortcut: "Ctrl+J", run: openDownloads },
@@ -1180,6 +1205,7 @@ function render() {
   starBtn.classList.toggle("on", marked);
   starBtn.title = `${marked ? tt("br.bm.edit") : tt("br.bm.add")} (Ctrl+D)`;
   renderAd(x);
+  vidBtn.hidden = !x || ownPage(x) || !videoPage(x.url);
   const z = Math.round((x?.zoom ?? 1) * 100);
   zoomBtn.hidden = !x || ownPage(x) || z === 100;
   zoomBtn.textContent = `${z}%`;
@@ -1371,7 +1397,8 @@ export function buildBrowser(): HTMLElement {
   popupBtn = h("button", { class: "br-popup", hidden: true, onclick: popupMenu }, icon("ban", 14)) as HTMLButtonElement;
   starBtn = h("button", { class: "br-star", hidden: true, onclick: () => doKey("bookmark") }, icon("star", 14)) as HTMLButtonElement;
   adBtn = h("button", { class: "br-ad", hidden: true, onclick: adClick, oncontextmenu: adMenu }) as HTMLButtonElement;
-  const addr = h("div", { class: "br-addrbox" }, siteBtn, addrEl, zoomBtn, popupBtn, adBtn, starBtn);
+  vidBtn = h("button", { class: "br-vid", hidden: true, title: tt("br.vidTip"), onclick: () => cur() && grabVideo(cur()!.url) }, icon("download", 13), h("span", {}, tt("br.vidShort"))) as HTMLButtonElement;
+  const addr = h("div", { class: "br-addrbox" }, siteBtn, addrEl, zoomBtn, popupBtn, vidBtn, adBtn, starBtn);
   dlBtn = iconButton("download", tt("br.downloads"), toggleDownloads, "br-dlbtn");
   dlBtn.hidden = true;
   barEl = h("div", { class: "br-bar" }, backBtn, fwdBtn, reloadBtn, homeBtn, addr, dlBtn, iconButton("more", tt("br.menu"), mainMenu));
@@ -1410,6 +1437,17 @@ export function buildBrowser(): HTMLElement {
     ]);
   });
   root = h("section", { class: "br", hidden: true, "aria-label": tt("ws.browser") }, stripEl, barEl, barBm, permEl, findEl, pageEl);
+  // a link dragged here from the app (a row in the Downloader, a link in a document): a new tab
+  root.addEventListener("dragover", (e) => {
+    if (e.dataTransfer?.types.some((k) => k === "text/uri-list" || k === "text/plain")) e.preventDefault();
+  });
+  root.addEventListener("drop", (e) => {
+    const text = e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain") || "";
+    const url = text.split(/\r?\n/).find((l) => l && !l.startsWith("#")) ?? "";
+    if (!url || (e.target as HTMLElement).closest(".br-addrbox, .br-strip, .br-bmbar")) return;
+    e.preventDefault();
+    pasteLink(url);
+  });
   attachOmni({
     input: addrEl,
     anchor: addr,
@@ -1440,7 +1478,9 @@ export function buildBrowser(): HTMLElement {
     void B.loadBookmarks();
     renderBar();
     setInterval(sleepTick, 30e3);
-    void listenAll().then(restore);
+    void listenAll()
+      .then(restore)
+      .finally(markReady);
   } else {
     pageEl.append(h("div", { class: "br-nt" }, h("div", { class: "br-nt-hint" }, tt("br.desktopOnly"))));
   }
@@ -1451,6 +1491,7 @@ export function showBrowser(v: boolean) {
   if (!root || shown === v) return;
   shown = v;
   root.hidden = !v;
+  if (v && isTauri()) sendMenuLabels();
   document.body.classList.toggle("br-on", v);
   if (!v) {
     leaveFull();
@@ -1459,3 +1500,94 @@ export function showBrowser(v: boolean) {
   render();
   syncShown();
 }
+
+// ------------------------------------------------------------------ the app's own links
+
+/** The app's links (help, a page in the Downloader or the Player) open in a tab here when the setting says so. */
+setOpenUrlHook((url) => {
+  if (!isTauri() || !B.prefs().appLinks || !/^https?:\/\//i.test(url)) return false;
+  window.dispatchEvent(new CustomEvent("nv-workspace", { detail: "browser" }));
+  void ready.then(() => newTab(url));
+  return true;
+});
+
+// ------------------------------------------------------------------ for AI apps (MCP)
+
+/** what an AI app sees of a tab: never a private one */
+const visible = (x: Tab | null): x is Tab => !!x && !x.private;
+/** tabs an AI app opened: it closes them without asking */
+const aiTabs = new Set<number>();
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function loaded(id: number, ms = 30_000) {
+  const end = Date.now() + ms;
+  await sleepMs(250);
+  while (Date.now() < end) {
+    const x = byId(id);
+    if (!x) throw new Error("the tab was closed");
+    if (!x.loading && x.url) return;
+    await sleepMs(200);
+  }
+}
+function aiTab(id: number | undefined): Tab {
+  const x = id === undefined ? (visible(cur()) ? cur() : null) : byId(id);
+  if (!visible(x)) throw new Error(id === undefined ? "no tab is open (or the shown tab is private)" : `no tab ${id}`);
+  if (ownPage(x) && !x.url) throw new Error("the tab shows the new tab page");
+  if (x.page || x.cert) throw new Error("the tab shows one of the browser's own pages");
+  return x;
+}
+const brief = (x: Tab) => ({ id: x.id, url: x.url, title: x.title, active: x.id === active, loading: x.loading || undefined, pinned: x.pinned || undefined });
+
+/** The Browser for the MCP tools: tabs, opening a page, its text and a picture of it. Nothing runs a script of the AI
+ * app's on a page, types or clicks there: the browser is signed in to the person's sites. Private tabs are not seen. */
+export const browserMcp = {
+  async ready() {
+    if (!isTauri()) throw new Error("the browser works in the desktop app only");
+    document.dispatchEvent(new CustomEvent("nv:needApp", { detail: "browser" }));
+    await ready;
+  },
+  tabs() {
+    return tabs.filter(visible).map(brief);
+  },
+  async open(input: string, inNew: boolean) {
+    const text = input.trim();
+    if (!text) throw new Error("an address or a search is required");
+    if (pageOf(text)) throw new Error("the browser's own pages are not open to AI apps");
+    const url = await invoke<string>("browser_resolve", { input: text, engine: engine() });
+    let x = visible(cur()) && !inNew ? cur()! : null;
+    if (x && x.pinned && !aiTabs.has(x.id)) x = null;
+    if (x) navigate(x, url);
+    else {
+      x = await newTab(url, false, false);
+      if (!x) throw new Error("the tab was not opened");
+      aiTabs.add(x.id);
+      x.loading = true;
+      await invoke("browser_load", { id: x.id });
+    }
+    await loaded(x.id);
+    return brief(byId(x.id) ?? x);
+  },
+  async read(id: number | undefined, max: number) {
+    const x = aiTab(id);
+    await invoke("browser_load", { id: x.id });
+    await loaded(x.id, 15_000);
+    return invoke<{ title: string; url: string; text: string; truncated: boolean; links: { text: string; url: string }[] }>("browser_read", { id: x.id, max });
+  },
+  async screenshot(id: number | undefined, full: boolean) {
+    const x = aiTab(id);
+    await invoke("browser_load", { id: x.id });
+    await loaded(x.id, 15_000);
+    return { tab: brief(x), png: await shotData(x.id, full) };
+  },
+  /** whether closing it needs the person's word (a tab of theirs, not one the AI app opened) */
+  theirs(id: number) {
+    const x = byId(id);
+    if (!visible(x)) throw new Error(`no tab ${id}`);
+    return aiTabs.has(id) ? null : x.title || x.url;
+  },
+  close(id: number) {
+    if (!visible(byId(id))) throw new Error(`no tab ${id}`);
+    aiTabs.delete(id);
+    closeTab(id);
+  },
+};

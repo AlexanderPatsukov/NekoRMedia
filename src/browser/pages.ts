@@ -633,7 +633,11 @@ function settingsPage(el: HTMLElement, ctx: PageCtx) {
         }),
         h("div", { class: "form-row" }, h("button", { class: "btn", onclick: () => void importDialog() }, tt("br.bm.import")), h("button", { class: "btn", onclick: () => void exportBookmarks() }, tt("br.bm.export"))),
       ),
-      section(tt("br.set.tabs"), check(tt("br.set.sleep"), p.sleep, (v) => B.setPrefs({ sleep: v }), tt("br.set.sleepD"))),
+      section(
+        tt("br.set.tabs"),
+        check(tt("br.set.sleep"), p.sleep, (v) => B.setPrefs({ sleep: v }), tt("br.set.sleepD")),
+        check(tt("br.set.appLinks"), p.appLinks, (v) => B.setPrefs({ appLinks: v }), tt("br.set.appLinksD")),
+      ),
     ),
   );
   void loadPerms();
