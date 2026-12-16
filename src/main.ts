@@ -343,6 +343,9 @@ function applyWorkspace(id: WsId) {
     ensureBuilt(a);
   }
   activeWs = id;
+  // which program is in front, for those who wait for one (the missing-media notice waits for the video editor)
+  document.documentElement.dataset.app = a ?? "home";
+  window.dispatchEvent(new Event("nv:app"));
   ws.hidden = fullTab(id);
   homeEl.hidden = id !== "home";
   // the home screen: the video stops, as it does under another program's tab

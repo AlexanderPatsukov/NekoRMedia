@@ -135,8 +135,22 @@ export function relinkDialog() {
   d.el.classList.add("dlg-wide");
 }
 
-/** After a project opens: one toast when files are missing. */
+/** After a project opens: one toast when files are missing, once the video editor is in front (the project opens
+ *  at every launch, also when the person works in another program and has no business with its files). */
+let waiting = false;
 export function reportMissing() {
+  if (document.documentElement.dataset.app !== "video") {
+    if (waiting) return;
+    waiting = true;
+    const seen = () => {
+      if (document.documentElement.dataset.app !== "video") return;
+      window.removeEventListener("nv:app", seen);
+      waiting = false;
+      reportMissing();
+    };
+    window.addEventListener("nv:app", seen);
+    return;
+  }
   const n = missingMedia().length;
   if (n && S.project) toast(t("relink.missing", { n }), "error", { label: t("relink.open"), run: () => relinkDialog() });
 }

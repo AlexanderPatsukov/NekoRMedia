@@ -1089,6 +1089,7 @@ pub fn run() {
             llm::llm_cancel,
             llm::translate_ms,
             llm::translate_google,
+            llm::fetch_image,
             browser::cmd::browser_options,
             browser::cmd::browser_clear_data,
             browser::cmd::browser_clear_site,

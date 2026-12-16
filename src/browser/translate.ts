@@ -338,10 +338,16 @@ export function stopImages(id: number) {
   changed();
 }
 
-async function onePicture(id: number, info: PicInfo, host: string): Promise<boolean> {
+async function onePicture(id: number, info: PicInfo, host: string, page: string): Promise<boolean> {
   let data = await inPage<string | null>(id, `L.imageData(${info.k}, 1600)`).catch(() => null);
+  // the page may not read a picture from another site (webtoons.com's are on pstatic.net): the program fetches it
+  // the way the page did, with the page as the referer
+  if (!data && /^https?:/.test(info.src)) {
+    const got = await invoke<string>("fetch_image", { url: info.src, referer: page }).catch(() => null);
+    if (got) data = await inPage<string | null>(id, `L.shrink(${JSON.stringify(got)}, 1600)`).catch(() => null);
+  }
   if (!data) {
-    // the page may not read a picture from another site: what shows on screen then (without our own layer)
+    // else what shows on screen (without our own layer), when it is all in sight
     if (info.vis < 0.9) return false;
     await inPage(id, "L.showImages(false)").catch(() => {});
     try {
@@ -366,6 +372,8 @@ export async function translateImages(id: number, url: string) {
   const host = hostOf(url);
   const tried = new Set<number>();
   let told = false;
+  let started = false;
+  let unread = false;
   try {
     while (!job.stop) {
       let list: PicInfo[];
@@ -384,8 +392,15 @@ export async function translateImages(id: number, url: string) {
         continue;
       }
       tried.add(next.k);
+      if (!started) {
+        started = true;
+        toast(tt("br.tr.reading"));
+      }
       try {
-        await onePicture(id, next, host);
+        if (!(await onePicture(id, next, host, url)) && !unread) {
+          unread = true;
+          toast(tt("br.tr.unread"), "error");
+        }
       } catch (e) {
         toast(tt("br.tr.failed", { e: String(e) }), "error");
         break;
@@ -406,7 +421,7 @@ export async function translateImageAt(id: number, url: string, x: number, y: nu
   if (!info) return void toast(tt("br.tr.noPic"), "error");
   toast(tt("br.tr.reading"));
   try {
-    await onePicture(id, info, hostOf(url));
+    if (!(await onePicture(id, info, hostOf(url), url))) toast(tt("br.tr.unread"), "error");
   } catch (e) {
     toast(tt("br.tr.failed", { e: String(e) }), "error");
   }

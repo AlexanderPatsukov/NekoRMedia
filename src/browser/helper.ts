@@ -3,7 +3,7 @@
 import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import { h, icon, iconButton, toast } from "../ui";
-import { aiPrefs, chat, models, setAiPrefs, type Msg, type ToolCall } from "./ai";
+import { aiPrefs, chat, modelName, models, setAiPrefs, type Msg, type ToolCall } from "./ai";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 
@@ -228,7 +228,7 @@ async function fillModels() {
   const p = aiPrefs();
   try {
     const all = await models(true);
-    modelSel.replaceChildren(h("option", { value: "" }, tt("br.ai.auto")), ...all.map((m) => h("option", { value: m.id }, m.id)));
+    modelSel.replaceChildren(h("option", { value: "" }, tt("br.ai.auto")), ...all.map((m) => h("option", { value: m.id }, m.loaded ? `${modelName(m)} · ${tt("br.set.ai.loaded")}` : modelName(m))));
     modelSel.value = all.some((m) => m.id === p.model) ? p.model : "";
   } catch {
     modelSel.replaceChildren(h("option", { value: "" }, tt("br.ai.noServer")));
