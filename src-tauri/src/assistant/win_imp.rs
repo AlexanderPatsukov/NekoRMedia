@@ -522,6 +522,67 @@ pub fn ui_tree(window: i64, max: usize, find: Option<String>) -> Result<Value> {
     })
 }
 
+/// The windows shown now (not this app's own) and the one in front, for the watching: (id, title, program, minimized).
+pub fn snapshot() -> (Vec<(i64, String, String, bool)>, i64) {
+    let own = std::process::id();
+    let fg = unsafe { GetForegroundWindow() };
+    let list = crate::capture::open_windows()
+        .into_iter()
+        .filter(|(_, h)| pid_of(HWND(*h as *mut _)) != own)
+        .map(|(w, h)| (h as i64, w.title, w.exe, w.minimized))
+        .collect();
+    (list, fg.0 as isize as i64)
+}
+
+/// The elements of a window whose name or value has the text (at most 5, as role "name"), without touching the
+/// numbers the last ui_tree gave; a password box's value is never read.
+pub fn ui_has(window: i64, text: &str) -> Result<Vec<String>> {
+    let f = text.trim().to_lowercase();
+    if f.is_empty() {
+        return Err("give text".into());
+    }
+    let h = hwnd(window);
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        return Err("that window is gone: list the windows again".into());
+    }
+    if pid_of(h) == std::process::id() {
+        return Err("that is this app's own window: use the app's tools for it".into());
+    }
+    on_uia(move |u| unsafe {
+        let root = u.auto.ElementFromHandle(hwnd(window)).map_err(er)?;
+        let walker = u.auto.ControlViewWalker().map_err(er)?;
+        let end = Instant::now() + Duration::from_secs(4);
+        let mut found = Vec::new();
+        let mut stack: Vec<(IUIAutomationElement, u32)> = Vec::new();
+        if let Ok(c) = walker.GetFirstChildElement(&root) {
+            stack.push((c, 0));
+        }
+        while let Some((e, level)) = stack.pop() {
+            if found.len() >= 5 || Instant::now() > end {
+                break;
+            }
+            if let Ok(next) = walker.GetNextSiblingElement(&e) {
+                stack.push((next, level));
+            }
+            if !e.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                let name = bstr(e.CurrentName());
+                let password = e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+                if name.to_lowercase().contains(&f) || (!password && el_value(&e).is_some_and(|v| v.to_lowercase().contains(&f))) {
+                    let role = role_name(e.CurrentControlType().map(|c| c.0).unwrap_or(0));
+                    let name: String = name.chars().take(100).collect();
+                    found.push(format!("{role} \"{}\"", name.replace('\n', " ")));
+                }
+            }
+            if level < 30 {
+                if let Ok(c) = walker.GetFirstChildElement(&e) {
+                    stack.push((c, level + 1));
+                }
+            }
+        }
+        Ok(found)
+    })
+}
+
 pub fn ui_facts(id: usize) -> Result<Value> {
     on_uia(move |u| {
         let e = u.refs.get(id.wrapping_sub(1)).cloned().ok_or("no element with that number: read the window again (ui_tree)")?;

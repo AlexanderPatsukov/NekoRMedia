@@ -8,6 +8,7 @@ pub mod models;
 pub mod rules;
 pub mod shell;
 pub mod whisper;
+pub mod watch;
 pub mod win;
 
 use crate::browser::adblock::same_site;
