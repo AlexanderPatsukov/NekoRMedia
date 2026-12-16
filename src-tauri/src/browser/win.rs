@@ -97,6 +97,8 @@ struct Ui {
     asking: HashMap<u32, (u32, ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Deferral)>,
     /// the words of the app's own items in a page's right-click menu, in the person's language
     menu_labels: HashMap<String, String>,
+    /// a hidden page that holds the profile for extensions while no tab has a page
+    keeper: Option<ICoreWebView2Controller>,
 }
 
 thread_local! {
@@ -708,6 +710,221 @@ pub async fn browser_read(app: AppHandle, id: u32, max: usize) -> Result<serde_j
         if let Err(e) = r {
             let _ = tx.send(Err(e.to_string()));
         }
+    })
+    .await
+}
+
+// ------------------------------------------------------------ extensions
+
+use super::extensions::{self, ExtInfo};
+
+/// The browser's profile, where extensions live: from any page that is not private, or from a hidden page of its own
+/// when none is open yet.
+fn profile7(app: &AppHandle) -> Result<ICoreWebView2Profile7> {
+    let open = with_ui(|u| u.tabs.values().find(|t| !t.private && t.view.is_some()).and_then(|t| t.view.as_ref().map(|v| v.1.clone()))).flatten();
+    let core = match open {
+        Some(c) => c,
+        None => match with_ui(|u| u.keeper.clone()).flatten() {
+            Some(k) => unsafe { k.CoreWebView2() }.map_err(err)?,
+            None => {
+                let env = environment(app)?;
+                let parent = main_hwnd(app)?;
+                let (tx, rx) = mpsc::channel();
+                let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
+                    let _ = tx.send(hr.and_then(|_| c.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))));
+                    Ok(())
+                }));
+                unsafe {
+                    let env10: ICoreWebView2Environment10 = env.cast().map_err(err)?;
+                    let opts = env10.CreateCoreWebView2ControllerOptions().map_err(err)?;
+                    opts.SetIsInPrivateModeEnabled(false).map_err(err)?;
+                    env10.CreateCoreWebView2ControllerWithOptions(parent, &opts, &handler).map_err(err)?;
+                }
+                let ctrl = wait_with_pump(rx).map_err(err)?.map_err(err)?;
+                unsafe {
+                    let _ = ctrl.SetIsVisible(false);
+                }
+                with_ui(|u| u.keeper = Some(ctrl.clone()));
+                unsafe { ctrl.CoreWebView2() }.map_err(err)?
+            }
+        },
+    };
+    unsafe { core.cast::<ICoreWebView2_13>().and_then(|c| c.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile7>()) }
+        .map_err(|_| "this WebView2 has no extensions: update Microsoft Edge WebView2 Runtime".to_string())
+}
+
+fn ext_info(app: &AppHandle, e: &ICoreWebView2BrowserExtension, lang: &str) -> ExtInfo {
+    let (id, name, on) = unsafe { (pwstr(|p| e.Id(p)), pwstr(|p| e.Name(p)), flag(|b| e.IsEnabled(b))) };
+    let reg = extensions::registry(app);
+    let dir = reg.get(&id).cloned();
+    ExtInfo::of(id, name, on, dir.as_ref(), lang)
+}
+
+/// Runs `f` with every extension in the profile.
+fn with_exts(app: &AppHandle, tx: mpsc::Sender<Result<serde_json::Value>>, f: impl FnOnce(&AppHandle, Vec<ICoreWebView2BrowserExtension>, mpsc::Sender<Result<serde_json::Value>>) + 'static) {
+    let p = match profile7(app) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tx.send(Err(e));
+            return;
+        }
+    };
+    let a = app.clone();
+    let tx2 = tx.clone();
+    let r = unsafe {
+        p.GetBrowserExtensions(&ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+            match hr.map_err(|e| e.to_string()).and_then(|_| list.ok_or_else(|| "no list".to_string())) {
+                Ok(list) => {
+                    let mut n = 0u32;
+                    let _ = list.Count(&mut n);
+                    let all = (0..n).filter_map(|i| list.GetValueAtIndex(i).ok()).collect();
+                    f(&a, all, tx2);
+                }
+                Err(e) => {
+                    let _ = tx2.send(Err(e));
+                }
+            }
+            Ok(())
+        })))
+    };
+    if let Err(e) = r {
+        let _ = tx.send(Err(e.to_string()));
+    }
+}
+
+fn find_ext(all: Vec<ICoreWebView2BrowserExtension>, id: &str) -> Option<ICoreWebView2BrowserExtension> {
+    all.into_iter().find(|e| unsafe { pwstr(|p| e.Id(p)) } == id)
+}
+
+/// The extensions in the browser's profile.
+#[tauri::command]
+pub async fn browser_ext_list(app: AppHandle, lang: String) -> Result<serde_json::Value> {
+    on_ui(&app, move |app, tx| {
+        with_exts(app, tx, move |app, all, tx| {
+            let list: Vec<ExtInfo> = all.iter().map(|e| ext_info(app, e, &lang)).collect();
+            let _ = tx.send(serde_json::to_value(list).map_err(err));
+        })
+    })
+    .await
+}
+
+/// Installs an extension: `kind` "dir" (an unpacked folder), "crx" (a .crx file) or "store" (a Chrome Web Store
+/// address or id). It is copied into the browser's folder first and loaded from there.
+#[tauri::command]
+pub async fn browser_ext_install(app: AppHandle, kind: String, value: String, lang: String) -> Result<serde_json::Value> {
+    let a = app.clone();
+    let folder = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf> {
+        match kind.as_str() {
+            "dir" => extensions::from_folder(&a, std::path::Path::new(&value)),
+            "crx" => extensions::from_crx(&a, &std::fs::read(&value).map_err(err)?),
+            "store" => {
+                let id = extensions::store_id(&value).ok_or("not a Chrome Web Store address")?;
+                extensions::from_crx(&a, &extensions::fetch_store(&id)?)
+            }
+            _ => Err("unknown kind".into()),
+        }
+    })
+    .await
+    .map_err(err)??;
+    on_ui(&app, move |app, tx| {
+        let p = match profile7(app) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        };
+        let a = app.clone();
+        let tx2 = tx.clone();
+        let f2 = folder.clone();
+        let r = unsafe {
+            p.AddBrowserExtension(
+                &HSTRING::from(folder.as_os_str()),
+                &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+                    let out = hr.map_err(|e| e.to_string()).and_then(|_| ext.ok_or_else(|| "no extension".to_string())).map(|ext| {
+                        let id = pwstr(|p| ext.Id(p));
+                        let mut reg = extensions::registry(&a);
+                        // the same extension installed again: its old copy goes
+                        if let Some(old) = reg.insert(id, f2.clone()).filter(|o| *o != f2) {
+                            if old.starts_with(extensions::dir(&a)) {
+                                let _ = std::fs::remove_dir_all(old);
+                            }
+                        }
+                        extensions::set_registry(&a, &reg);
+                        ext_info(&a, &ext, &lang)
+                    });
+                    if out.is_err() && !extensions::registry(&a).values().any(|d| *d == f2) {
+                        let _ = std::fs::remove_dir_all(&f2);
+                    }
+                    let _ = tx2.send(out.and_then(|i| serde_json::to_value(i).map_err(err)));
+                    Ok(())
+                })),
+            )
+        };
+        if let Err(e) = r {
+            let _ = tx.send(Err(e.to_string()));
+        }
+    })
+    .await
+}
+
+/// Turns an extension on or off (it stays installed).
+#[tauri::command]
+pub async fn browser_ext_enable(app: AppHandle, id: String, on: bool) -> Result<serde_json::Value> {
+    on_ui(&app, move |app, tx| {
+        with_exts(app, tx, move |_, all, tx| {
+            let Some(e) = find_ext(all, &id) else {
+                let _ = tx.send(Err("no such extension".into()));
+                return;
+            };
+            let tx2 = tx.clone();
+            let r = unsafe {
+                e.Enable(
+                    on,
+                    &BrowserExtensionEnableCompletedHandler::create(Box::new(move |hr| {
+                        let _ = tx2.send(hr.map(|_| serde_json::Value::Null).map_err(|e| e.to_string()));
+                        Ok(())
+                    })),
+                )
+            };
+            if let Err(e) = r {
+                let _ = tx.send(Err(e.to_string()));
+            }
+        })
+    })
+    .await
+}
+
+/// Removes an extension from the profile and its copy from the browser's folder.
+#[tauri::command]
+pub async fn browser_ext_remove(app: AppHandle, id: String) -> Result<serde_json::Value> {
+    on_ui(&app, move |app, tx| {
+        with_exts(app, tx, move |app, all, tx| {
+            let Some(e) = find_ext(all, &id) else {
+                let _ = tx.send(Err("no such extension".into()));
+                return;
+            };
+            let a = app.clone();
+            let tx2 = tx.clone();
+            let r = unsafe {
+                e.Remove(&BrowserExtensionRemoveCompletedHandler::create(Box::new(move |hr| {
+                    if hr.is_ok() {
+                        let mut reg = extensions::registry(&a);
+                        if let Some(d) = reg.remove(&id) {
+                            if d.starts_with(extensions::dir(&a)) {
+                                let _ = std::fs::remove_dir_all(d);
+                            }
+                            extensions::set_registry(&a, &reg);
+                        }
+                    }
+                    let _ = tx2.send(hr.map(|_| serde_json::Value::Null).map_err(|e| e.to_string()));
+                    Ok(())
+                })))
+            };
+            if let Err(e) = r {
+                let _ = tx.send(Err(e.to_string()));
+            }
+        })
     })
     .await
 }
@@ -1889,6 +2106,11 @@ pub fn parent_moved(app: &AppHandle) {
 
 /// The app is closing: downloads stop and their half-written files go.
 pub fn shutdown() {
+    if let Some(k) = with_ui(|u| u.keeper.take()).flatten() {
+        unsafe {
+            let _ = k.Close();
+        }
+    }
     let all: Vec<(ICoreWebView2DownloadOperation, PathBuf, bool)> =
         with_ui(|u| u.downloads.values().map(|d| (d.op.clone(), d.path.clone(), d.info.state == "done")).collect()).unwrap_or_default();
     for (op, path, done) in all {

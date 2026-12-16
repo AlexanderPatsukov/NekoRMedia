@@ -9,6 +9,7 @@ import { t, type I18nKey } from "../i18n";
 import { dialog, h, icon, iconButton, isTyping, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { coverBrowser, coverTarget, isCovered, uncoverBrowser } from "./cover";
 import { adState, allowedOn, exceptionFor, onAdState, setAdblock, setSiteAllowed, siteOf, startAdblock } from "./adblock";
+import { extPage, exts, loadExts, onExts, removeExt, setExtEnabled } from "./extensions";
 import { grabVideo, paintImage, saveShot, sendMenuLabels, shotData, shotToEdit, videoPage } from "./links";
 import { attachOmni } from "./omni";
 import { bookmarkDialog, clearData, folderName, nodeMenu, newFolder, pageOf, pageTitle, pageUrl, renderPage, type PageCtx, type PageKind } from "./pages";
@@ -107,6 +108,7 @@ let dlPanel: HTMLElement | null = null;
 let starBtn: HTMLButtonElement;
 let adBtn: HTMLButtonElement;
 let vidBtn: HTMLButtonElement;
+let extBar: HTMLElement;
 let barBm: HTMLElement;
 /** when each tab went out of sight (tabs asleep after a while) */
 const hiddenAt = new Map<number, number>();
@@ -837,6 +839,42 @@ async function savePdf(x: Tab) {
   }
 }
 
+/** The buttons of the extensions that are on, right of the address bar. WebView2 has no popup window for them: the
+ * popup page opens as a tab (it works for most, though a page that asks for "the current tab" sees itself). */
+function renderExts() {
+  if (!extBar) return;
+  const on = exts().filter((e) => e.enabled && (e.popup || e.options));
+  extBar.replaceChildren(
+    ...on.map((e) => {
+      const page = e.popup || e.options;
+      const b = h(
+        "button",
+        {
+          class: "br-ext",
+          title: `${e.name}\n${tt(e.popup ? "br.ext.popupTip" : "br.ext.optionsTip")}`,
+          onclick: () => void newTab(extPage(e, page)),
+          oncontextmenu: (ev: MouseEvent) => {
+            ev.preventDefault();
+            showMenu(ev.clientX, ev.clientY, [
+              { label: e.name, disabled: true },
+              { sep: true },
+              ...(e.popup ? [{ label: tt("br.ext.openPopup"), run: () => void newTab(extPage(e, e.popup)) }] : []),
+              ...(e.options ? [{ label: tt("br.ext.options"), run: () => void newTab(extPage(e, e.options)) }] : []),
+              { label: tt("br.ext.turnOff"), run: () => void setExtEnabled(e, false) },
+              { label: tt("br.ext.remove"), run: () => removeExt(e) },
+              { sep: true },
+              { label: tt("br.ext.manage"), run: () => openPage("settings", "new") },
+            ]);
+          },
+        },
+        e.icon ? h("img", { src: e.icon, alt: "" }) : h("span", { class: "br-ext-l" }, e.name.slice(0, 1).toUpperCase()),
+      );
+      return b;
+    }),
+  );
+  extBar.hidden = !on.length;
+}
+
 function siteMenu(e: MouseEvent) {
   const x = cur();
   if (!x || ownPage(x)) return;
@@ -1399,9 +1437,11 @@ export function buildBrowser(): HTMLElement {
   adBtn = h("button", { class: "br-ad", hidden: true, onclick: adClick, oncontextmenu: adMenu }) as HTMLButtonElement;
   vidBtn = h("button", { class: "br-vid", hidden: true, title: tt("br.vidTip"), onclick: () => cur() && grabVideo(cur()!.url) }, icon("download", 13), h("span", {}, tt("br.vidShort"))) as HTMLButtonElement;
   const addr = h("div", { class: "br-addrbox" }, siteBtn, addrEl, zoomBtn, popupBtn, vidBtn, adBtn, starBtn);
+  extBar = h("div", { class: "br-exts" });
+  onExts(renderExts);
   dlBtn = iconButton("download", tt("br.downloads"), toggleDownloads, "br-dlbtn");
   dlBtn.hidden = true;
-  barEl = h("div", { class: "br-bar" }, backBtn, fwdBtn, reloadBtn, homeBtn, addr, dlBtn, iconButton("more", tt("br.menu"), mainMenu));
+  barEl = h("div", { class: "br-bar" }, backBtn, fwdBtn, reloadBtn, homeBtn, addr, extBar, dlBtn, iconButton("more", tt("br.menu"), mainMenu));
 
   findInput = h("input", { type: "text", spellcheck: false, placeholder: tt("br.findPh"), "aria-label": tt("br.findPh") }) as HTMLInputElement;
   findInput.addEventListener("input", runFind);
@@ -1480,7 +1520,8 @@ export function buildBrowser(): HTMLElement {
     setInterval(sleepTick, 30e3);
     void listenAll()
       .then(restore)
-      .finally(markReady);
+      .finally(markReady)
+      .then(loadExts);
   } else {
     pageEl.append(h("div", { class: "br-nt" }, h("div", { class: "br-nt-hint" }, tt("br.desktopOnly"))));
   }
@@ -1534,6 +1575,8 @@ function aiTab(id: number | undefined): Tab {
   if (!visible(x)) throw new Error(id === undefined ? "no tab is open (or the shown tab is private)" : `no tab ${id}`);
   if (ownPage(x) && !x.url) throw new Error("the tab shows the new tab page");
   if (x.page || x.cert) throw new Error("the tab shows one of the browser's own pages");
+  // an extension's own page can hold what it keeps (a password manager's vault)
+  if (/^chrome-extension:/i.test(x.url)) throw new Error("extension pages are not open to AI apps");
   return x;
 }
 const brief = (x: Tab) => ({ id: x.id, url: x.url, title: x.title, active: x.id === active, loading: x.loading || undefined, pinned: x.pinned || undefined });
@@ -1554,6 +1597,7 @@ export const browserMcp = {
     if (!text) throw new Error("an address or a search is required");
     if (pageOf(text)) throw new Error("the browser's own pages are not open to AI apps");
     const url = await invoke<string>("browser_resolve", { input: text, engine: engine() });
+    if (/^chrome-extension:/i.test(url)) throw new Error("extension pages are not open to AI apps");
     let x = visible(cur()) && !inNew ? cur()! : null;
     if (x && x.pinned && !aiTabs.has(x.id)) x = null;
     if (x) navigate(x, url);
