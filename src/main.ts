@@ -11,6 +11,7 @@ import { browserActive, browserConfirmClose, browserDrop, browserKey, buildBrows
 import { buildConvert, convertActive, convertConfirmClose, convertDrop, convertPaste, showConvert } from "./convert/panel";
 import { buildVoice, showVoice, voiceActive } from "./voice/panel";
 import { assistantActive, buildAssistant, showAssistant } from "./assistant/panel";
+import { startAssistantWidget } from "./assistant/widget";
 import { voiceHasHotkey } from "./voice/live";
 import { buildDocs, docsActive, docsConfirmClose, docsDirty, docsDrop, showDocs } from "./office/docs";
 import { buildSheets, sheetsActive, sheetsConfirmClose, sheetsDirty, sheetsDrop, showSheets } from "./office/sheets";
@@ -1021,6 +1022,8 @@ emit("project", "selection", "time", "status", "media", "tool");
   if (captureHasHotkeys()) ensureBuilt("capture");
   // and so is the Voice tab for the live voice's hotkey
   if (voiceHasHotkey()) ensureBuilt("voice");
+  // the Assistant's face over other programs and its system-wide keys
+  void startAssistantWidget();
   // pictures follow the project's autosave rhythm (a Paint never made has none, and must not clear the saved ones)
   setInterval(() => {
     if (autosaveOpts().every > 0 && built.has("paint")) void paintAutosave();

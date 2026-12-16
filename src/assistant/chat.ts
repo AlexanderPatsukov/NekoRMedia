@@ -1,4 +1,4 @@
-// The Assistant's mind, shared by its tab, the Browser's side panel (and later its widget): the talks, the loop with
+// The Assistant's mind, shared by its tab, the Browser's side panel and its widget (widget.ts): the talks, the loop with
 // the model and its tools (the model calls tools until it answers in words, 30 steps at most), and the person's say
 // over risky steps. The views only draw what is here and listen for changes.
 import { log } from "../applog";

@@ -1,0 +1,183 @@
+/* The Assistant's widget: a see-through window holding a round face (folded), a capsule (folded, at work) or a small
+   talk (unfolded). The app's colours and Inter; dark, or light with Windows in light mode. Only transform and
+   opacity are animated, and nothing moves with "reduce motion" on. */
+:root {
+  --bg: rgba(30, 30, 32, 0.97);
+  --bg-2: #2b2b2e;
+  --raised: #333337;
+  --hover: #3b3b40;
+  --line: #3a3a3f;
+  --text: #e4e4e6;
+  --text-2: #a3a3a8;
+  --text-3: #85858b;
+  --blue: #2d8ceb;
+  --blue-hi: #4ea0f0;
+  --violet: #b07cff;
+  --danger: #e5534b;
+  --ok: #5fbf7f;
+  --core: #1d1d20;
+  --shade: rgba(0, 0, 0, 0.45);
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: rgba(250, 250, 252, 0.98);
+    --bg-2: #f0f0f3;
+    --raised: #e7e7ec;
+    --hover: #dedee5;
+    --line: #d6d6dd;
+    --text: #1d1d22;
+    --text-2: #5c5c66;
+    --text-3: #7a7a84;
+    --blue: #1f7ad6;
+    --blue-hi: #2d8ceb;
+    --violet: #8b55e6;
+    --danger: #c9392f;
+    --ok: #2f9a55;
+    --core: #ffffff;
+    --shade: rgba(20, 20, 40, 0.22);
+    color-scheme: light;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; overflow: hidden; background: transparent; }
+body {
+  color: var(--text);
+  font: 400 12.5px/1.4 "Inter Variable", "Segoe UI", system-ui, sans-serif;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+button, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 1.5px solid var(--blue); outline-offset: 1px; }
+.ic { display: block; flex: none; }
+#asw, .asw { height: 100%; }
+.asw { position: relative; }
+
+/* ---------------------------------------------------------------- folded: the face (and the capsule at work) */
+.asw-folded { position: absolute; inset: 0; display: flex; flex-direction: row-reverse; align-items: center; }
+.asw.left .asw-folded { flex-direction: row; }
+.asw.open .asw-folded { opacity: 0; pointer-events: none; }
+/* the capsule's pill behind the face and its words */
+.asw-folded::before {
+  content: ""; position: absolute; inset: 8px 6px; border-radius: 999px; background: var(--bg); border: 1px solid var(--line);
+  box-shadow: 0 3px 10px var(--shade); opacity: 0; transform: scaleX(0.4); transform-origin: right center;
+  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.asw.left .asw-folded::before { transform-origin: left center; }
+.asw.cap .asw-folded::before { opacity: 1; transform: none; }
+.asw-cap-t {
+  position: relative; flex: 1; min-width: 0; padding: 0 4px 0 16px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-weight: 550; color: var(--text); opacity: 0; transform: translateX(6px); transition: opacity 0.16s ease, transform 0.2s ease;
+}
+.asw.left .asw-cap-t { padding: 0 16px 0 4px; transform: translateX(-6px); }
+.asw.cap .asw-cap-t { opacity: 1; transform: none; transition-delay: 0.08s; }
+.asw.cap .asw-folded { cursor: pointer; touch-action: none; }
+
+.asw-face {
+  position: relative; flex: none; width: 64px; height: 64px; padding: 0; border: 0; background: none; cursor: pointer;
+  display: grid; place-items: center; -webkit-tap-highlight-color: transparent; touch-action: none;
+}
+.asw-face > span { position: absolute; border-radius: 50%; pointer-events: none; }
+/* the soft light around it */
+.asw-glow { inset: 6px; background: radial-gradient(circle, color-mix(in srgb, var(--violet) 55%, transparent) 0%, transparent 70%); opacity: 0.45; }
+/* the coloured ring: violet into blue, turning while it thinks or acts */
+.asw-ring { inset: 9px; background: conic-gradient(from 0deg, var(--violet), var(--blue), #6fd3ff, var(--violet)); box-shadow: 0 3px 10px var(--shade); }
+.asw-flash { inset: 9px; border: 2px solid var(--ok); opacity: 0; }
+.asw-core {
+  position: relative; inset: auto; width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%;
+  background: var(--core); color: var(--violet);
+}
+.asw-face:hover .asw-ring { transform: scale(1.05); }
+.asw-face:active .asw-core { transform: scale(0.94); }
+.asw-ring, .asw-core { transition: transform 0.16s ease; }
+
+/* waiting: it breathes */
+.asw[data-phase="idle"] .asw-ring { animation: asw-breathe 4.2s ease-in-out infinite; }
+.asw[data-phase="idle"] .asw-glow { animation: asw-glow 4.2s ease-in-out infinite; }
+@keyframes asw-breathe { 50% { transform: scale(1.045); } }
+@keyframes asw-glow { 50% { opacity: 0.75; } }
+/* thinking: the ring shimmers round */
+.asw[data-phase="think"] .asw-ring { animation: asw-turn 1.4s linear infinite; }
+.asw[data-phase="think"] .asw-glow { opacity: 0.8; }
+.asw[data-phase="think"] .asw-core { color: var(--blue-hi); }
+@keyframes asw-turn { to { transform: rotate(360deg); } }
+/* acting: slower, with what it works with in the middle */
+.asw[data-phase="act"] .asw-ring { animation: asw-turn 2.6s linear infinite; }
+.asw[data-phase="act"] .asw-glow { opacity: 0.85; }
+.asw[data-phase="act"] .asw-core { color: var(--text); }
+/* waiting for a yes */
+.asw[data-phase="ask"] .asw-ring { background: conic-gradient(from 0deg, #f0b34a, var(--violet), #f0b34a); animation: asw-breathe 1.6s ease-in-out infinite; }
+.asw[data-phase="ask"] .asw-core { color: #f0b34a; }
+/* failed: red until it is looked at */
+.asw[data-phase="error"] .asw-ring { background: var(--danger); }
+.asw[data-phase="error"] .asw-glow { background: radial-gradient(circle, color-mix(in srgb, var(--danger) 60%, transparent) 0%, transparent 70%); opacity: 0.7; }
+.asw[data-phase="error"] .asw-core { color: var(--danger); }
+/* done: one flash */
+.asw[data-phase="done"] .asw-core { color: var(--ok); }
+.asw.flash .asw-flash { animation: asw-flash 0.9s ease-out; }
+@keyframes asw-flash { 0% { opacity: 0.9; transform: scale(1); } 100% { opacity: 0; transform: scale(1.5); } }
+
+/* ---------------------------------------------------------------- unfolded: the talk */
+.asw-panel {
+  position: absolute; inset: 6px; display: none; flex-direction: column; overflow: hidden;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 4px 14px var(--shade);
+  opacity: 0; transform: scale(0.96) translateY(6px); transform-origin: bottom right;
+  transition: opacity 0.16s ease, transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.asw.left .asw-panel { transform-origin: bottom left; }
+.asw.open .asw-panel { display: flex; }
+.asw.shown .asw-panel { opacity: 1; transform: none; }
+.asw-head { display: flex; align-items: center; gap: 4px; flex: none; height: 40px; padding: 0 6px 0 12px; border-bottom: 1px solid var(--line); cursor: default; }
+.asw-dot { flex: none; width: 10px; height: 10px; margin-right: 4px; border-radius: 50%; background: conic-gradient(var(--violet), var(--blue), var(--violet)); }
+.asw[data-phase="think"] .asw-dot, .asw[data-phase="act"] .asw-dot { animation: asw-turn 1.4s linear infinite; }
+.asw[data-phase="ask"] .asw-dot { background: #f0b34a; }
+.asw[data-phase="error"] .asw-dot { background: var(--danger); }
+.asw-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; font-size: 12.5px; }
+.asw-ib { display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--text-2); cursor: pointer; }
+.asw-ib:hover { background: var(--hover); color: var(--text); }
+
+.asw-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 12px; user-select: text; }
+.asw-list::-webkit-scrollbar { width: 8px; }
+.asw-list::-webkit-scrollbar-thumb { background: var(--raised); border-radius: 6px; }
+.asw-empty { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 6px; color: var(--text-3); text-align: center; }
+.asw-empty .ic { color: var(--violet); }
+.asw-empty p { margin: 0; max-width: 230px; }
+.asw-m { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.asw-m.me { align-self: flex-end; max-width: 85%; padding: 6px 10px; border-radius: 12px 12px 4px 12px; background: var(--blue); color: #fff; }
+.asw-m.ai { align-self: stretch; }
+.asw-m.tool { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-3); }
+.asw-m.tool .ic { color: var(--ok); }
+.asw-m.tool.bad, .asw-m.tool.bad .ic { color: var(--danger); }
+.asw-m.err { color: var(--danger); }
+.asw-m.note { color: var(--text-3); }
+.asw-spin { flex: none; width: 11px; height: 11px; border: 2px solid var(--line); border-top-color: var(--blue-hi); border-radius: 50%; animation: asw-turn 0.8s linear infinite; }
+.asw-dots { display: inline-flex; gap: 4px; padding: 4px 0; }
+.asw-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); animation: asw-dot 1s ease-in-out infinite; }
+.asw-dots i:nth-child(2) { animation-delay: 0.15s; }
+.asw-dots i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes asw-dot { 50% { opacity: 0.3; transform: translateY(-2px); } }
+
+/* the question, over the box */
+.asw-ask { flex: none; display: flex; flex-direction: column; gap: 6px; margin: 0 10px 8px; padding: 10px 12px; border: 1px solid #f0b34a; border-radius: 10px; background: var(--bg-2); }
+.asw-ask[hidden] { display: none; }
+.asw-ask p { margin: 0; max-height: 120px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.asw-ask-b { display: flex; justify-content: flex-end; gap: 6px; }
+.asw-btn { padding: 5px 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--raised); cursor: pointer; }
+.asw-btn:hover { background: var(--hover); }
+.asw-btn.primary { border-color: var(--blue); background: var(--blue); color: #fff; }
+.asw-btn.primary:hover { background: var(--blue-hi); }
+
+.asw-foot { flex: none; display: flex; align-items: flex-end; gap: 6px; margin: 0 10px; padding: 6px 6px 6px 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-2); }
+.asw-foot:focus-within { border-color: var(--blue); }
+.asw-in { flex: 1; min-height: 22px; max-height: 120px; padding: 2px 0; border: 0; outline: 0; resize: none; background: none; line-height: 1.4; user-select: text; }
+.asw-in::placeholder { color: var(--text-3); }
+.asw-go { display: grid; place-items: center; flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: var(--blue); color: #fff; cursor: pointer; }
+.asw-go:hover { background: var(--blue-hi); }
+.asw-go.stop { background: var(--raised); color: var(--text); }
+.asw-hint { flex: none; padding: 6px 12px 8px; color: var(--text-3); font-size: 11px; text-align: center; }
+.asw-hint:empty { padding: 0 0 8px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .asw *, .asw *::before { animation: none !important; transition: none !important; }
+  .asw-spin, .asw-dots i { opacity: 0.6; }
+}

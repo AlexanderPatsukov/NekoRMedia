@@ -30,6 +30,6 @@ export default defineConfig({
       ],
     },
   },
-  // two pages: the app, and the Player's desktop widget (a small window of its own)
-  build: { target: "es2022", sourcemap: false, rollupOptions: { input: { main: "index.html", widget: "widget.html" } } },
+  // three pages: the app, the Player's desktop widget and the Assistant's (small windows of their own)
+  build: { target: "es2022", sourcemap: false, rollupOptions: { input: { main: "index.html", widget: "widget.html", assistantWidget: "assistant-widget.html" } } },
 });
