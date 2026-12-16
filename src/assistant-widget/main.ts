@@ -5,12 +5,14 @@
 // talk: the last messages, the answer as it comes, a box to type in, Stop, and the "Allow?" question with its buttons.
 // The window is see-through around the face; it is dragged by the face (or the panel's head), sticks to the screen's
 // edges, and opens where it was left. Only transform and opacity move, and nothing moves with "reduce motion" on.
+// While the voice listens, the face shows a microphone and the capsule a wave with the words heard so far; an ear on
+// the face says the wake word is being listened for.
 import "@fontsource-variable/inter";
 import "./widget.css";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, PhysicalPosition, PhysicalSize, primaryMonitor } from "@tauri-apps/api/window";
 import { asstPrefs } from "../assistant/prefs";
-import { ASW_CMD, ASW_DO, ASW_FACE as FACE, ASW_POS_KEY, ASW_STATE, type AswAct, type AswCmd, type AswDo, type AswMsg, type AswState } from "../assistant/wproto";
+import { ASW_CMD, ASW_DO, ASW_FACE as FACE, ASW_POS_KEY, ASW_STATE, type AswAct, type AswCmd, type AswDo, type AswMsg, type AswState, type AswVoice } from "../assistant/wproto";
 import { t, type I18nKey } from "../i18n";
 import { h, icon, type IconName } from "../ui";
 
@@ -125,9 +127,12 @@ void win.onMoved(() => {
 const ACT_ICON: Record<AswAct, IconName> = { browser: "globe", page: "globe", files: "folder", windows: "layout", click: "pointer", keys: "keyboard", look: "eye", shell: "command", pc: "wrench", music: "headphones", app: "wand" };
 
 const core = h("span", { class: "asw-core" });
-const face = h("button", { class: "asw-face", type: "button", "aria-label": tt("ws.assistant") }, h("span", { class: "asw-glow" }), h("span", { class: "asw-ring" }), h("span", { class: "asw-flash" }), core) as HTMLButtonElement;
+const ear = h("span", { class: "asw-ear", title: tt("as.wg.wake") }, icon("ear", 10));
+const face = h("button", { class: "asw-face", type: "button", "aria-label": tt("ws.assistant") }, h("span", { class: "asw-glow" }), h("span", { class: "asw-ring" }), h("span", { class: "asw-flash" }), core, ear) as HTMLButtonElement;
+/** the voice's wave: a few bars that follow the level */
+const wave = () => h("span", { class: "asw-wave", "aria-hidden": "true" }, h("i"), h("i"), h("i"), h("i"), h("i"));
 const capText = h("span", { class: "asw-cap-t" });
-const folded = h("div", { class: "asw-folded" }, face, capText);
+const folded = h("div", { class: "asw-folded" }, face, wave(), capText);
 
 // a press that does not move unfolds; a press that moves drags the window (the face, or the capsule around it)
 let down: { x: number; y: number } | null = null;
@@ -181,14 +186,21 @@ const askBox = h(
 );
 const input = h("textarea", { class: "asw-in", rows: 1, placeholder: tt("as.wg.ph"), spellcheck: true }) as HTMLTextAreaElement;
 const goBtn = h("button", { class: "asw-go", type: "button" }) as HTMLButtonElement;
+const micBtn = h("button", { class: "asw-mic", type: "button", hidden: true, onclick: () => send({ cmd: "mic" }) }) as HTMLButtonElement;
+const voiceText = h("span", { class: "asw-voice-t", "aria-live": "polite" });
+const voiceBar = h("div", { class: "asw-voice", hidden: true }, wave(), voiceText);
 const hint = h("small", { class: "asw-hint" });
-const panel = h("div", { class: "asw-panel" }, head, list, askBox, h("div", { class: "asw-foot" }, input, goBtn), hint);
+const panel = h("div", { class: "asw-panel" }, head, list, askBox, voiceBar, h("div", { class: "asw-foot" }, input, micBtn, goBtn), hint);
 
 function grow() {
   input.style.height = "auto";
   input.style.height = `${Math.min(120, input.scrollHeight)}px`;
 }
+/** the voice is listening (or making out the last words) */
+const hearing = (v: AswVoice | undefined) => !!v && v.state !== "off";
 function go() {
+  // Enter while speaking: what was said goes now
+  if (hearing(st?.voice) && st?.voice.state !== "loading") return send({ cmd: "mic" });
   if (st?.busy) return send({ cmd: "stop" });
   const text = input.value.trim();
   if (!text) return;
@@ -272,7 +284,15 @@ function setCapsule(on: boolean) {
 let st: AswState | null = null;
 let lastPhase = "";
 
+function voiceLine(v: AswVoice): string {
+  if (v.state === "loading") return tt("as.wg.loading");
+  if (v.state === "think") return v.text || tt("as.wg.hearing");
+  if (v.state === "woke") return v.text || tt("as.wg.woke");
+  return v.text || tt("as.wg.listen");
+}
+
 function phaseLine(s: AswState): string {
+  if (hearing(s.voice)) return voiceLine(s.voice);
   if (s.phase === "ask") return tt("as.wg.asks");
   if (s.phase === "act" && s.act) return tt(`as.wg.act.${s.act}`);
   if (s.phase === "think") return tt("as.thinking");
@@ -313,8 +333,15 @@ function render() {
   const s = st;
   if (!s) return;
   root.dataset.phase = s.phase;
+  const v = s.voice;
+  const listening = hearing(v);
+  root.dataset.voice = v.state;
+  root.classList.toggle("hearing", listening);
+  root.classList.toggle("wake", v.wake);
+  // the level drives the wave (a style variable: only transforms move)
+  root.style.setProperty("--lv", String(Math.max(0, Math.min(1, v.level))));
   const line = phaseLine(s);
-  const ic: IconName = s.phase === "act" && s.act ? ACT_ICON[s.act] : s.phase === "error" ? "warn" : s.phase === "ask" ? "shield" : "sparkles";
+  const ic: IconName = listening ? "mic" : s.phase === "act" && s.act ? ACT_ICON[s.act] : s.phase === "error" ? "warn" : s.phase === "ask" ? "shield" : "sparkles";
   if (core.dataset.ic !== ic) {
     core.dataset.ic = ic;
     core.replaceChildren(icon(ic, 22));
@@ -332,6 +359,14 @@ function render() {
   goBtn.setAttribute("aria-label", goBtn.title);
   goBtn.classList.toggle("stop", s.busy);
   hint.textContent = keyHint;
+  voiceBar.hidden = !listening;
+  voiceText.textContent = listening ? voiceLine(v) : "";
+  micBtn.hidden = !v.can;
+  micBtn.replaceChildren(icon(listening ? "audioLines" : "mic", 15));
+  micBtn.classList.toggle("on", listening);
+  micBtn.title = listening ? tt("as.wg.micStop") : tt("as.wg.mic");
+  micBtn.setAttribute("aria-label", micBtn.title);
+  micBtn.setAttribute("aria-pressed", String(listening));
   // a question unfolds it (the keyboard stays with the program in front)
   if (s.phase === "ask" && lastPhase !== "ask") void unfold(false);
   // "done" plays its flash once
@@ -340,7 +375,7 @@ function render() {
     void root.offsetWidth;
     root.classList.add("flash");
   }
-  setCapsule(s.busy || s.phase === "ask");
+  setCapsule(s.busy || s.phase === "ask" || listening);
   lastPhase = s.phase;
 }
 
@@ -350,6 +385,13 @@ void listen<AswState>(ASW_STATE, (e) => {
 });
 void listen<AswDo>(ASW_DO, (e) => {
   const d = e.payload.do;
+  if (e.payload.do === "fill") {
+    // heard words that wait for Enter
+    input.value = e.payload.text;
+    grow();
+    void unfold(true);
+    return;
+  }
   if (d === "show" || d === "type") void unfold(true);
   else if (d === "toggle") {
     // folded or out of sight: unfold; unfolded: fold (or go away when the face is not wanted between uses)

@@ -1,10 +1,12 @@
 // The Assistant's settings, on the right of its tab: the model (shared with the Browser's translator), the access
-// mode, the groups of tools, and its widget with the two system-wide keys. The model's part was the Browser's settings before.
+// mode, the groups of tools, its widget with the two system-wide keys, and the voice (models, microphone, wake word). The model's part was the Browser's settings before.
 import * as AI from "../browser/ai";
 import { t, type I18nKey } from "../i18n";
 import { comboLabel, comboOf } from "../capconfig";
 import { h, iconButton, toast } from "../ui";
 import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type ToolGroup } from "./prefs";
+import { api } from "../backend";
+import { applyWake, cancelModel, fetchModel, modelName, modelToUse, pauseModel, refreshVoice, removeModel, restartWake, sizeText, suggestedModel, voiceErr, voiceInfo, type ModelState, type VoiceInfo } from "./voice";
 import { applyAssistantKeys, closeAssistantWidget, openAssistantWidget } from "./widget";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -124,6 +126,7 @@ export function settingsColumn(): HTMLElement {
       ),
     ),
     widgetSection(),
+    voiceSection(),
     banksSection(),
   );
 }
@@ -207,4 +210,135 @@ function banksSection(): HTMLElement {
   box.addEventListener("change", save);
   const reset = h("button", { class: "btn", onclick: () => ((box.value = DEFAULT_BANKS.join("\n")), save()) }, t("as.set.banksReset"));
   return h("div", { class: "as-set-sec" }, h("h3", {}, t("as.set.banks")), h("p", { class: "as-note" }, t("as.set.banksD")), box, h("div", {}, reset));
+}
+
+// ------------------------------------------------------------------ the voice
+/** one listener for the downloads' progress, for whichever voice section is on screen */
+const modelSubs = new Set<(m: ModelState) => void>();
+let modelWired = false;
+async function wireModels() {
+  if (modelWired) return;
+  modelWired = true;
+  const { listen } = await import("@tauri-apps/api/event");
+  await listen("asst-model", (e: { payload: ModelState }) => modelSubs.forEach((f) => f(e.payload)));
+}
+
+const LANGS = ["auto", "ru", "uk", "en", "de", "fr", "es", "it", "pl", "pt", "tr", "ja", "zh", "ko"];
+
+/** the speech models (download, pause, cancel, delete; the one to use), the language, the microphone, the talk key's
+ *  way, sending by itself, and the wake word */
+function voiceSection(): HTMLElement {
+  const body = h("div", { class: "as-vo" }, h("small", { class: "as-st" }, t("br.set.ai.checking")));
+  const sec = h("div", { class: "as-set-sec" }, h("h3", {}, t("as.set.voice")), h("p", { class: "as-note" }, t("as.set.voiceD")), body);
+  let info: VoiceInfo | null = null;
+  const list = h("div", { class: "as-vo-list", role: "radiogroup", "aria-label": t("as.vo.models") });
+
+  const act = (label: I18nKey, run: () => unknown, danger = false) =>
+    h("button", { class: `btn as-vo-btn${danger ? " danger" : ""}`, type: "button", onclick: () => void Promise.resolve(run()).catch((e) => toast(String(e), "error")) }, t(label));
+  const statusOf = (m: ModelState) => {
+    switch (m.state) {
+      case "ready":
+        return t("as.vo.ready");
+      case "getting":
+        return t("as.vo.getting", { got: sizeText(m.got), size: sizeText(m.size) });
+      case "paused":
+        return t("as.vo.paused", { got: sizeText(m.got), size: sizeText(m.size) });
+      case "checking":
+        return t("as.vo.checking");
+      case "error":
+        return t("as.vo.err", { e: voiceErr(m.error ?? "") });
+      default:
+        return sizeText(m.size);
+    }
+  };
+  const row = (m: ModelState): HTMLElement => {
+    const using = info ? modelToUse(info) === m.id : false;
+    const rec = info && suggestedModel(info.gpu) === m.id ? ` · ${t("as.vo.rec")}` : "";
+    const radio = h("input", {
+      type: "radio",
+      name: "as-vo-model",
+      checked: using,
+      disabled: m.state !== "ready",
+      onchange: () => {
+        setAsstPrefs({ voiceModel: m.id });
+        restartWake();
+        draw();
+      },
+    });
+    const buttons: HTMLElement[] = [];
+    if (m.state === "none" || m.state === "error") buttons.push(act("as.vo.get", () => fetchModel(m.id)));
+    if (m.state === "getting") buttons.push(act("as.vo.pause", () => pauseModel(m.id)), act("as.vo.cancel", () => cancelModel(m.id)));
+    if (m.state === "paused") buttons.push(act("as.vo.resume", () => fetchModel(m.id)), act("as.vo.cancel", () => cancelModel(m.id)));
+    if (m.state === "ready")
+      buttons.push(
+        act(
+          "as.vo.remove",
+          async () => {
+            if (!confirm(t("as.vo.removeQ", { name: modelName(m.id), size: sizeText(m.size) }))) return;
+            await removeModel(m.id);
+            restartWake();
+          },
+          true,
+        ),
+      );
+    const bar = m.state === "getting" || m.state === "paused" ? h("div", { class: "as-vo-bar" }, h("i", { style: `transform: scaleX(${m.size ? Math.min(1, m.got / m.size) : 0})` })) : null;
+    return h(
+      "div",
+      { class: `as-vo-m${m.state === "error" ? " bad" : ""}`, "data-id": m.id },
+      h("label", { class: "as-radio" }, radio, h("span", {}, h("b", {}, modelName(m.id)), h("small", {}, `${statusOf(m)}${rec}`))),
+      h("div", { class: "as-vo-b" }, ...buttons),
+      ...(bar ? [bar] : []),
+    );
+  };
+  const draw = () => {
+    if (info) list.replaceChildren(...info.models.map(row));
+  };
+
+  const p = asstPrefs();
+  const lang = h("select", { class: "sel grow", onchange: (e: Event) => (setAsstPrefs({ voiceLang: (e.target as HTMLSelectElement).value }), restartWake()) }, ...LANGS.map((l) => h("option", { value: l, selected: l === p.voiceLang }, l === "auto" ? t("as.vo.auto") : l.toUpperCase())));
+  const mic = h("select", { class: "sel grow", onchange: (e: Event) => (setAsstPrefs({ voiceMic: (e.target as HTMLSelectElement).value }), restartWake()) }, h("option", { value: "" }, t("as.vo.micSys")));
+  const mode = (v: "hold" | "pause", label: I18nKey, note: I18nKey) =>
+    h("label", { class: "as-radio" }, h("input", { type: "radio", name: "as-vo-mode", checked: p.voiceMode === v, onchange: () => setAsstPrefs({ voiceMode: v }) }), h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
+  const check = (on: boolean, label: I18nKey, note: I18nKey, set: (on: boolean) => void) =>
+    h("label", { class: "as-radio" }, h("input", { type: "checkbox", class: "chk", checked: on, onchange: (e: Event) => set((e.target as HTMLInputElement).checked) }), h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
+
+  void (async () => {
+    try {
+      info = await voiceInfo();
+    } catch (e) {
+      body.replaceChildren(h("small", { class: "as-st bad" }, String(e)));
+      return;
+    }
+    if (!info.built) {
+      body.replaceChildren(h("p", { class: "as-note" }, t("as.vo.nobuild")));
+      return;
+    }
+    draw();
+    const onModel = (m: ModelState) => {
+      if (!sec.isConnected) return void modelSubs.delete(onModel);
+      if (!info) return;
+      info.models = info.models.map((x) => (x.id === m.id ? m : x));
+      draw();
+      // a model came or went: the widget's microphone shows or hides
+      if (m.state === "ready" || m.state === "none") void refreshVoice();
+    };
+    modelSubs.add(onModel);
+    await wireModels();
+    body.replaceChildren(
+      h("span", { class: "as-vo-h" }, t("as.vo.models")),
+      list,
+      h("p", { class: "as-note as-vo-dir" }, t("as.vo.dir", { dir: info.dir })),
+      field(t("as.vo.lang"), lang),
+      field(t("as.vo.mic"), mic),
+      h("span", { class: "as-vo-h" }, t("as.vo.mode")),
+      mode("hold", "as.vo.hold", "as.vo.holdD"),
+      mode("pause", "as.vo.pauseMode", "as.vo.pauseModeD"),
+      check(p.voiceSend, "as.vo.autoSend", "as.vo.autoSendD", (on) => setAsstPrefs({ voiceSend: on })),
+      check(p.voiceWake, "as.vo.wake", "as.vo.wakeD", (on) => (setAsstPrefs({ voiceWake: on }), void applyWake())),
+      h("p", { class: "as-note" }, t("as.vo.noVoice")),
+    );
+    const devs = await api.captureDevices().catch(() => null);
+    for (const d of devs?.mics ?? []) mic.append(h("option", { value: d.id, selected: d.id === asstPrefs().voiceMic }, d.name));
+  })();
+  return sec;
 }

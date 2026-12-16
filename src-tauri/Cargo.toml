@@ -13,6 +13,14 @@ members = ["nv-raw", "nv-micfx"]
 name = "nekovideo_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# whisper: the Assistant's voice input (whisper.cpp through whisper-rs, on the processor); building it needs CMake and
+# LLVM (libclang) beside MSVC. whisper-vulkan: the same on the graphics card (needs the Vulkan SDK to build).
+# Without them: `npx tauri build -- --no-default-features` (the app then says the voice is not in this build).
+[features]
+default = ["whisper"]
+whisper = ["dep:whisper-rs"]
+whisper-vulkan = ["whisper", "whisper-rs/vulkan"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -38,6 +46,10 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 
 # the browser's ad and tracker blocker: Brave's engine for EasyList-style rules (MPL-2.0)
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+
+# the Assistant's voice: speech to text on this computer (see src/assistant/whisper.rs), and checking the models it fetches
+whisper-rs = { version = "0.16", optional = true }
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["directml"] }

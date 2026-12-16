@@ -117,6 +117,28 @@ button, textarea { font: inherit; color: inherit; }
 .asw.flash .asw-flash { animation: asw-flash 0.9s ease-out; }
 @keyframes asw-flash { 0% { opacity: 0.9; transform: scale(1); } 100% { opacity: 0; transform: scale(1.5); } }
 
+/* listening: a microphone in the middle, the light and the wave follow the voice's level (--lv, 0..1) */
+.asw { --lv: 0; }
+.asw.hearing .asw-ring { background: conic-gradient(from 0deg, #ff7aa8, var(--violet), #ff7aa8); animation: none; }
+.asw.hearing .asw-glow { animation: none; opacity: 0.9; transform: scale(calc(0.9 + var(--lv) * 0.35)); transition: transform 0.08s linear; }
+.asw.hearing .asw-core { color: #ff7aa8; }
+.asw[data-voice="loading"] .asw-ring, .asw[data-voice="think"] .asw-ring { animation: asw-turn 1.4s linear infinite; }
+.asw-wave { display: none; flex: none; align-items: center; gap: 3px; height: 20px; padding: 0 2px; }
+.asw-wave i { width: 3px; height: 18px; border-radius: 2px; background: #ff7aa8; transform: scaleY(calc(0.18 + var(--lv) * var(--k, 0.8))); transition: transform 0.08s linear; }
+.asw-wave i:nth-child(2) { --k: 0.55; }
+.asw-wave i:nth-child(3) { --k: 0.82; }
+.asw-wave i:nth-child(4) { --k: 0.6; }
+.asw-wave i:nth-child(5) { --k: 0.4; }
+.asw.cap.hearing .asw-folded .asw-wave { display: flex; position: relative; }
+.asw.cap.hearing .asw-cap-t { padding-left: 14px; padding-right: 2px; }
+.asw.left.cap.hearing .asw-cap-t { padding-left: 2px; padding-right: 14px; }
+/* the wake word is listened for: an ear on the face */
+.asw-ear {
+  display: none; right: 6px; bottom: 6px; width: 18px; height: 18px; place-items: center;
+  background: var(--core); color: #ff7aa8; border: 1px solid var(--line);
+}
+.asw.wake .asw-ear { display: grid; }
+
 /* ---------------------------------------------------------------- unfolded: the talk */
 .asw-panel {
   position: absolute; inset: 6px; display: none; flex-direction: column; overflow: hidden;
@@ -174,10 +196,22 @@ button, textarea { font: inherit; color: inherit; }
 .asw-go { display: grid; place-items: center; flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: var(--blue); color: #fff; cursor: pointer; }
 .asw-go:hover { background: var(--blue-hi); }
 .asw-go.stop { background: var(--raised); color: var(--text); }
+.asw-mic { display: grid; place-items: center; flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: var(--raised); color: var(--text-2); cursor: pointer; }
+.asw-mic[hidden] { display: none; }
+.asw-mic:hover { background: var(--hover); color: var(--text); }
+.asw-mic.on { background: #ff7aa8; color: #fff; }
+/* what the voice heard so far, over the box */
+.asw-voice { flex: none; display: flex; align-items: center; gap: 10px; margin: 0 10px 8px; padding: 8px 12px; border-radius: 10px; background: var(--bg-2); color: var(--text-2); }
+.asw-voice[hidden] { display: none; }
+.asw-voice .asw-wave { display: flex; }
+.asw-voice-t { flex: 1; min-width: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .asw-hint { flex: none; padding: 6px 12px 8px; color: var(--text-3); font-size: 11px; text-align: center; }
 .asw-hint:empty { padding: 0 0 8px; }
 
 @media (prefers-reduced-motion: reduce) {
   .asw *, .asw *::before { animation: none !important; transition: none !important; }
   .asw-spin, .asw-dots i { opacity: 0.6; }
+  /* the wave stands still: listening shows by its colour and words */
+  .asw-wave i { transform: scaleY(0.5) !important; }
+  .asw.hearing .asw-glow { transform: none !important; }
 }

@@ -31,13 +31,27 @@ export interface AswState {
   title: string;
   /** the two keys as the person reads them ("" when not set) */
   keys: { toggle: string; talk: string };
+  voice: AswVoice;
+}
+/** the voice: off, the model loading, listening (quiet / speech), making out the last words, woken by the wake word */
+export type AswVoiceState = "off" | "loading" | "listen" | "speech" | "think" | "woke";
+export interface AswVoice {
+  state: AswVoiceState;
+  /** 0..1, the wave */
+  level: number;
+  /** the words heard so far */
+  text: string;
+  /** the wake word is listened for (its icon shows) */
+  wake: boolean;
+  /** there is a voice to talk with (built in, a model downloaded) */
+  can: boolean;
 }
 export type AswCmd =
-  | { cmd: "ready" | "stop" | "open" | "new" | "closed" | "seen" }
+  | { cmd: "ready" | "stop" | "open" | "new" | "closed" | "seen" | "mic" }
   | { cmd: "send"; text: string }
   | { cmd: "answer"; yes: boolean }
   | { cmd: "expanded"; on: boolean };
-export type AswDo = { do: "toggle" | "type" | "show" };
+export type AswDo = { do: "toggle" | "type" | "show" } | { do: "fill"; text: string };
 
 /** the folded face's size (logical pixels), and where it was left (screen pixels: its top left as a face alone) */
 export const ASW_FACE = 64;

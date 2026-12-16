@@ -35,7 +35,7 @@ import {
   AlignVerticalJustifyStart, AlignVerticalJustifyCenter, AlignVerticalJustifyEnd, ArrowDownZA, SquareFunction, BetweenHorizontalStart,
   BetweenVerticalStart, AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal, AlignEndHorizontal,
   AlignHorizontalDistributeCenter, AlignVerticalDistributeCenter, Group, Ungroup, BringToFront, SendToBack, TableCellsMerge, LayoutDashboard, ArrowRightLeft, MicVocal,
-  Bot, Squirrel, Footprints, Rocket, RadioTower, Megaphone, Landmark, Ban, Mic, Shield, ShieldOff,
+  Bot, Squirrel, Footprints, Rocket, RadioTower, Megaphone, Landmark, Ban, Mic, Ear, Shield, ShieldOff,
 } from "lucide";
 
 const ICONS = {
@@ -91,7 +91,7 @@ const ICONS = {
   insRow: BetweenHorizontalStart, insCol: BetweenVerticalStart, alLeft: AlignStartVertical, alCenterH: AlignCenterVertical, alRight: AlignEndVertical,
   alTop: AlignStartHorizontal, alMid: AlignCenterHorizontal, alBottom: AlignEndHorizontal, distH: AlignHorizontalDistributeCenter,
   distV: AlignVerticalDistributeCenter, group: Group, ungroup: Ungroup, toFront: BringToFront, toBack: SendToBack, cellMerge: TableCellsMerge, layout: LayoutDashboard, convert: ArrowRightLeft, voice: MicVocal,
-  bot: Bot, squirrel: Squirrel, footprints: Footprints, rocket: Rocket, radioTower: RadioTower, megaphone: Megaphone, landmark: Landmark, ban: Ban, mic: Mic,
+  bot: Bot, squirrel: Squirrel, footprints: Footprints, rocket: Rocket, radioTower: RadioTower, megaphone: Megaphone, landmark: Landmark, ban: Ban, mic: Mic, ear: Ear,
   shield: Shield, shieldOff: ShieldOff,
   sparkles: Sparkles, paperclip: Paperclip, panelRight: PanelRight,
 } satisfies Record<string, IconNode>;
