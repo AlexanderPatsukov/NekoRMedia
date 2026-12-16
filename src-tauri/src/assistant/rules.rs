@@ -217,6 +217,13 @@ const SECURITY_PROGRAMS: &[&str] = &["sechealthui.exe", "securityhealthsystray.e
 const SECURITY_WORDS: &[&str] = &["windows security", "безопасность windows", "defender", "брандмауэр", "firewall", "контроль учетных записей", "контроль учётных записей", "user account control", "bitlocker", "smartscreen", "защита от вирусов", "virus & threat", "virus and threat", "локальная политика безопасности", "local security policy", "редактор реестра", "registry editor"];
 /// What in a command or an address changes that protection.
 const SECURITY_CMDS: &[&str] = &["set-mppreference", "add-mppreference", "remove-mppreference", "disable-windowsoptionalfeature", "netsh advfirewall", "netsh firewall", "set-netfirewall", "new-netfirewallrule", "set-executionpolicy", "bcdedit", "manage-bde", "disable-bitlocker", "suspend-bitlocker", "reg add hklm", "reg delete hklm", "hklm:\\software\\policies", "hklm:\\system", "enablelua", "consentpromptbehavioradmin", "windowsdefender:", "ms-settings:windowsdefender", "smartscreen", "takeown", "icacls", "sc stop windefend", "sc config windefend", "vssadmin delete", "cipher /w", "format-volume", "clear-disk", "remove-partition"];
+/// PowerShell words for deleting, stopping or turning off: such a command asks even when the person let commands run
+/// without asking (in Free mode). Matched as whole words of the command, so "form" is not "rm".
+const SHELL_RISKY: &[&str] = &["remove-item", "ri", "rm", "rmdir", "rd", "del", "erase", "clear-content", "clc", "clear-recyclebin", "remove-itemproperty", "stop-process", "spps", "kill", "taskkill", "stop-service", "set-service", "sc", "stop-computer", "restart-computer", "shutdown", "logoff", "diskpart", "format", "uninstall", "uninstall-package", "remove-appxpackage", "remove-module"];
+fn shell_risky(cmd: &str) -> bool {
+    let words: Vec<&str> = cmd.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| SHELL_RISKY.contains(w)) || (words.contains(&"reg") && words.contains(&"delete"))
+}
 /// Processes Windows needs to keep running, which are never stopped.
 const CRITICAL: &[&str] = &["system", "idle", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "fontdrvhost.exe", "dwm.exe", "explorer.exe", "memcompression", "secure system", "spoolsv.exe", "audiodg.exe", "msmpeng.exe", "sihost.exe", "ctfmon.exe", "taskhostw.exe", "runtimebroker.exe", "searchindexer.exe", "conhost.exe"];
 /// Programs where Enter sends a message.
@@ -270,6 +277,9 @@ pub fn judge_pc(a: &PcAct) -> Verdict {
         "shell" => {
             if has(&cmd, SECURITY_CMDS) {
                 return Verdict::Never("security");
+            }
+            if shell_risky(&cmd) {
+                return Verdict::Ask("shellRisky");
             }
             Verdict::Ask("shell")
         }
@@ -510,6 +520,14 @@ mod tests {
         let mut a = pc("shell");
         a.text = "Get-ChildItem F:\\test".into();
         assert_eq!(judge_pc(&a), Verdict::Ask("shell"));
+        a.text = "cd E:\\Test; npm create vite@latest reimu-site -- --template react".into();
+        assert_eq!(judge_pc(&a), Verdict::Ask("shell"));
+        a.text = "Get-Content form.txt; perform-thing".into();
+        assert_eq!(judge_pc(&a), Verdict::Ask("shell"));
+        for c in ["Remove-Item -Recurse F:\\x", "rm F:\\x\\a.txt", "cmd /c del /q x", "Stop-Process -Name chrome", "taskkill /im x.exe /f", "shutdown /s /t 0", "reg delete HKCU\\Software\\X /f", "winget uninstall Foo"] {
+            a.text = c.into();
+            assert_eq!(judge_pc(&a), Verdict::Ask("shellRisky"), "{c}");
+        }
         let mut a = pc("ui_key");
         a.program = "notepad.exe".into();
         a.keys = "Alt+F4".into();
