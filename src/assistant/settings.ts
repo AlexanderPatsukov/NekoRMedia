@@ -4,6 +4,7 @@ import * as AI from "../browser/ai";
 import { t, type I18nKey } from "../i18n";
 import { comboLabel, comboOf } from "../capconfig";
 import { h, iconButton, toast } from "../ui";
+import { fixedTokens } from "./chat";
 import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type SpeakMode, type ToolGroup } from "./prefs";
 import { api } from "../backend";
 import { applyWake, callWords, cancelModel, fetchModel, modelName, modelToUse, pauseModel, removeModel, restartWake, sizeText, suggestedModel, voiceErr, voiceInfo, type ModelState, type VoiceInfo } from "./voice";
@@ -82,6 +83,32 @@ export function modelSection(): HTMLElement {
   );
 }
 
+/** when the talk is squeezed into notes by itself, in tokens */
+function memorySection(): HTMLElement {
+  const inp = h("input", { class: "inp as-num", type: "number", min: "0", step: "1000", value: String(asstPrefs().compactAt) }) as HTMLInputElement;
+  inp.addEventListener("change", () => {
+    const n = Math.round(Number(inp.value));
+    // 0: off; else at least 2000 (less is the instructions alone)
+    const v = !Number.isFinite(n) || n < 0 ? asstPrefs().compactAt : n === 0 ? 0 : Math.min(2_000_000, Math.max(2000, n));
+    setAsstPrefs({ compactAt: v });
+    inp.value = String(v);
+  });
+  const presets = h(
+    "div",
+    { class: "as-presets" },
+    ...[8000, 16000, 24000, 48000, 100000].map((n) => h("button", { class: "btn btn-sm", onclick: () => ((inp.value = String(n)), inp.dispatchEvent(new Event("change"))) }, `${n / 1000}K`)),
+  );
+  return h(
+    "div",
+    { class: "as-set-sec" },
+    h("h3", {}, t("as.set.memory")),
+    h("p", { class: "as-note" }, t("as.set.memoryD")),
+    field(t("as.set.compactAt"), inp),
+    presets,
+    h("p", { class: "as-note" }, t("as.set.fixed", { n: String(fixedTokens(null)) })),
+  );
+}
+
 /** the whole column: model, access, tools */
 export function settingsColumn(): HTMLElement {
   const p = asstPrefs();
@@ -131,6 +158,7 @@ export function settingsColumn(): HTMLElement {
         h("span", {}, h("b", {}, t("as.set.shell")), h("small", {}, t("as.set.shellD"))),
       ),
     ),
+    memorySection(),
     widgetSection(),
     voiceSection(),
     banksSection(),

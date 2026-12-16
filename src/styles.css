@@ -3310,6 +3310,11 @@ span.brp-ext-ic { background: var(--line); }
 .as-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .as-head { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 14px; color: var(--text); border-bottom: 1px solid var(--line); }
 .as-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+/* how much of the model the talk takes, against where it is squeezed */
+.as-tokens { flex: none; color: var(--text-3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.as-tokens.near { color: var(--warn, #d9a441); }
+.as-num { width: 120px; }
+.as-presets { display: flex; flex-wrap: wrap; gap: 6px; }
 .as-head .on { color: var(--blue-hi); background: var(--blue-dim); }
 .as-setcol { width: 320px; min-height: 0; overflow-y: auto; background: var(--panel); border-left: 1px solid var(--line); }
 .as-setcol[hidden] { display: none; }
