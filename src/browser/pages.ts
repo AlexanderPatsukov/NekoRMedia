@@ -494,7 +494,28 @@ function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void
   const p = AI.aiPrefs();
   const box = h("div", { class: "brp-ai" });
   const status = h("small", { class: "brp-ai-st" });
-  const base = h("input", { class: "inp grow", value: p.base, placeholder: "http://127.0.0.1:8080/v1", spellcheck: false }) as HTMLInputElement;
+  const base = h("input", { class: "inp grow", value: p.base, placeholder: "http://127.0.0.1:8888/v1", spellcheck: false }) as HTMLInputElement;
+  // a known server by its address, or "your own"
+  const norm = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
+  const provider = h("select", { class: "sel" }) as HTMLSelectElement;
+  const drawProvider = () => {
+    const cur = norm(AI.aiPrefs().base);
+    const known = AI.PROVIDERS.findIndex((x) => norm(x.base) === cur);
+    provider.replaceChildren(
+      ...AI.PROVIDERS.map((x, i) => h("option", { value: String(i), selected: i === known }, x.name)),
+      h("option", { value: "", selected: known < 0 }, tt("br.set.ai.own")),
+    );
+  };
+  drawProvider();
+  provider.addEventListener("change", () => {
+    const x = AI.PROVIDERS[Number(provider.value)];
+    if (!provider.value || !x) return void base.focus();
+    base.value = x.base;
+    // another server: its own model names
+    AI.setAiPrefs({ base: x.base, model: "", fast: "" });
+    if (x.key && !key.value) key.focus();
+    void load();
+  });
   const key = h("input", { class: "inp grow", type: "password", value: p.key, placeholder: tt("br.set.ai.keyPh"), autocomplete: "off" }) as HTMLInputElement;
   const chatSel = h("select", { class: "sel grow" }) as HTMLSelectElement;
   const fastSel = h("select", { class: "sel grow" }) as HTMLSelectElement;
@@ -503,7 +524,8 @@ function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void
     status.className = "brp-ai-st";
     try {
       const list = await AI.models(true);
-      const opts = (cur: string) => [h("option", { value: "" }, tt("br.ai.auto")), ...list.map((m) => h("option", { value: m.id }, m.vision ? `${m.id} · ${tt("br.set.ai.sees")}` : m.id))].map((o) => ((o as HTMLOptionElement).selected = (o as HTMLOptionElement).value === cur, o));
+      const label = (m: AI.ModelInfo) => [AI.modelName(m), m.vision ? tt("br.set.ai.sees") : "", m.loaded ? tt("br.set.ai.loaded") : ""].filter(Boolean).join(" · ");
+      const opts = (cur: string) => [h("option", { value: "" }, tt("br.ai.auto")), ...list.map((m) => h("option", { value: m.id }, label(m)))].map((o) => ((o as HTMLOptionElement).selected = (o as HTMLOptionElement).value === cur, o));
       chatSel.replaceChildren(...opts(AI.aiPrefs().model));
       fastSel.replaceChildren(...opts(AI.aiPrefs().fast));
       status.textContent = tt("br.set.ai.ok", { n: list.length });
@@ -517,6 +539,7 @@ function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void
   };
   base.addEventListener("change", () => {
     AI.setAiPrefs({ base: base.value.trim() });
+    drawProvider();
     void load();
   });
   key.addEventListener("change", () => {
@@ -574,7 +597,7 @@ function aiSection(check: (label: string, on: boolean, set: (v: boolean) => void
 
   box.append(
     h("p", { class: "brp-note" }, tt("br.set.ai.d")),
-    field(tt("br.set.ai.base"), base),
+    field(tt("br.set.ai.provider"), provider, base),
     status,
     field(tt("br.set.ai.key"), key),
     field(tt("br.set.ai.chat"), chatSel),

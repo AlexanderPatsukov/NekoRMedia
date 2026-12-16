@@ -145,19 +145,73 @@ pub struct ModelInfo {
     pub id: String,
     /// the server says it reads pictures (llama.cpp-style servers do; others say nothing: then it may)
     pub vision: Option<bool>,
+    /// the server says whether the model is in memory now (Unsloth Studio, Basalt); others say nothing
+    pub loaded: Option<bool>,
+    /// what to show for it when not its id: a model of another server Unsloth Studio passes calls to ("Basalt: Qwen")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
-/// The models a server lists (`/models`).
+/// A model of a server that Unsloth Studio passes calls to: `ext:<its provider id>:<the model there>`.
+const EXT: &str = "ext:";
+
+/// The models of the servers connected in Unsloth Studio (its `/api/providers/`), named `ext:<provider>:<model>`.
+pub fn provider_models(v: &Value) -> Vec<ModelInfo> {
+    let list = v.as_array().cloned().unwrap_or_default();
+    let mut out = vec![];
+    for p in &list {
+        if p.get("is_enabled").and_then(|e| e.as_bool()) == Some(false) {
+            continue;
+        }
+        let (Some(pid), Some(shown)) = (p.get("id").and_then(|i| i.as_str()), p.get("display_name").and_then(|n| n.as_str())) else { continue };
+        if pid.contains(':') {
+            continue;
+        }
+        let ms = p.get("available_models").and_then(|m| m.as_array()).filter(|m| !m.is_empty()).or_else(|| p.get("models").and_then(|m| m.as_array()));
+        for m in ms.into_iter().flatten().filter_map(|m| m.as_str()) {
+            out.push(ModelInfo { id: format!("{EXT}{pid}:{m}"), vision: None, loaded: None, name: Some(format!("{shown}: {m}")) });
+        }
+    }
+    out
+}
+
+/// A call to a model of a server Unsloth Studio passes calls to: its provider and the model there.
+pub fn route(body: &mut Value) {
+    let Some(rest) = body.get("model").and_then(|m| m.as_str()).and_then(|m| m.strip_prefix(EXT)).map(str::to_string) else { return };
+    if let Some((pid, model)) = rest.split_once(':') {
+        body["provider_id"] = json!(pid);
+        body["external_model"] = json!(model);
+        body["model"] = json!(model);
+    }
+}
+
+/// The models a server lists (`/models`) that can talk: not the ones that only make pictures or sound (Unsloth Studio
+/// lists those too: `task: text-to-image`, `audio-cpp/…` and their parts).
 pub fn models_of(v: &Value) -> Vec<ModelInfo> {
     let list = v.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
     list.iter()
         .filter_map(|m| {
             let id = m.get("id")?.as_str()?.to_string();
+            if m.get("task").and_then(|t| t.as_str()).is_some_and(|t| !matches!(t, "text-generation" | "chat" | "chat-completion" | "image-text-to-text")) {
+                return None;
+            }
+            let out = m.pointer("/architecture/output_modalities").and_then(|a| a.as_array());
+            if out.is_some_and(|a| !a.iter().any(|x| x.as_str() == Some("text"))) {
+                return None;
+            }
+            if id.split('/').next().is_some_and(|o| id.contains('/') && o.to_ascii_lowercase().starts_with("audio")) {
+                return None;
+            }
             let vision = m
                 .pointer("/architecture/input_modalities")
                 .and_then(|a| a.as_array())
                 .map(|a| a.iter().any(|x| x.as_str() == Some("image")));
-            Some(ModelInfo { id, vision })
+            let loaded = m.get("loaded").and_then(|l| l.as_bool()).or_else(|| match m.pointer("/status/value").and_then(|s| s.as_str()) {
+                Some("loaded") => Some(true),
+                Some("unloaded") => Some(false),
+                _ => None,
+            });
+            Some(ModelInfo { id, vision, loaded, name: None })
         })
         .collect()
 }
@@ -176,7 +230,19 @@ pub async fn llm_models(base: String, key: String) -> Result<Vec<ModelInfo>> {
         if let Some(e) = api_error(&v) {
             return Err(e);
         }
-        Ok(models_of(&v))
+        let mut list = models_of(&v);
+        // Unsloth Studio: also the models of the servers connected in it (they are not in its /v1/models)
+        let studio = v.get("data").and_then(|d| d.as_array()).is_some_and(|d| d.iter().any(|m| m.get("owned_by").and_then(|o| o.as_str()) == Some("unsloth-studio")));
+        if studio {
+            let root = base.strip_suffix("/v1").unwrap_or(&base);
+            if let Ok((mut c, _h)) = curl(&format!("{root}/api/providers/"), &auth(&key), 10) {
+                c.stdin(Stdio::null());
+                if let Some(p) = c.output().ok().filter(|o| o.status.success()).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) {
+                    list.extend(provider_models(&p));
+                }
+            }
+        }
+        Ok(list)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -188,11 +254,12 @@ pub async fn llm_models(base: String, key: String) -> Result<Vec<ModelInfo>> {
 pub async fn llm_chat(rid: u32, base: String, key: String, mut body: Value) -> Result<Value> {
     let base = base_of(&base)?;
     body["stream"] = json!(false);
+    route(&mut body);
     tauri::async_runtime::spawn_blocking(move || {
         let (c, _h) = curl(&format!("{base}/chat/completions"), &auth(&key), 600)?;
         let c = with_body(c);
         let bytes = run(rid, c, body.to_string().as_bytes())?;
-        let v: Value = serde_json::from_slice(&bytes).map_err(|_| format!("the model's answer is not JSON: {}", String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>()))?;
+        let v = first_json(&bytes).ok_or_else(|| format!("the model's answer is not JSON: {}", String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>()))?;
         if let Some(e) = api_error(&v) {
             return Err(e);
         }
@@ -205,6 +272,15 @@ pub async fn llm_chat(rid: u32, base: String, key: String, mut body: Value) -> R
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The answer's JSON: the first value in it (Unsloth Studio ends even a whole answer with `data: [DONE]`; some servers
+/// put `data: ` before it).
+pub fn first_json(bytes: &[u8]) -> Option<Value> {
+    let t = String::from_utf8_lossy(bytes);
+    let t = t.trim_start();
+    let t = t.strip_prefix("data:").unwrap_or(t).trim_start();
+    serde_json::Deserializer::from_str(t).into_iter::<Value>().next()?.ok()
 }
 
 fn with_body(mut c: Command) -> Command {
@@ -251,6 +327,7 @@ pub fn piece_of(line: &str) -> Option<Piece> {
 pub async fn llm_stream(app: AppHandle, rid: u32, base: String, key: String, mut body: Value) -> Result<()> {
     let base = base_of(&base)?;
     body["stream"] = json!(true);
+    route(&mut body);
     let (c, h) = curl(&format!("{base}/chat/completions"), &auth(&key), 1800)?;
     let mut c = with_body(c);
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -346,6 +423,48 @@ pub async fn translate_ms(key: String, region: String, texts: Vec<String>, to: S
     .map_err(|e| e.to_string())?
 }
 
+/// A picture of a web page that the page itself may not read (from another site: its canvas comes out "tainted"), as a
+/// data URL, fetched the way the page got it (its address as the referer). Only http(s); at most 25 MB; only pictures.
+#[tauri::command]
+pub async fn fetch_image(url: String, referer: String) -> Result<String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("not a web address".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut headers = vec![("Accept".to_string(), "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8".to_string())];
+        if referer.starts_with("http://") || referer.starts_with("https://") {
+            headers.push(("Referer".into(), referer));
+        }
+        let (mut c, _h) = curl(&url, &headers, 60)?;
+        c.args(["-L", "--max-filesize", "26214400", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"]);
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5 << 28);
+        let rid = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bytes = run(rid, c, &[])?;
+        let mime = image_kind(&bytes).ok_or("not a picture")?;
+        use base64::Engine;
+        Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The picture's type by its first bytes.
+pub fn image_kind(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"\x89PNG") {
+        Some("image/png")
+    } else if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if b.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if b.len() > 12 && &b[4..12] == b"ftypavif" {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
 /// Google's free translator (the one Chrome's own page translation used): no key, many texts per request, HTML tags
 /// kept. Sent in parts of about 9 KB, as a long request is refused.
 #[tauri::command]
@@ -430,6 +549,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pictures_are_known_by_their_bytes() {
+        assert_eq!(image_kind(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(image_kind(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_kind(b"<html>"), None);
+    }
+
+    #[test]
+    fn answers_with_a_tail_are_read() {
+        assert_eq!(first_json(b"{\"a\": 1}\n\ndata: [DONE]\n\n"), Some(json!({"a": 1})));
+        assert_eq!(first_json(b"data: {\"a\": 2}"), Some(json!({"a": 2})));
+        assert_eq!(first_json(b"<html>"), None);
+    }
+
+    #[test]
+    fn unsloth_providers_are_models() {
+        let v = json!([
+            {"id": "0ac9", "display_name": "Basalt", "is_enabled": true, "models": ["Qwen", "old"], "available_models": ["Qwen", "Qwen:none"]},
+            {"id": "off1", "display_name": "Off", "is_enabled": false, "models": ["x"]}
+        ]);
+        let ms = provider_models(&v);
+        assert_eq!(ms.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["ext:0ac9:Qwen", "ext:0ac9:Qwen:none"]);
+        assert_eq!(ms[1].name.as_deref(), Some("Basalt: Qwen:none"));
+        let mut body = json!({"model": "ext:0ac9:Qwen:none", "messages": []});
+        route(&mut body);
+        assert_eq!((body["provider_id"].as_str(), body["external_model"].as_str(), body["model"].as_str()), (Some("0ac9"), Some("Qwen:none"), Some("Qwen:none")));
+        let mut plain = json!({"model": "gemma"});
+        route(&mut plain);
+        assert!(plain.get("provider_id").is_none());
+    }
+
+    #[test]
     fn google_answers_are_read() {
         let v: Value = serde_json::from_str(r#"[["Привет, <span n=\"0\">мир</span> .","en"],"Доброе утро"]"#).unwrap();
         assert_eq!(google_texts(&v, 2).unwrap(), vec!["Привет, <span n=\"0\">мир</span>.", "Доброе утро"]);
@@ -460,7 +610,15 @@ mod tests {
     #[test]
     fn models_say_whether_they_see() {
         let v = json!({"data":[{"id":"Qwen","architecture":{"input_modalities":["text","image"]}},{"id":"plain"}]});
-        assert_eq!(models_of(&v), vec![ModelInfo { id: "Qwen".into(), vision: Some(true) }, ModelInfo { id: "plain".into(), vision: None }]);
+        assert_eq!(models_of(&v), vec![ModelInfo { id: "Qwen".into(), vision: Some(true), loaded: None, name: None }, ModelInfo { id: "plain".into(), vision: None, loaded: None, name: None }]);
+        // Unsloth Studio: picture and music models are left out; whether a model is in memory is kept
+        let v = json!({"data": [
+            {"id": "audio-cpp/Music-GGUF:q8_0", "loaded": false},
+            {"id": "ZImage", "task": "text-to-image", "loaded": false},
+            {"id": "gemma-4-12B-it-Q8_0", "loaded": true, "status": {"value": "loaded"}},
+            {"id": "unsloth/Qwen4-35B-A3B-GGUF", "loaded": false}
+        ]});
+        assert_eq!(models_of(&v), vec![ModelInfo { id: "gemma-4-12B-it-Q8_0".into(), vision: None, loaded: Some(true), name: None }, ModelInfo { id: "unsloth/Qwen4-35B-A3B-GGUF".into(), vision: None, loaded: Some(false), name: None }]);
     }
 
     #[test]

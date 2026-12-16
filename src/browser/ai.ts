@@ -1,4 +1,4 @@
-// The browser's language model: one the person runs (Basalt, llama.cpp, LM Studio, Ollama…) or pays for, behind an
+// The browser's language model: one the person runs (Unsloth Studio, Basalt, llama.cpp, LM Studio, Ollama…) or pays for, behind an
 // OpenAI-style API. The translator (pages and pictures) and the helper talk to it through src-tauri/src/llm.rs (the
 // app page cannot call a local server itself). Also the Microsoft Translator key, for pages without a model.
 import { listen } from "@tauri-apps/api/event";
@@ -25,7 +25,7 @@ export interface AiPrefs {
   auto: string[];
 }
 const KEY = "nv.browser.ai";
-const DEFAULTS: AiPrefs = { base: "http://127.0.0.1:8081/v1", key: "", model: "", fast: "", engine: "google", msKey: "", msRegion: "", to: "ru", auto: [] };
+const DEFAULTS: AiPrefs = { base: "http://127.0.0.1:8888/v1", key: "", model: "", fast: "", engine: "google", msKey: "", msRegion: "", to: "ru", auto: [] };
 
 export function aiPrefs(): AiPrefs {
   try {
@@ -59,7 +59,24 @@ export const LANG_EN: Record<string, string> = { ru: "Russian", en: "English", u
 export interface ModelInfo {
   id: string;
   vision: boolean | null;
+  /** in the server's memory now (null: the server does not say) */
+  loaded: boolean | null;
+  /** what to show when not the id (a model of a server Unsloth Studio passes calls to: "Basalt: Qwen") */
+  name?: string;
 }
+/** what to show for a model */
+export const modelName = (m: ModelInfo) => m.name ?? m.id;
+
+/** OpenAI-style servers people run or pay for, by their usual address (the first is the default). */
+export const PROVIDERS: { name: string; base: string; key?: boolean }[] = [
+  { name: "Unsloth Studio", base: "http://127.0.0.1:8888/v1", key: true },
+  { name: "Basalt", base: "http://127.0.0.1:8081/v1" },
+  { name: "LM Studio", base: "http://127.0.0.1:1234/v1" },
+  { name: "Ollama", base: "http://127.0.0.1:11434/v1" },
+  { name: "llama.cpp", base: "http://127.0.0.1:8080/v1" },
+  { name: "OpenRouter", base: "https://openrouter.ai/api/v1", key: true },
+  { name: "OpenAI", base: "https://api.openai.com/v1", key: true },
+];
 let listed: Promise<ModelInfo[]> | null = null;
 /** the server's models (asked once; again after the address changes or a failure) */
 export function models(again = false): Promise<ModelInfo[]> {
@@ -78,8 +95,11 @@ export async function modelFor(kind: "chat" | "fast"): Promise<string> {
   if (chosen) return chosen;
   const list = await models();
   if (!list.length) throw new Error("no models");
-  const seeing = list.filter((m) => m.vision !== false);
-  const pool = seeing.length ? seeing : list;
+  // the ones in memory first (Unsloth Studio lists every model it has on disk), then the ones that may see
+  const inMemory = list.filter((m) => m.loaded === true);
+  const near = inMemory.length ? inMemory : list;
+  const seeing = near.filter((m) => m.vision !== false);
+  const pool = seeing.length ? seeing : near;
   if (kind === "fast") return (pool.find((m) => /:none$/i.test(m.id)) ?? pool.find((m) => !m.id.includes(":")) ?? pool[0]).id;
   return (pool.find((m) => !m.id.includes(":")) ?? pool[0]).id;
 }

@@ -460,6 +460,22 @@ export function pageLib() {
   }
 
   /** Draws the picture again with the translations in place of its text, over the page's picture. */
+  /** A picture fetched by the program (a data URL), as a JPEG at most `max` pixels on its long side. */
+  async function shrink(data: string, max: number) {
+    const img = new Image();
+    img.src = data;
+    await img.decode();
+    const s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(img.naturalWidth * s));
+    c.height = Math.max(1, Math.round(img.naturalHeight * s));
+    const g = c.getContext("2d")!;
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL("image/jpeg", 0.92);
+  }
+
   async function paint(k: number, data: string, blocks: Block[], font: string) {
     const el = pics[k];
     if (!el) return false;
@@ -579,5 +595,5 @@ export function pageLib() {
     return true;
   }
 
-  return { collect, apply, restore, images, imageAt, imageData, paint, showImages, dropImages, state: () => ({ text: runs.some((r) => r.put || r.old != null), images: layers.size }) };
+  return { collect, apply, restore, images, imageAt, imageData, shrink, paint, showImages, dropImages, state: () => ({ text: runs.some((r) => r.put || r.old != null), images: layers.size }) };
 }
