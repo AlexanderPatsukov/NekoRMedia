@@ -84,6 +84,8 @@ pub fn site_of(url: &str) -> String {
 struct State {
     settings: Settings,
     engine: Option<Arc<Engine>>,
+    /// the lists' rules for pop-up windows (`$popup`), apart: the engine does not know that option
+    popups: Option<Arc<Engine>>,
     /// rules read from each list
     rules: HashMap<String, usize>,
     updating: bool,
@@ -120,6 +122,32 @@ pub fn engine_of(texts: impl IntoIterator<Item = String>) -> Engine {
         set.add_filter_list(t, ParseOptions::default());
     }
     Engine::new_with_filter_set(set)
+}
+
+/// A list's rules for pop-up windows (`||ads.com^$popup,third-party`), without the `popup` option: the engine drops a
+/// rule with an option it does not know, so these go to an engine of their own, asked only about new windows.
+pub fn popup_rules(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('!') || l.starts_with('[') || l.contains("##") || l.contains("#@#") || l.contains("#?#") || l.contains("#$#") {
+            continue;
+        }
+        let Some(at) = l.rfind('$') else { continue };
+        let (pattern, opts) = (&l[..at], &l[at + 1..]);
+        let opts: Vec<&str> = opts.split(',').map(str::trim).collect();
+        if !opts.iter().any(|o| *o == "popup") || pattern.is_empty() {
+            continue;
+        }
+        let rest: Vec<&str> = opts.into_iter().filter(|o| *o != "popup").collect();
+        out.push_str(pattern);
+        if !rest.is_empty() {
+            out.push('$');
+            out.push_str(&rest.join(","));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// The request type the engine knows a WebView2 resource by (`document` is the page itself: never blocked).
@@ -160,6 +188,34 @@ pub fn blocks(url: &str, page_url: &str, kind: &str, method: &str) -> bool {
     }
     let Some(engine) = read(|s| if s.settings.allowed(page_url) { None } else { s.engine.clone() }) else { return false };
     engine_blocks(&engine, url, page_url, kind, method)
+}
+
+/// The blocker looks after this page (it is on, and the page's site is not an exception).
+pub fn guards(page_url: &str) -> bool {
+    active() && !read(|s| s.settings.allowed(page_url))
+}
+
+/// A new window a page opens is an ad by the lists' pop-up rules.
+pub fn blocks_popup(url: &str, page_url: &str) -> bool {
+    if !guards(page_url) {
+        return false;
+    }
+    let Some(engine) = read(|s| s.popups.clone()) else { return false };
+    engine_blocks(&engine, url, page_url, "other", "GET")
+}
+
+/// Two addresses are on one site: the same last two parts of the host (`m.site.com` and `site.com`; three for
+/// `site.co.uk`-like hosts).
+pub fn same_site(a: &str, b: &str) -> bool {
+    fn base(url: &str) -> String {
+        let h = site_of(url);
+        let parts: Vec<&str> = h.split('.').collect();
+        let n = parts.len();
+        let keep = if n >= 3 && parts[n - 2].len() <= 3 && parts[n - 1].len() == 2 { 3 } else { 2 };
+        parts[n.saturating_sub(keep)..].join(".")
+    }
+    let (x, y) = (base(a), base(b));
+    !x.is_empty() && x == y
 }
 
 /// What a page needs to hide what is left of its ads.
@@ -255,9 +311,11 @@ fn rebuild(app: &AppHandle) {
             texts.push(t);
         }
     }
+    let popups = if texts.is_empty() { None } else { Some(Arc::new(engine_of(texts.iter().map(|t| popup_rules(t))))) };
     let engine = if texts.is_empty() { None } else { Some(Arc::new(engine_of(texts))) };
     write(|s| {
         s.engine = engine;
+        s.popups = popups;
         s.rules = rules;
     });
     send_state(app);
@@ -514,6 +572,27 @@ mod tests {
         let r = engine_page_rules(&e, "https://news.example.org/");
         assert!(r.generic_css(&["sponsored".into()], &[]).is_empty(), "the site's exception keeps it");
         assert_eq!(css_of(["a", "b{color:red}", " "]), "a{display:none!important}\n");
+    }
+
+    #[test]
+    fn popup_rules_are_read_apart() {
+        let list = "! comment\n||ads.com^$popup,third-party\n||pop.net^$popup\n||img.com^$image\nsite.com##.ad\n@@||ok.com^$popup\n";
+        let r = popup_rules(list);
+        assert_eq!(r, "||ads.com^$third-party\n||pop.net^\n@@||ok.com^\n");
+        let e = engine_of([r]);
+        let page = "https://manga.site/ch/1";
+        assert!(engine_blocks(&e, "https://pop.net/go?x=1", page, "other", "GET"));
+        assert!(engine_blocks(&e, "https://ads.com/a", page, "other", "GET"));
+        assert!(!engine_blocks(&e, "https://ok.com/a", page, "other", "GET"));
+        assert!(!engine_blocks(&e, "https://img.com/a", page, "other", "GET"), "only pop-up rules");
+    }
+
+    #[test]
+    fn sites_are_compared_by_their_base() {
+        assert!(same_site("https://www.komix.to/a", "https://komix.to/b"));
+        assert!(same_site("https://m.site.co.uk/", "https://site.co.uk/x"));
+        assert!(!same_site("https://red.goddess-game.com/", "https://xirmutvuroj.in/"));
+        assert!(!same_site("about:blank", "about:blank"));
     }
 
     #[test]

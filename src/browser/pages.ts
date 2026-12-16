@@ -223,7 +223,11 @@ export function clearData(ctx: PageCtx, after?: () => void) {
     if (on("autofill")) wv.push("autofill");
     d.close();
     try {
-      if (on("history")) await invoke("browser_history_clear", { from: since, to: 0 });
+      if (on("history")) {
+        await invoke("browser_history_clear", { from: since, to: 0 });
+        // the closed tabs (Ctrl+Shift+T) are history too
+        window.dispatchEvent(new Event("nv:closed-clear"));
+      }
       if (on("downloads")) ctx.clearDownloads();
       await invoke("browser_clear_data", { kinds: wv, since });
       toast(tt("br.clear.done"));

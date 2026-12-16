@@ -93,8 +93,16 @@ export function models(again = false): Promise<ModelInfo[]> {
 /** the model to use: the chosen one, else one the server lists (for translating, one that does not think) */
 export async function modelFor(kind: "chat" | "fast"): Promise<string> {
   const p = aiPrefs();
-  const chosen = kind === "fast" ? p.fast || p.model : p.model;
-  if (chosen) return chosen;
+  if (kind === "fast" && p.fast) return p.fast;
+  if (p.model) {
+    // translating and reading pictures with the helper's model: its variant that does not think (`model:none`), when
+    // the server has one (a thinking one spends its answer on thoughts and the pictures come back empty)
+    if (kind === "fast" && /:(low|medium|high|xhigh|max|think\w*)$/i.test(p.model)) {
+      const none = p.model.replace(/:[^:]+$/, ":none");
+      if ((await models().catch(() => [] as ModelInfo[])).some((m) => m.id === none)) return none;
+    }
+    return p.model;
+  }
   const list = await models();
   if (!list.length) throw new Error("no models");
   // the ones in memory first (Unsloth Studio lists every model it has on disk), then the ones that may see
