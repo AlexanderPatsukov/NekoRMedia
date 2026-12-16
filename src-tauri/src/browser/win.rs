@@ -58,6 +58,8 @@ struct Tab {
     ad_filter: bool,
     /// what the person last pressed on the page (`CLICK_JS`): when, the link's address (empty: no link), a control
     click: Option<(Instant, String, bool)>,
+    /// the id of `YT_JS` while it is set for the page's documents (empty: being set)
+    yt_js: Option<String>,
 }
 
 /// What the settings page sets for every page.
@@ -311,6 +313,7 @@ fn add_tab(app: &AppHandle, private: bool, url: Option<String>, opener: Option<u
         nav_uri: String::new(),
         ad_filter: false,
         click: None,
+        yt_js: None,
     };
     with_ui(|u| u.tabs.insert(id, tab)).ok_or("busy")?;
     Ok(id)
@@ -481,6 +484,7 @@ pub fn refilter(app: &AppHandle) {
         let all: Vec<(u32, ICoreWebView2)> = with_ui(|u| u.tabs.iter().filter_map(|(id, t)| t.view.as_ref().map(|v| (*id, v.1.clone()))).collect()).unwrap_or_default();
         for (id, core) in all {
             ad_filter(id, &core, on);
+            youtube_ads(id, &core);
         }
     });
 }
@@ -1034,6 +1038,7 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
         if super::adblock::active() {
             ad_filter(id, core, true);
         }
+        youtube_ads(id, core);
         let env2 = env.clone();
         let a = app.clone();
         core.add_WebResourceRequested(
@@ -1408,6 +1413,41 @@ fn hook(app: &AppHandle, id: u32, ctrl: &ICoreWebView2Controller, core: &ICoreWe
         )?;
     }
     Ok(())
+}
+
+/// YouTube's ads come from its own servers with the video, so no rule on requests reaches them: as uBlock Origin
+/// does, the player's answers lose their ads (`adPlacements`, `adSlots`, `playerAds`) as the page reads them, and an
+/// ad that still plays is muted, run to its end and skipped.
+const YT_JS: &str = r#"(()=>{if(!/(^|\.)youtube\.com$/.test(location.hostname)||window.__nvYt)return;window.__nvYt=1;const K=['adPlacements','adSlots','playerAds'];const cut=o=>{try{if(o&&typeof o==='object'){for(const k of K)if(k in o)delete o[k];const r=o.playerResponse;if(r&&typeof r==='object')for(const k of K)if(k in r)delete r[k]}}catch{}return o};const P=JSON.parse;JSON.parse=function(t,r){return cut(P.call(this,t,r))};const J=Response.prototype.json;Response.prototype.json=function(){return J.call(this).then(cut)};let v0;try{Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,get(){return v0},set(x){v0=cut(x)}})}catch{}let was=null;setInterval(()=>{const p=document.getElementById('movie_player');const v=p&&p.querySelector('video');if(!v)return;if(p.classList.contains('ad-showing')||p.classList.contains('ad-interrupting')){if(!was)was={m:v.muted};v.muted=true;if(isFinite(v.duration)&&v.duration>0&&v.currentTime<v.duration-0.1)v.currentTime=v.duration-0.05;for(const b of p.querySelectorAll('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern'))b.click()}else if(was){v.muted=was.m;was=null}},250)})()"#;
+
+/// `YT_JS` set for the tab's documents while the blocker looks after YouTube, taken off when not. Done when the tab is
+/// made and when the blocker or its exception for YouTube changes: set as a page starts, it comes too late for it.
+fn youtube_ads(id: u32, core: &ICoreWebView2) {
+    let want = super::adblock::guards("https://www.youtube.com/");
+    let had = with_ui(|u| u.tabs.get(&id).map(|t| t.yt_js.clone())).flatten().flatten();
+    match (want, had) {
+        (true, None) => {
+            with_ui(|u| u.tabs.get_mut(&id).map(|t| t.yt_js = Some(String::new())));
+            let r = unsafe {
+                core.AddScriptToExecuteOnDocumentCreated(
+                    &HSTRING::from(YT_JS),
+                    &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, sid| {
+                        with_ui(|u| u.tabs.get_mut(&id).map(|t| t.yt_js = if hr.is_ok() { Some(sid) } else { None }));
+                        Ok(())
+                    })),
+                )
+            };
+            if r.is_err() {
+                with_ui(|u| u.tabs.get_mut(&id).map(|t| t.yt_js = None));
+            }
+        }
+        (false, Some(sid)) if !sid.is_empty() => {
+            if unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(sid.as_str())) }.is_ok() {
+                with_ui(|u| u.tabs.get_mut(&id).map(|t| t.yt_js = None));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Tells the app what the person presses on a page, before the page's own handlers run (the press comes before the
