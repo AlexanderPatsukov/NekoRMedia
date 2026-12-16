@@ -1201,6 +1201,7 @@ pub fn run() {
                 grab::cancel_all();
                 convert::cancel_all();
                 voice_live::halt();
+                assistant::whisper::halt();
                 llm::cancel_all();
             }
             _ => {}

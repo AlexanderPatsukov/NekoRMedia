@@ -5,8 +5,7 @@
 // talk: the last messages, the answer as it comes, a box to type in, Stop, and the "Allow?" question with its buttons.
 // The window is see-through around the face; it is dragged by the face (or the panel's head), sticks to the screen's
 // edges, and opens where it was left. Only transform and opacity move, and nothing moves with "reduce motion" on.
-// While the voice listens, the face shows a microphone and the capsule a wave with the words heard so far; an ear on
-// the face says the wake word is being listened for.
+// While the voice listens, the face shows a microphone and the capsule a wave, then the words heard.
 import "@fontsource-variable/inter";
 import "./widget.css";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -127,8 +126,7 @@ void win.onMoved(() => {
 const ACT_ICON: Record<AswAct, IconName> = { browser: "globe", page: "globe", files: "folder", windows: "layout", click: "pointer", keys: "keyboard", look: "eye", shell: "command", pc: "wrench", music: "headphones", app: "wand" };
 
 const core = h("span", { class: "asw-core" });
-const ear = h("span", { class: "asw-ear", title: tt("as.wg.wake") }, icon("ear", 10));
-const face = h("button", { class: "asw-face", type: "button", "aria-label": tt("ws.assistant") }, h("span", { class: "asw-glow" }), h("span", { class: "asw-ring" }), h("span", { class: "asw-flash" }), core, ear) as HTMLButtonElement;
+const face = h("button", { class: "asw-face", type: "button", "aria-label": tt("ws.assistant") }, h("span", { class: "asw-glow" }), h("span", { class: "asw-ring" }), h("span", { class: "asw-flash" }), core) as HTMLButtonElement;
 /** the voice's wave: a few bars that follow the level */
 const wave = () => h("span", { class: "asw-wave", "aria-hidden": "true" }, h("i"), h("i"), h("i"), h("i"), h("i"));
 const capText = h("span", { class: "asw-cap-t" });
@@ -287,7 +285,6 @@ let lastPhase = "";
 function voiceLine(v: AswVoice): string {
   if (v.state === "loading") return tt("as.wg.loading");
   if (v.state === "think") return v.text || tt("as.wg.hearing");
-  if (v.state === "woke") return v.text || tt("as.wg.woke");
   return v.text || tt("as.wg.listen");
 }
 
@@ -337,7 +334,6 @@ function render() {
   const listening = hearing(v);
   root.dataset.voice = v.state;
   root.classList.toggle("hearing", listening);
-  root.classList.toggle("wake", v.wake);
   // the level drives the wave (a style variable: only transforms move)
   root.style.setProperty("--lv", String(Math.max(0, Math.min(1, v.level))));
   const line = phaseLine(s);

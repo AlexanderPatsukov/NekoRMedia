@@ -1,12 +1,12 @@
 // The Assistant's settings, on the right of its tab: the model (shared with the Browser's translator), the access
-// mode, the groups of tools, its widget with the two system-wide keys, and the voice (models, microphone, wake word). The model's part was the Browser's settings before.
+// mode, the groups of tools, its widget with the two system-wide keys, and the voice (the engine, the models, the microphone). The model's part was the Browser's settings before.
 import * as AI from "../browser/ai";
 import { t, type I18nKey } from "../i18n";
 import { comboLabel, comboOf } from "../capconfig";
 import { h, iconButton, toast } from "../ui";
 import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type ToolGroup } from "./prefs";
 import { api } from "../backend";
-import { applyWake, cancelModel, fetchModel, modelName, modelToUse, pauseModel, refreshVoice, removeModel, restartWake, sizeText, suggestedModel, voiceErr, voiceInfo, type ModelState, type VoiceInfo } from "./voice";
+import { cancelModel, fetchModel, modelName, modelToUse, pauseModel, refreshVoice, removeModel, sizeText, suggestedModel, voiceErr, voiceInfo, type ModelState, type VoiceInfo } from "./voice";
 import { applyAssistantKeys, closeAssistantWidget, openAssistantWidget } from "./widget";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -225,17 +225,18 @@ async function wireModels() {
 
 const LANGS = ["auto", "ru", "uk", "en", "de", "fr", "es", "it", "pl", "pt", "tr", "ja", "zh", "ko"];
 
-/** the speech models (download, pause, cancel, delete; the one to use), the language, the microphone, the talk key's
- *  way, sending by itself, and the wake word */
+/** the speech engine and models (download, pause, cancel, delete; the model to use), the language, the microphone,
+ *  the talk key's way, and sending by itself */
 function voiceSection(): HTMLElement {
   const body = h("div", { class: "as-vo" }, h("small", { class: "as-st" }, t("br.set.ai.checking")));
   const sec = h("div", { class: "as-set-sec" }, h("h3", {}, t("as.set.voice")), h("p", { class: "as-note" }, t("as.set.voiceD")), body);
   let info: VoiceInfo | null = null;
   const list = h("div", { class: "as-vo-list", role: "radiogroup", "aria-label": t("as.vo.models") });
+  const engines = h("div", { class: "as-vo-list", "aria-label": t("as.vo.engine") });
 
   const act = (label: I18nKey, run: () => unknown, danger = false) =>
     h("button", { class: `btn as-vo-btn${danger ? " danger" : ""}`, type: "button", onclick: () => void Promise.resolve(run()).catch((e) => toast(String(e), "error")) }, t(label));
-  const statusOf = (m: ModelState) => {
+  const statusOf = (m: ModelState, engine: boolean) => {
     switch (m.state) {
       case "ready":
         return t("as.vo.ready");
@@ -244,27 +245,29 @@ function voiceSection(): HTMLElement {
       case "paused":
         return t("as.vo.paused", { got: sizeText(m.got), size: sizeText(m.size) });
       case "checking":
-        return t("as.vo.checking");
+        return t(engine ? "as.vo.setup" : "as.vo.checking");
       case "error":
         return t("as.vo.err", { e: voiceErr(m.error ?? "") });
       default:
         return sizeText(m.size);
     }
   };
-  const row = (m: ModelState): HTMLElement => {
+  /** a model (with its radio: the one to use) or an engine (the NVIDIA one is used when it is there) */
+  const row = (m: ModelState, engine = false): HTMLElement => {
     const using = info ? modelToUse(info) === m.id : false;
-    const rec = info && suggestedModel(info.gpu) === m.id ? ` · ${t("as.vo.rec")}` : "";
-    const radio = h("input", {
-      type: "radio",
-      name: "as-vo-model",
-      checked: using,
-      disabled: m.state !== "ready",
-      onchange: () => {
-        setAsstPrefs({ voiceModel: m.id });
-        restartWake();
-        draw();
-      },
-    });
+    const rec = info && (engine ? info.gpu === (m.id === "cuda") : suggestedModel(info.gpu) === m.id) ? ` · ${t("as.vo.rec")}` : "";
+    const radio = engine
+      ? h("span", { class: "as-vo-dot", "aria-hidden": "true" })
+      : h("input", {
+          type: "radio",
+          name: "as-vo-model",
+          checked: using,
+          disabled: m.state !== "ready",
+          onchange: () => {
+            setAsstPrefs({ voiceModel: m.id });
+            draw();
+          },
+        });
     const buttons: HTMLElement[] = [];
     if (m.state === "none" || m.state === "error") buttons.push(act("as.vo.get", () => fetchModel(m.id)));
     if (m.state === "getting") buttons.push(act("as.vo.pause", () => pauseModel(m.id)), act("as.vo.cancel", () => cancelModel(m.id)));
@@ -274,9 +277,9 @@ function voiceSection(): HTMLElement {
         act(
           "as.vo.remove",
           async () => {
-            if (!confirm(t("as.vo.removeQ", { name: modelName(m.id), size: sizeText(m.size) }))) return;
+            const q = engine ? t("as.vo.removeEQ", { name: modelName(m.id) }) : t("as.vo.removeQ", { name: modelName(m.id), size: sizeText(m.size) });
+            if (!confirm(q)) return;
             await removeModel(m.id);
-            restartWake();
           },
           true,
         ),
@@ -285,18 +288,20 @@ function voiceSection(): HTMLElement {
     return h(
       "div",
       { class: `as-vo-m${m.state === "error" ? " bad" : ""}`, "data-id": m.id },
-      h("label", { class: "as-radio" }, radio, h("span", {}, h("b", {}, modelName(m.id)), h("small", {}, `${statusOf(m)}${rec}`))),
+      h("label", { class: "as-radio" }, radio, h("span", {}, h("b", {}, modelName(m.id)), h("small", {}, `${statusOf(m, engine)}${rec}`))),
       h("div", { class: "as-vo-b" }, ...buttons),
       ...(bar ? [bar] : []),
     );
   };
   const draw = () => {
-    if (info) list.replaceChildren(...info.models.map(row));
+    if (!info) return;
+    list.replaceChildren(...info.models.map((m) => row(m)));
+    engines.replaceChildren(...info.engines.map((m) => row(m, true)));
   };
 
   const p = asstPrefs();
-  const lang = h("select", { class: "sel grow", onchange: (e: Event) => (setAsstPrefs({ voiceLang: (e.target as HTMLSelectElement).value }), restartWake()) }, ...LANGS.map((l) => h("option", { value: l, selected: l === p.voiceLang }, l === "auto" ? t("as.vo.auto") : l.toUpperCase())));
-  const mic = h("select", { class: "sel grow", onchange: (e: Event) => (setAsstPrefs({ voiceMic: (e.target as HTMLSelectElement).value }), restartWake()) }, h("option", { value: "" }, t("as.vo.micSys")));
+  const lang = h("select", { class: "sel grow", onchange: (e: Event) => setAsstPrefs({ voiceLang: (e.target as HTMLSelectElement).value }) }, ...LANGS.map((l) => h("option", { value: l, selected: l === p.voiceLang }, l === "auto" ? t("as.vo.auto") : l.toUpperCase())));
+  const mic = h("select", { class: "sel grow", onchange: (e: Event) => setAsstPrefs({ voiceMic: (e.target as HTMLSelectElement).value }) }, h("option", { value: "" }, t("as.vo.micSys")));
   const mode = (v: "hold" | "pause", label: I18nKey, note: I18nKey) =>
     h("label", { class: "as-radio" }, h("input", { type: "radio", name: "as-vo-mode", checked: p.voiceMode === v, onchange: () => setAsstPrefs({ voiceMode: v }) }), h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
   const check = (on: boolean, label: I18nKey, note: I18nKey, set: (on: boolean) => void) =>
@@ -309,22 +314,23 @@ function voiceSection(): HTMLElement {
       body.replaceChildren(h("small", { class: "as-st bad" }, String(e)));
       return;
     }
-    if (!info.built) {
-      body.replaceChildren(h("p", { class: "as-note" }, t("as.vo.nobuild")));
-      return;
-    }
     draw();
     const onModel = (m: ModelState) => {
       if (!sec.isConnected) return void modelSubs.delete(onModel);
       if (!info) return;
       info.models = info.models.map((x) => (x.id === m.id ? m : x));
+      info.engines = info.engines.map((x) => (x.id === m.id ? m : x));
+      info.built = info.engines.some((x) => x.state === "ready");
       draw();
-      // a model came or went: the widget's microphone shows or hides
+      // a model or an engine came or went: the widget's microphone shows or hides
       if (m.state === "ready" || m.state === "none") void refreshVoice();
     };
     modelSubs.add(onModel);
     await wireModels();
     body.replaceChildren(
+      h("span", { class: "as-vo-h" }, t("as.vo.engine")),
+      h("p", { class: "as-note" }, t("as.vo.engineD")),
+      engines,
       h("span", { class: "as-vo-h" }, t("as.vo.models")),
       list,
       h("p", { class: "as-note as-vo-dir" }, t("as.vo.dir", { dir: info.dir })),
@@ -334,7 +340,6 @@ function voiceSection(): HTMLElement {
       mode("hold", "as.vo.hold", "as.vo.holdD"),
       mode("pause", "as.vo.pauseMode", "as.vo.pauseModeD"),
       check(p.voiceSend, "as.vo.autoSend", "as.vo.autoSendD", (on) => setAsstPrefs({ voiceSend: on })),
-      check(p.voiceWake, "as.vo.wake", "as.vo.wakeD", (on) => (setAsstPrefs({ voiceWake: on }), void applyWake())),
       h("p", { class: "as-note" }, t("as.vo.noVoice")),
     );
     const devs = await api.captureDevices().catch(() => null);

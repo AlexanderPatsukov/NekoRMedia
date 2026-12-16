@@ -64,20 +64,19 @@ export interface AsstPrefs {
   /** the talk key ("" : none): speaks to the Assistant (opens the widget ready to type when there is no voice) */
   talkKey: string;
   /** the voice: the speech model ("" : the best one downloaded), its language ("auto" or a code), the microphone
-   *  ("" : the system's), what the talk key does, whether the words go by themselves, and the wake word */
+   *  ("" : the system's), what the talk key does, and whether the words go by themselves */
   voiceModel: string;
   voiceLang: string;
   voiceMic: string;
   voiceMode: VoiceMode;
   voiceSend: boolean;
-  voiceWake: boolean;
 }
 /** hold the key while speaking, or press it once and a pause ends the phrase */
 export type VoiceMode = "hold" | "pause";
 /** banks and payment sites the Assistant keeps its hands off; the person edits the list in the settings */
 export const DEFAULT_BANKS = ["sberbank.ru", "online.sberbank.ru", "tinkoff.ru", "tbank.ru", "vtb.ru", "alfabank.ru", "gazprombank.ru", "raiffeisen.ru", "sovcombank.ru", "privatbank.ua", "privat24.ua", "monobank.ua", "oschadbank.ua", "pumb.ua", "kaspi.kz", "halykbank.kz", "paypal.com", "wise.com", "revolut.com", "qiwi.com", "yoomoney.ru", "payoneer.com", "stripe.com", "chase.com", "bankofamerica.com", "wellsfargo.com", "citi.com", "hsbc.com", "barclays.co.uk", "santander.com", "ing.com", "n26.com", "binance.com", "coinbase.com", "bybit.com", "kraken.com"];
 const KEY = "nv.assistant";
-const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true, computer: true }, chat: "", banks: DEFAULT_BANKS, shell: false, widget: true, hotkey: "Ctrl+Alt+Space", talkKey: "", voiceModel: "", voiceLang: "auto", voiceMic: "", voiceMode: "hold", voiceSend: true, voiceWake: false };
+const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true, computer: true }, chat: "", banks: DEFAULT_BANKS, shell: false, widget: true, hotkey: "Ctrl+Alt+Space", talkKey: "", voiceModel: "", voiceLang: "auto", voiceMic: "", voiceMode: "hold", voiceSend: true };
 export function asstPrefs(): AsstPrefs {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<AsstPrefs>;
@@ -95,7 +94,6 @@ export function asstPrefs(): AsstPrefs {
       voiceMic: typeof v.voiceMic === "string" ? v.voiceMic : "",
       voiceMode: v.voiceMode === "pause" ? "pause" : "hold",
       voiceSend: v.voiceSend !== false,
-      voiceWake: v.voiceWake === true,
     };
   } catch {
     return { ...DEFAULTS, groups: { ...DEFAULTS.groups } };
