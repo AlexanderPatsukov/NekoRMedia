@@ -112,12 +112,16 @@ function memorySection(): HTMLElement {
 /** the whole column: model, access, tools */
 export function settingsColumn(): HTMLElement {
   const p = asstPrefs();
-  // sending without asking: only in Free mode, so the box is off and greyed in the others
-  const sendBox = h("input", { type: "checkbox", class: "chk", checked: p.sendFree, disabled: p.mode !== "free", onchange: (e: Event) => setAsstPrefs({ sendFree: (e.target as HTMLInputElement).checked }) }) as HTMLInputElement;
-  const sendRow = h("label", { class: "as-radio as-sendfree" }, sendBox, h("span", {}, h("b", {}, t("as.mode.sendFree")), h("small", {}, t("as.mode.sendFreeD"))));
-  sendRow.classList.toggle("off", p.mode !== "free");
+  // sending and PowerShell without asking: only in Free mode, so the boxes are off and greyed in the others
+  const freeBox = (key: "sendFree" | "shellFree", label: I18nKey, note: I18nKey) => {
+    const box = h("input", { type: "checkbox", class: "chk", checked: p[key], disabled: p.mode !== "free", onchange: (e: Event) => setAsstPrefs({ [key]: (e.target as HTMLInputElement).checked }) }) as HTMLInputElement;
+    const row = h("label", { class: "as-radio as-sendfree" }, box, h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
+    row.classList.toggle("off", p.mode !== "free");
+    return { row, set: (free: boolean) => ((box.disabled = !free), row.classList.toggle("off", !free)) };
+  };
+  const frees = [freeBox("sendFree", "as.mode.sendFree", "as.mode.sendFreeD"), freeBox("shellFree", "as.mode.shellFree", "as.mode.shellFreeD")];
   const mode = (v: "read" | "ask" | "free", label: I18nKey, note: I18nKey) =>
-    h("label", { class: "as-radio" }, h("input", { type: "radio", name: "as-mode", checked: p.mode === v, onchange: () => (setAsstPrefs({ mode: v }), (sendBox.disabled = v !== "free"), sendRow.classList.toggle("off", v !== "free")) }), h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
+    h("label", { class: "as-radio" }, h("input", { type: "radio", name: "as-mode", checked: p.mode === v, onchange: () => (setAsstPrefs({ mode: v }), frees.forEach((f) => f.set(v === "free"))) }), h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
   const group = (g: ToolGroup, label: I18nKey, note: I18nKey) =>
     h(
       "label",
@@ -141,7 +145,7 @@ export function settingsColumn(): HTMLElement {
       mode("read", "as.mode.read", "as.mode.readD"),
       mode("ask", "as.mode.ask", "as.mode.askD"),
       mode("free", "as.mode.free", "as.mode.freeD"),
-      sendRow,
+      ...frees.map((f) => f.row),
       h("p", { class: "as-note" }, t("as.set.always")),
     ),
     h(

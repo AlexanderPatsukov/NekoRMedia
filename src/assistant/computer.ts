@@ -76,7 +76,7 @@ async function allowed(ctx: ToolCtx, act: PcAct, what: string, where = "") {
   if (v.verdict === "never") throw new Error(NEVER[v.why] ?? "The Assistant never does that.");
   if ((v.verdict === "ask" && !sendsFreely(v.why, ctx.mode)) || (v.verdict === "careful" && ctx.mode !== "free")) {
     // a command is shown whole: the person says yes to exactly what runs
-    const w = v.why === "shell" ? what : cut(what, 120);
+    const w = v.why.startsWith("shell") ? what : cut(what, 120);
     if (!(await ctx.ask(tt(`as.q.${v.why}`, { what: w, site: where || act.program || "" })))) throw new Error(NO);
   }
 }
