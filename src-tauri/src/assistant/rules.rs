@@ -245,7 +245,7 @@ pub fn judge_pc(a: &PcAct) -> Verdict {
     let k = a.kind.as_str();
     let writes = matches!(k, "fs_write" | "fs_move" | "fs_copy" | "fs_mkdir" | "fs_trash");
     let acts_in_window = matches!(k, "ui_click" | "ui_type" | "ui_key" | "mouse" | "window_close" | "window_move");
-    let other = matches!(k, "open" | "window_focus" | "clipboard_set" | "process_stop" | "shell" | "volume");
+    let other = matches!(k, "open" | "app_open" | "window_focus" | "clipboard_set" | "process_stop" | "shell" | "volume");
     if !writes && !acts_in_window && !other {
         return Verdict::Ok;
     }
@@ -279,6 +279,13 @@ pub fn judge_pc(a: &PcAct) -> Verdict {
             }
             if !t.starts_with("http") && RUNS.iter().any(|e| t.ends_with(e)) && !t.ends_with("notepad.exe") && !t.ends_with("calc.exe") && !t.ends_with("mspaint.exe") {
                 return Verdict::Careful("run");
+            }
+            Verdict::Ok
+        }
+        // a program from the Start menu: its name is the title, what starts it the program
+        "app_open" => {
+            if security_place(a) || has(&a.program.to_lowercase(), SECURITY_CMDS) || SECURITY_PROGRAMS.iter().any(|s| a.program.to_lowercase().ends_with(s)) {
+                return Verdict::Never("security");
             }
             Verdict::Ok
         }
@@ -536,6 +543,11 @@ mod tests {
         a.title = "Безопасность Windows".into();
         a.label = "Выкл.".into();
         assert_eq!(judge_pc(&a), Verdict::Never("security"));
+        // a program from the Start menu: Windows Security and the registry editor are never started, others are
+        let app = |name: &str, id: &str| PcAct { kind: "app_open".into(), title: name.into(), program: id.into(), ..Default::default() };
+        assert_eq!(judge_pc(&app("Windows Security", "windowsdefender://")), Verdict::Never("security"));
+        assert_eq!(judge_pc(&app("Registry Editor", "Microsoft.Windows.AdministrativeTools.regedit.exe")), Verdict::Never("security"));
+        assert_eq!(judge_pc(&app("Telegram", "Telegram.TelegramDesktop")), Verdict::Ok);
         let mut a = pc("mouse");
         a.program = "consent.exe".into();
         assert_eq!(judge_pc(&a), Verdict::Never("security"));

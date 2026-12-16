@@ -223,6 +223,30 @@ export const COMPUTER: ATool[] = [
     line: (a, out) => (out ? tt("as.line.openPc", { what: cut(short(a.target)) }) : tt("as.line.pcNo", { what: cut(short(a.target)) })),
   },
   {
+    name: "app_open",
+    group: "computer",
+    description:
+      "Opens one of the person's programs by its name (\"Telegram\", \"Discord\", \"Steam\", \"Word\", \"Блокнот\"): brings its window to the front when it is open, else starts it from the Start menu (a program waiting in the tray shows its window). Use this, not a site, when the person names a program or a service they have a program for.",
+    parameters: obj({ name: str("the program's name as the Start menu shows it, in its own language (Telegram, not «телега»)") }, ["name"]),
+    async run(a) {
+      return invoke("assistant_app_open", { name: need(a, "name") });
+    },
+    line: (a, out) => {
+      const o = out as { focused?: string; opened?: string } | undefined;
+      if (o?.focused !== undefined) return tt("as.line.appFocus", { what: cut(String(a.name)) });
+      return o?.opened ? tt("as.line.openPc", { what: cut(o.opened) }) : tt("as.line.pcNo", { what: cut(String(a.name ?? "")) });
+    },
+  },
+  {
+    name: "apps",
+    group: "computer",
+    description: "The programs installed on the computer (the Start menu's list), all or those that fit a name. For when app_open did not find a program by the name you tried.",
+    parameters: obj({ query: str("a name or a part of it; leave out for all") }),
+    read: true,
+    run: (a) => invoke("assistant_apps", { query: optStr(a, "query") ?? null }),
+    line: (_a, out) => tt("as.line.apps", { n: (out as { total?: number })?.total ?? 0 }),
+  },
+  {
     name: "windows_list",
     group: "computer",
     description: "The open windows of programs: id, title, program, minimized, active (in front), position and size. Look here before acting on a window, and for the id that window_*, screen_shot and ui_tree take.",

@@ -44,6 +44,18 @@ pub fn open(target: &str) -> Result<()> {
     Ok(())
 }
 
+/// A program from the Start menu by its id (`shell:AppsFolder\<id>`, as the Start menu starts it).
+pub fn open_app(id: &str) -> Result<()> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    com();
+    let (f, a, op) = (wide("explorer.exe"), wide(&format!("shell:AppsFolder\\{id}")), wide("open"));
+    let r = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(f.as_ptr()), PCWSTR(a.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL) };
+    if r.0 as isize <= 32 {
+        return Err(format!("Windows could not start it (error {})", r.0 as isize));
+    }
+    Ok(())
+}
+
 /// "notepad F:\a.txt" is a program and what it opens; a path with spaces stays whole.
 fn split_program(t: &str) -> (String, String) {
     let t = t.trim();

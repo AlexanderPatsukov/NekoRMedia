@@ -17,6 +17,8 @@ export interface Chat {
   messages: Entry[];
   /** what the entries marked old said, squeezed by the quick model (they stay in sight, the model gets this) */
   summary?: string;
+  /** the title is no longer the first message's words: the quick model named the talk, or the person did */
+  named?: boolean;
 }
 export interface ChatInfo {
   id: string;

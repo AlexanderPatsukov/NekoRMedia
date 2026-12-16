@@ -1114,6 +1114,8 @@ pub fn run() {
             assistant::fs::assistant_fs_trash,
             assistant::fs::assistant_fs_places,
             assistant::win::assistant_open,
+            assistant::win::assistant_apps,
+            assistant::win::assistant_app_open,
             assistant::win::assistant_windows,
             assistant::win::assistant_window_facts,
             assistant::win::assistant_window,
