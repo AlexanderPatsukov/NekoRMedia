@@ -6,7 +6,18 @@ import type { ToolCall } from "../browser/ai";
 
 /** One entry of a talk, as the person sees it and as it goes to the model. */
 export type Entry =
-  | { role: "user"; text: string; images?: string[]; at: number; old?: boolean; tab?: { url: string; title: string } }
+  | {
+      role: "user";
+      text: string;
+      images?: string[];
+      at: number;
+      old?: boolean;
+      tab?: { url: string; title: string };
+      /** asked with /auto: worked on until done */
+      auto?: boolean;
+      /** not the person's: the Assistant's own push to go on with an /auto request it stopped half way */
+      nudge?: boolean;
+    }
   | { role: "assistant"; text: string; think?: string; calls?: ToolCall[]; at: number; old?: boolean; error?: string; stopped?: boolean }
   | { role: "tool"; id: string; name: string; args: string; result: string; line: string; ok: boolean; at: number; old?: boolean; image?: string };
 export interface Chat {

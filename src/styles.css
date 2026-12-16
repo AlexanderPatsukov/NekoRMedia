@@ -3363,6 +3363,8 @@ span.brp-ext-ic { background: var(--line); }
 .as-msg { position: relative; max-width: min(92%, 760px); padding: 8px 12px; line-height: 1.55; border-radius: 10px; overflow-wrap: anywhere; user-select: text; }
 .as-msg.me { align-self: flex-end; color: var(--text); background: var(--blue-dim); border-bottom-right-radius: 3px; }
 .as-msg.me .as-text { white-space: pre-wrap; }
+/* /auto: the Assistant's own push to go on, not the person's */
+.as-nudge { align-self: center; color: var(--text-3); font-size: 11.5px; padding: 2px 0; }
 .as-msg.ai { align-self: flex-start; color: var(--text); background: var(--raised); border-bottom-left-radius: 3px; }
 .as-pics { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .as-pics img { max-width: 180px; max-height: 140px; border-radius: 6px; }

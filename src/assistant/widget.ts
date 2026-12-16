@@ -36,13 +36,14 @@ export function actOf(name: string): AswAct {
 const cut = (s: string, n = 4000) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
 function msgOf(e: Entry, last: boolean, busy: boolean): AswMsg | null {
-  if (e.role === "user") return e.text ? { k: "me", text: cut(e.text) } : null;
+  if (e.role === "user") return e.text && !e.nudge ? { k: "me", text: cut(e.text) } : null;
   if (e.role === "tool") {
     const run = !e.result && busy;
     return { k: "tool", text: e.line || t(`as.wg.act.${actOf(e.name)}` as I18nKey), ok: e.ok, run };
   }
   if (e.error === "notools") return { k: "err", text: t("as.err.notools") };
   if (e.error === "steps") return { k: "err", text: t("as.err.steps") };
+  if (e.error === "autosteps") return { k: "err", text: t("as.err.autosteps") };
   if (e.error) return { k: "err", text: t("as.err.failed") };
   if (e.stopped) return { k: "note", text: e.text ? `${cut(e.text)}\n${t("as.stopped")}` : t("as.stopped") };
   if (e.text) return { k: "ai", text: cut(e.text) };

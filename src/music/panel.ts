@@ -5275,6 +5275,10 @@ export const musicMcp = {
       webResults: webList().length ? { query: ytQuery, count: webList().length } : undefined,
       widget: widgetOpen(),
       mini: miniShown(),
+      // the stage: the playing video (or the cover) large in the Player; full: over the whole Player
+      stage: S.stage,
+      full: S.stage && S.full,
+      video: !!cur && !!audio.getAttribute("src") && audio.videoWidth > 0,
     };
   },
   /** tracks whose title, artist, album or file name has every word of `query` */
@@ -5376,6 +5380,15 @@ export const musicMcp = {
         break;
       case "mini":
         if ((o.on ?? !S.mini) !== S.mini) toggleMini();
+        break;
+      case "stage":
+        if ((o.on ?? !S.stage) !== S.stage) setStage(!S.stage);
+        break;
+      case "full":
+        if ((o.on ?? !(S.stage && S.full)) !== (S.stage && S.full)) {
+          if (S.full && !S.stage) setStage(true);
+          else toggleFullPlayer();
+        }
         break;
       default:
         throw new Error(`no action "${o.action}"`);
