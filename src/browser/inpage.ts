@@ -231,6 +231,9 @@ export function pageLib() {
   const picIds = new WeakMap<Element, number>();
   const pics: Pic[] = [];
   const layers = new Map<number, HTMLCanvasElement>();
+  /** the address each layer was painted for: a site that puts another picture into the same element drops the layer */
+  const layerSrc = new Map<number, string>();
+  const srcOf = (el: Pic) => (el instanceof HTMLImageElement ? el.currentSrc || el.src : "");
   let showLayers = true;
   let looping = false;
 
@@ -247,7 +250,7 @@ export function pageLib() {
 
   /** Pictures big enough to have speech in them, with where they are on screen. */
   function images(min: number) {
-    const out: { k: number; x: number; y: number; w: number; h: number; vis: number; src: string; done: boolean }[] = [];
+    const out: { k: number; x: number; y: number; w: number; h: number; vis: number; src: string; done: boolean; ahead: boolean }[] = [];
     const list = [...Array.from(document.images), ...Array.from(document.querySelectorAll("canvas"))] as Pic[];
     for (const el of list) {
       if (el.hasAttribute("data-nekor-layer")) continue;
@@ -256,7 +259,10 @@ export function pageLib() {
       if (nw < min || nh < min || b.width < min * 0.6 || b.height < min * 0.6) continue;
       const shown = Math.max(0, Math.min(b.bottom, innerHeight) - Math.max(b.top, 0)) * Math.max(0, Math.min(b.right, innerWidth) - Math.max(b.left, 0));
       const k = picId(el);
-      out.push({ k, x: b.left, y: b.top, w: b.width, h: b.height, vis: shown / (b.width * b.height), src: el instanceof HTMLImageElement ? el.currentSrc || el.src : "", done: layers.has(k) });
+      const src = srcOf(el);
+      // the next pictures of a long strip, read before they come in sight
+      const ahead = b.top >= innerHeight && b.top < innerHeight * 2.5;
+      out.push({ k, x: b.left, y: b.top, w: b.width, h: b.height, vis: shown / (b.width * b.height), src, done: layers.has(k) && layerSrc.get(k) === src, ahead });
     }
     return out;
   }
@@ -294,9 +300,10 @@ export function pageLib() {
   function place() {
     for (const [k, cv] of layers) {
       const el = pics[k];
-      if (!el?.isConnected) {
+      if (!el?.isConnected || layerSrc.get(k) !== srcOf(el)) {
         cv.remove();
         layers.delete(k);
+        layerSrc.delete(k);
         continue;
       }
       // beside the picture, in its place among the page's layers (under the site's own bars and menus)
@@ -578,6 +585,7 @@ export function pageLib() {
       el.after(cv);
       layers.set(k, cv);
     }
+    layerSrc.set(k, srcOf(el));
     if (!looping) {
       looping = true;
       requestAnimationFrame(place);
@@ -592,6 +600,7 @@ export function pageLib() {
   function dropImages() {
     for (const cv of layers.values()) cv.remove();
     layers.clear();
+    layerSrc.clear();
     return true;
   }
 

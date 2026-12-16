@@ -23,9 +23,11 @@ export interface AiPrefs {
   to: string;
   /** sites whose pages are translated as soon as they open */
   auto: string[];
+  /** sites whose pictures (comics, manga) are translated as soon as a page opens, and on as it scrolls */
+  autoPics: string[];
 }
 const KEY = "nv.browser.ai";
-const DEFAULTS: AiPrefs = { base: "http://127.0.0.1:8888/v1", key: "", model: "", fast: "", engine: "google", msKey: "", msRegion: "", to: "ru", auto: [] };
+const DEFAULTS: AiPrefs = { base: "http://127.0.0.1:8888/v1", key: "", model: "", fast: "", engine: "google", msKey: "", msRegion: "", to: "ru", auto: [], autoPics: [] };
 
 export function aiPrefs(): AiPrefs {
   try {

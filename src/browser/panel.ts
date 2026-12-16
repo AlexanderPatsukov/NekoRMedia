@@ -544,6 +544,8 @@ function onTab(i: TabInfo) {
   if (i.url !== wasUrl) pageChanged(i.id, i.url);
   // a site set to be translated always: as soon as its page has loaded
   if (wasLoading && !i.loading && !i.private && host && aiPrefs().auto.includes(host) && !translating(i.id)) void translatePage(i.id, i.url, () => byId(i.id)?.title ?? "");
+  // …and one whose pictures are
+  if (wasLoading && !i.loading && !i.private && host && aiPrefs().autoPics.includes(host) && !translatingImages(i.id)) void translateImages(i.id, i.url);
   render();
   if (ownPage(x) !== wasOwn) syncShown();
   if (!i.loading) saveSession();
@@ -573,6 +575,16 @@ function trMenu(e: MouseEvent) {
         const auto = p.auto.includes(host) ? p.auto.filter((h) => h !== host) : [...p.auto, host];
         setAiPrefs({ auto });
         if (auto.includes(host) && !translating(x.id)) startTranslate(x);
+      },
+    },
+    {
+      label: tt("br.tr.alwaysPics", { host }),
+      checked: p.autoPics.includes(host),
+      disabled: !host || x.private,
+      run: () => {
+        const autoPics = p.autoPics.includes(host) ? p.autoPics.filter((h) => h !== host) : [...p.autoPics, host];
+        setAiPrefs({ autoPics });
+        if (autoPics.includes(host) && !translatingImages(x.id)) void translateImages(x.id, x.url);
       },
     },
     { sep: true },
