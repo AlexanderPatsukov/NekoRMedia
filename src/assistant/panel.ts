@@ -2,7 +2,7 @@
 // the right. The talk itself (chat.ts) is shared with the Browser's side panel.
 import { t } from "../i18n";
 import { askName, dialog, h, icon, iconButton } from "../ui";
-import { asst, asstReady, newChat, onAsst, openChat, removeChat, renameChat } from "./chat";
+import { asst, asstReady, compactLimit, kTok, newChat, onAsst, openChat, removeChat, renameChat, talkTokens } from "./chat";
 import { settingsColumn } from "./settings";
 import { buildTalk } from "./view";
 
@@ -11,6 +11,7 @@ let shown = false;
 let side: HTMLElement;
 let search: HTMLInputElement;
 let titleEl: HTMLElement;
+let tokEl: HTMLElement;
 let setCol: HTMLElement;
 let setBtn: HTMLButtonElement;
 let talk: ReturnType<typeof buildTalk>;
@@ -71,6 +72,22 @@ function remove(id: string, title: string) {
 function drawHead() {
   const c = asst.current();
   titleEl.textContent = c?.title || t("as.newChat");
+  drawTokens();
+}
+/** about how much of the model the talk takes, against where it is squeezed (redrawn at most twice a second) */
+let tokTimer = 0;
+function drawTokens() {
+  if (tokTimer) return;
+  tokTimer = window.setTimeout(() => {
+    tokTimer = 0;
+    const c = asst.current();
+    const n = c?.messages.length ? talkTokens(c) : 0;
+    const at = compactLimit(c ?? null);
+    tokEl.hidden = !n;
+    tokEl.textContent = at ? `≈${kTok(n)} / ${kTok(at)}` : `≈${kTok(n)}`;
+    tokEl.title = at ? t("as.tokens", { n: String(n), at: String(at) }) : t("as.tokensOff", { n: String(n) });
+    tokEl.classList.toggle("near", !!at && n > at * 0.85);
+  }, 500);
 }
 function toggleSettings(v: boolean = setCol.hidden === true) {
   setCol.hidden = !v;
@@ -84,6 +101,7 @@ export function buildAssistant(): HTMLElement {
   side = h("div", { class: "as-chats" });
   search = h("input", { class: "inp as-search", type: "search", placeholder: t("as.search"), spellcheck: false, oninput: drawList }) as HTMLInputElement;
   titleEl = h("b", { class: "as-title" });
+  tokEl = h("small", { class: "as-tokens", hidden: true });
   setCol = h("aside", { class: "as-setcol mcp-own", "aria-label": t("as.settings") }, settingsColumn());
   setBtn = iconButton("settings", t("as.settings"), () => toggleSettings());
   talk = buildTalk({ origin: () => ({ from: "app" }), shown: () => shown, openSettings: () => toggleSettings(true), hello });
@@ -91,7 +109,7 @@ export function buildAssistant(): HTMLElement {
     "section",
     { class: "as mcp-own", hidden: true, "aria-label": t("ws.assistant") },
     h("aside", { class: "as-side" }, h("div", { class: "as-side-h" }, h("button", { class: "btn primary as-new", onclick: () => (newChat(), talk.focus()) }, icon("plus", 14), t("as.newChat")), search), side),
-    h("main", { class: "as-main" }, h("header", { class: "as-head" }, icon("sparkles", 16), titleEl, setBtn), talk.el),
+    h("main", { class: "as-main" }, h("header", { class: "as-head" }, icon("sparkles", 16), titleEl, tokEl, setBtn), talk.el),
     setCol,
   );
   toggleSettings(localStorage.getItem(SET_KEY) !== "");
@@ -100,6 +118,7 @@ export function buildAssistant(): HTMLElement {
       drawList();
       drawHead();
     }
+    if (e === "update" || e === "busy") drawTokens();
   });
   // the Browser's "model settings" link lands here
   window.addEventListener("nv:assistantSettings", () => toggleSettings(true));

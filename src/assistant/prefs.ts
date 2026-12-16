@@ -80,6 +80,9 @@ export interface AsstPrefs {
   speakRate: number;
   /** in Free mode, sending (a message, a post, a comment) goes without asking too; off unless the person turns it on */
   sendFree: boolean;
+  /** the talk is squeezed into notes once it is about this many tokens (instructions and tools in); 0: only /compact
+   *  and when the model says it does not fit */
+  compactAt: number;
 }
 /** hold the key while speaking, or press it once and a pause ends the phrase */
 export type VoiceMode = "hold" | "pause";
@@ -87,7 +90,7 @@ export type SpeakMode = "off" | "voice" | "always";
 /** banks and payment sites the Assistant keeps its hands off; the person edits the list in the settings */
 export const DEFAULT_BANKS = ["sberbank.ru", "online.sberbank.ru", "tinkoff.ru", "tbank.ru", "vtb.ru", "alfabank.ru", "gazprombank.ru", "raiffeisen.ru", "sovcombank.ru", "privatbank.ua", "privat24.ua", "monobank.ua", "oschadbank.ua", "pumb.ua", "kaspi.kz", "halykbank.kz", "paypal.com", "wise.com", "revolut.com", "qiwi.com", "yoomoney.ru", "payoneer.com", "stripe.com", "chase.com", "bankofamerica.com", "wellsfargo.com", "citi.com", "hsbc.com", "barclays.co.uk", "santander.com", "ing.com", "n26.com", "binance.com", "coinbase.com", "bybit.com", "kraken.com"];
 const KEY = "nv.assistant";
-const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true, computer: true }, chat: "", banks: DEFAULT_BANKS, shell: false, widget: true, hotkey: "Ctrl+Alt+Space", talkKey: "", voiceModel: "", voiceLang: "auto", voiceMic: "", voiceMode: "hold", voiceSend: true, voiceWake: false, voiceCall: "", speak: "voice", speakVoice: "", speakRate: 1, sendFree: false };
+const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true, computer: true }, chat: "", banks: DEFAULT_BANKS, shell: false, widget: true, hotkey: "Ctrl+Alt+Space", talkKey: "", voiceModel: "", voiceLang: "auto", voiceMic: "", voiceMode: "hold", voiceSend: true, voiceWake: false, voiceCall: "", speak: "voice", speakVoice: "", speakRate: 1, sendFree: false, compactAt: 32000 };
 export function asstPrefs(): AsstPrefs {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<AsstPrefs>;
@@ -111,6 +114,7 @@ export function asstPrefs(): AsstPrefs {
       speakVoice: typeof v.speakVoice === "string" ? v.speakVoice : "",
       speakRate: typeof v.speakRate === "number" && v.speakRate >= 0.5 && v.speakRate <= 2 ? v.speakRate : 1,
       sendFree: v.sendFree === true,
+      compactAt: typeof v.compactAt === "number" && (v.compactAt === 0 || (v.compactAt >= 2000 && v.compactAt <= 2_000_000)) ? Math.round(v.compactAt) : DEFAULTS.compactAt,
     };
   } catch {
     return { ...DEFAULTS, groups: { ...DEFAULTS.groups } };

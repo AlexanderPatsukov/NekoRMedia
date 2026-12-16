@@ -36,7 +36,11 @@ const NOTOOLS = /\btools?\b|function.?call|tool.?choice|jinja|chat template/i;
 /** a tool's answer longer than this is a reading (a window, a page): only the last few go to the model whole */
 const HEAVY = 1500;
 /** about this many characters of a talk go to the model; past it, the old part becomes a summary */
-const CONTEXT_CHARS = 48_000;
+/** about how many characters a token is (Russian is denser, code sparser), and what a picture costs */
+const TOK = 3;
+const PIC_TOKENS = 1000;
+/** the instructions without the tools' list, about (the talk's notes are counted apart) */
+const PROMPT_CHARS = 7000;
 
 const subs = new Set<(e: AsstEvent) => void>();
 export function onAsst(f: (e: AsstEvent) => void) {
@@ -190,7 +194,7 @@ export function toApi(c: Chat, sees: boolean, tight = false): ApiMsg[] {
     pics = [];
   };
   for (const m of c.messages) {
-    if (m.old) continue;
+    if (m.old || (m.role === "assistant" && m.note)) continue;
     if (m.role === "tool") {
       if (!open.includes(m.id)) continue;
       open = open.filter((x) => x !== m.id);
@@ -280,19 +284,44 @@ async function modelSees(): Promise<{ pictures: boolean; attached: boolean }> {
   }
 }
 
+/** what an entry costs about as toApi sends it: long readings are cut there to their first lines */
+const costOf = (m: Entry) =>
+  (m.role === "tool" && m.result.length > HEAVY ? 700 : sizeOf(m)) + (m.role === "tool" && m.image ? PIC_TOKENS * TOK : 0) + (m.role === "user" ? (m.images?.length ?? 0) * PIC_TOKENS * TOK : 0);
+/** the tools' list of the last request (or of the settings now), as characters */
+let toolChars = 0;
+const toolsNow = () => (toolChars ||= JSON.stringify(schemaOf(toolsFor(asstPrefs().mode, asstPrefs().groups))).length);
+/** the instructions and the tools' list, in tokens (English, about 4 characters each), and the talk's notes */
+export const fixedTokens = (c: Chat | null = current) => Math.round((PROMPT_CHARS + toolsNow()) / 4 + (c?.summary?.length ?? 0) / TOK);
+/** where the talk is squeezed (0: never by itself): a number under what the instructions and tools take alone would
+ *  squeeze every request for nothing, so it is at least that and 4000 more */
+export const compactLimit = (c: Chat | null = current) => asstPrefs().compactAt && Math.max(asstPrefs().compactAt, fixedTokens(c) + 4000);
+/** About how many tokens the talk takes in the model now: the instructions, the tools, the notes and what goes of it. */
+export function talkTokens(c: Chat | null = current, sees = true): number {
+  if (!c) return 0;
+  let chars = 0;
+  let pics = 0;
+  for (const m of toApi(c, sees)) {
+    const v = m.content;
+    if (typeof v === "string") chars += v.length;
+    else if (Array.isArray(v)) for (const p of v as { type: string; text?: string }[]) p.type === "text" ? (chars += p.text?.length ?? 0) : pics++;
+    if (m.tool_calls) chars += JSON.stringify(m.tool_calls).length;
+  }
+  return fixedTokens(c) + Math.round(chars / TOK) + pics * PIC_TOKENS;
+}
 const sizeOf = (m: Entry) => (m.role === "tool" ? m.result.length + m.args.length : m.role === "assistant" ? m.text.length + JSON.stringify(m.calls ?? "").length : m.text.length) + 40;
 /** A long talk: its old part (whole requests, up to a message of the person) becomes a summary by the quick model. */
-async function squeeze(c: Chat, signal: AbortSignal, all = false) {
+async function squeeze(c: Chat, signal: AbortSignal, all = false, room = 0) {
   const live = c.messages.filter((m) => !m.old);
-  let total = live.reduce((n, m) => n + sizeOf(m), 0);
-  if (!all && total <= CONTEXT_CHARS) return;
+  // room: the tokens the requests left whole may take
+  let total = live.reduce((n, m) => n + costOf(m), 0) / TOK;
+  if (!all && total <= room) return;
   const starts = live.map((m, i) => (m.role === "user" && !m.nudge ? i : -1)).filter((i) => i > 0);
-  // keep at least the last two requests, and as much as half the room holds (/compact: none of it)
+  // the request being worked on stays, and the ones before it as long as they fit (/compact: none of it)
   let cut = all ? live.length : -1;
-  for (const i of all ? [] : starts.slice(0, -2)) {
-    total -= live.slice(cut < 0 ? 0 : cut, i).reduce((n, m) => n + sizeOf(m), 0);
+  for (const i of all ? [] : starts) {
+    total -= live.slice(cut < 0 ? 0 : cut, i).reduce((n, m) => n + costOf(m), 0) / TOK;
     cut = i;
-    if (total <= CONTEXT_CHARS / 2) break;
+    if (total <= room) break;
   }
   if (cut <= 0) return;
   const old = live.slice(0, cut);
@@ -320,15 +349,29 @@ async function squeeze(c: Chat, signal: AbortSignal, all = false) {
 /** /auto: a long run's own steps, squeezed while it goes. The request stays, the last steps stay, the steps before
  *  them (and anything older) become notes, once what goes to the model nears the room (or the model said it is
  *  too long: force). */
+/** The talk near the number of tokens the person set (or the model said it does not fit: force): the requests before
+ *  this one are squeezed into notes first, then this one's own earlier steps. The person sees a line about it. */
+async function compact(c: Chat, signal: AbortSignal, sees: boolean, force = false) {
+  const limit = compactLimit(c);
+  const before = talkTokens(c, sees);
+  if (!force && (!limit || before <= limit)) return;
+  // the rest down to about half the limit, so it is not squeezed again at once
+  await squeeze(c, signal, false, force ? 0 : Math.max(0, Math.round(limit * 0.5) - fixedTokens(c)));
+  if (force || talkTokens(c, sees) > limit) await squeezeRun(c, signal, force);
+  const after = talkTokens(c, sees);
+  if (after >= before) return;
+  log("info", "assistant", `the talk squeezed: about ${before} tokens to ${after}`);
+  push(c, { role: "assistant", text: t("as.autoCompacted", { from: kTok(before), to: kTok(after) }), note: true, at: Date.now() });
+}
+/** 12400 as "12.4K" */
+export const kTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, "")}K` : String(n));
+
 async function squeezeRun(c: Chat, signal: AbortSignal, force = false) {
   const live = c.messages.filter((m) => !m.old);
-  // what toApi sends: long readings are cut there to their first lines, pictures cost about this much each
-  const size = live.reduce((n, m) => n + (m.role === "tool" && m.result.length > HEAVY ? 700 : sizeOf(m)) + (m.role === "tool" && m.image ? 3000 : 0), 0);
-  if (!force && size <= CONTEXT_CHARS * 2) return;
   let u = -1;
   live.forEach((m, i) => m.role === "user" && !m.nudge && (u = i));
   const steps = live.map((m, i) => (i > u && m.role === "assistant" && m.calls?.length ? i : -1)).filter((i) => i >= 0);
-  const keep = force ? 3 : 8;
+  const keep = force ? 3 : 6;
   if (steps.length <= keep) return;
   const cut = steps[steps.length - keep];
   const old = live.slice(0, cut).filter((m, i) => i !== u);
@@ -534,12 +577,12 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
   let last: Entry & { role: "assistant" } = { role: "assistant", text: "", at: Date.now() };
   try {
     const sees = await modelSees();
-    await squeeze(c, ac.signal);
+    toolChars = JSON.stringify(schema).length;
     // /auto: pushes to go on given in a row (the model stopped without saying it is done)
     let nudges = 0;
     newRequest();
     for (let step = 0; step < (auto ? AUTO_STEPS : MAX_STEPS); step++) {
-      if (auto) await squeezeRun(c, ac.signal);
+      await compact(c, ac.signal, sees.pictures || sees.attached);
       const sys = await systemPrompt(c, origin, auto);
       const e: Entry & { role: "assistant" } = { role: "assistant", text: "", at: Date.now() };
       last = e;
@@ -560,8 +603,11 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
             if (ac.signal.aborted || !TOO_LONG.test(String(err))) throw err;
             log("warn", "assistant", "the talk is too long for the model: the old readings are cut further");
             return ask(true).catch(async (err2) => {
-              if (!auto || ac.signal.aborted || !TOO_LONG.test(String(err2))) throw err2;
-              await squeezeRun(c, ac.signal, true);
+              if (ac.signal.aborted || !TOO_LONG.test(String(err2))) throw err2;
+              // the entry being answered stays last: the squeeze goes before it
+              c.messages.splice(c.messages.indexOf(e), 1);
+              await compact(c, ac.signal, sees.pictures || sees.attached, true);
+              c.messages.push(e);
               return ask(true);
             });
           });

@@ -81,6 +81,9 @@ const pretty = (s: string) => {
 function entryEl(e: Entry, last: boolean, openSettings: () => void): HTMLElement | null {
   if (e.role === "user") {
     if (e.nudge) return h("div", { class: "as-nudge" }, t("as.nudge"));
+  }
+  if (e.role === "assistant" && e.note) return h("div", { class: "as-nudge" }, e.text);
+  if (e.role === "user") {
     return h(
       "div",
       { class: "as-msg me" },
