@@ -80,12 +80,14 @@ const pretty = (s: string) => {
 };
 function entryEl(e: Entry, last: boolean, openSettings: () => void): HTMLElement | null {
   if (e.role === "user") {
+    if (e.nudge) return h("div", { class: "as-nudge" }, t("as.nudge"));
     return h(
       "div",
       { class: "as-msg me" },
       e.text ? h("div", { class: "as-text" }, e.text) : null,
       e.images?.length ? h("div", { class: "as-pics" }, ...e.images.map((src) => h("img", { src, alt: "" }))) : null,
       e.tab ? h("div", { class: "as-from", title: e.tab.url }, icon("globe", 11), e.tab.title || e.tab.url) : null,
+      e.auto ? h("div", { class: "as-from" }, t("as.autoChip")) : null,
     );
   }
   if (e.role === "tool") {
@@ -103,6 +105,7 @@ function entryEl(e: Entry, last: boolean, openSettings: () => void): HTMLElement
   if (e.text) kids.push(md(e.text));
   else if (working && !e.think) kids.push(h("span", { class: "as-dots" }, h("i"), h("i"), h("i")));
   if (e.error === "notools") kids.push(h("div", { class: "as-err" }, h("p", {}, t("as.err.notools")), h("button", { class: "btn btn-sm", onclick: openSettings }, t("as.err.pick"))));
+  else if (e.error === "autosteps") kids.push(h("div", { class: "as-err" }, t("as.err.autosteps")));
   else if (e.error === "steps") kids.push(h("div", { class: "as-err" }, h("p", {}, t("as.err.steps")), last ? h("button", { class: "btn btn-sm", onclick: () => void send(t("as.goOn")) }, t("as.goOnBtn")) : null));
   else if (e.error) {
     const server = /models|connect|did not answer|could not resolve|refused/i.test(e.error);
