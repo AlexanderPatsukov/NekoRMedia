@@ -10,6 +10,7 @@ import { toast } from "../ui";
 import { send } from "./chat";
 import { asstPrefs } from "./prefs";
 import type { AswVoice, AswVoiceState } from "./wproto";
+import { hush } from "./speech";
 
 export type ModelPhase = "none" | "getting" | "paused" | "checking" | "ready" | "error";
 export interface ModelState {
@@ -104,6 +105,7 @@ function onEv(e: VoiceEv) {
       if (kind === "wake" && !woke) return;
       return set(e.state === "speech" ? "speech" : kind === "wake" ? "woke" : "listen", e.level);
     case "wake":
+      hush();
       woke = true;
       return set("woke", 0, "");
     case "sleep":
@@ -145,7 +147,7 @@ function deliver(text: string) {
   const s = text.trim();
   if (!s) return;
   log("info", "assistant", `voice: heard ${s.length} characters`);
-  if (asstPrefs().voiceSend) void send(s, { origin: { from: "app" } });
+  if (asstPrefs().voiceSend) void send(s, { origin: { from: "app" }, spoken: true });
   else tellAll("fill", s);
 }
 
@@ -200,6 +202,8 @@ async function begin(k: Kind, mode: "hold" | "pause" | "wake"): Promise<boolean>
 /** Starts a talk: `hold` until endTalk (the key let go), `pause` until a pause. False when there is no voice. */
 export async function startTalk(mode: "hold" | "pause"): Promise<boolean> {
   if (kind === "talk") return true;
+  // the person speaks: the Assistant stops reading its answer
+  hush();
   // the call's listening makes way (one microphone); it comes back when the talk is over
   if (kind === "wake") {
     // its last events (its "idle") are not this talk's

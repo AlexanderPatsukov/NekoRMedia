@@ -200,9 +200,141 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
+// ---- the person's programs --------------------------------------------------------------------------------------
+
+/// A program from the Start menu: its name, and what starts it (`shell:AppsFolder\<id>`: desktop and Store ones alike).
+#[derive(Clone, Debug, PartialEq)]
+pub struct App {
+    pub name: String,
+    pub id: String,
+}
+
+/// lower-case, ё as е, letters and digits with one space between words
+fn norm(s: &str) -> String {
+    let t: String = s.to_lowercase().chars().map(|c| if c == 'ё' { 'е' } else if c.is_alphanumeric() { c } else { ' ' }).collect();
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// How well a name fits what was asked (lower is better): the same, has it as a whole word, starts with it, a word
+/// starts with it, has it inside, or is part of it ("telegram desktop" asked, "Telegram" there).
+fn fit_score(name: &str, q: &str) -> Option<u8> {
+    let (n, q) = (norm(name), norm(q));
+    if q.is_empty() || n.is_empty() {
+        return None;
+    }
+    if n == q {
+        Some(0)
+    } else if format!(" {n} ").contains(&format!(" {q} ")) {
+        Some(1)
+    } else if n.starts_with(&q) {
+        Some(2)
+    } else if n.split(' ').any(|w| w.starts_with(&q)) {
+        Some(3)
+    } else if n.contains(&q) {
+        Some(4)
+    } else if n.chars().count() >= 3 && q.split(' ').any(|w| w == n || n.split(' ').all(|x| q.contains(x))) {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+/// The programs that fit a name, best first.
+pub fn find_apps<'a>(apps: &'a [App], q: &str) -> Vec<&'a App> {
+    let mut hits: Vec<(u8, &App)> = apps.iter().filter_map(|a| fit_score(&a.name, q).map(|s| (s, a))).collect();
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.name.len().cmp(&b.1.name.len())));
+    hits.into_iter().map(|h| h.1).collect()
+}
+
+/// Windows' own list of the Start menu's programs (what `Get-StartApps` gives), kept two minutes. Links to sites
+/// ("Steam Support Center") are left out: those are pages, not programs.
+fn start_apps() -> Result<Vec<App>> {
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Vec<App>)>> = Mutex::new(None);
+    if let Some((at, list)) = CACHE.lock().unwrap().as_ref() {
+        if at.elapsed() < Duration::from_secs(120) {
+            return Ok(list.clone());
+        }
+    }
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"]);
+    crate::grab::quiet(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("the list of programs: {e}"))?;
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("the list of programs: {e}"))?;
+    let items = match v {
+        Value::Array(a) => a,
+        one => vec![one],
+    };
+    let list: Vec<App> = items
+        .iter()
+        .map(|x| App { name: s(&x["Name"]), id: s(&x["AppID"]) })
+        .filter(|a| !a.name.is_empty() && !a.id.is_empty() && !a.id.contains("://"))
+        .collect();
+    *CACHE.lock().unwrap() = Some((Instant::now(), list.clone()));
+    Ok(list)
+}
+
+/// The programs in the Start menu, all or those that fit a name.
+#[tauri::command]
+pub async fn assistant_apps(query: Option<String>) -> Result<Value> {
+    off(move || {
+        let all = start_apps()?;
+        let q = query.unwrap_or_default();
+        let list: Vec<&App> = if q.trim().is_empty() { all.iter().collect() } else { find_apps(&all, &q) };
+        let shown: Vec<Value> = list.iter().take(80).map(|a| json!({ "name": a.name })).collect();
+        Ok(json!({ "apps": shown, "total": list.len() }))
+    })
+    .await
+}
+
+/// A program by its name: its window brought to the front when it is open, else started from the Start menu (a program
+/// that runs in the tray shows its window then). A window whose title only mentions the name (a site in a browser)
+/// is the last choice.
+#[tauri::command]
+pub async fn assistant_app_open(name: String) -> Result<Value> {
+    off(move || {
+        let q = name.trim().to_string();
+        if q.is_empty() {
+            return Err("give the program's name".into());
+        }
+        let wins = imp::windows()?;
+        let wins: Vec<&Value> = wins["windows"].as_array().map(|a| a.iter().filter(|w| !w["own"].as_bool().unwrap_or(false)).collect()).unwrap_or_default();
+        let by_program = wins.iter().find(|w| {
+            let p = s(&w["program"]);
+            let b = p.rsplit(['\\', '/']).next().unwrap_or(&p).trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
+            fit_score(&b, &q).is_some_and(|x| x <= 3)
+        });
+        let focus = |w: &Value| -> Result<Value> {
+            let id = w["id"].as_i64().unwrap_or_default();
+            let f = imp::window_facts(id)?;
+            guard(&PcAct { kind: "window_focus".into(), program: s(&f["program"]), title: s(&f["title"]), own: false, ..Default::default() })?;
+            imp::window(id, "focus", None, None, None, None)?;
+            super::did(&format!("program brought to the front: {} ({})", s(&f["title"]), s(&f["program"])));
+            Ok(json!({ "focused": f["title"], "program": f["program"], "window": id }))
+        };
+        if let Some(w) = by_program {
+            return focus(w);
+        }
+        let apps = start_apps()?;
+        if let Some(a) = find_apps(&apps, &q).first() {
+            guard(&PcAct { kind: "app_open".into(), title: a.name.clone(), program: a.id.clone(), ..Default::default() })?;
+            imp::open_app(&a.id)?;
+            super::did(&format!("program started: {}", a.name));
+            // its window needs a moment
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            return Ok(json!({ "opened": a.name, "note": "look for its window with windows_list" }));
+        }
+        if let Some(w) = wins.iter().find(|w| norm(&s(&w["title"])).contains(&norm(&q))) {
+            return focus(w);
+        }
+        Err(format!("there is no program called «{q}» on this computer (look with apps); its site can be opened in the Browser"))
+    })
+    .await
+}
+
 /// A picture of the whole screen or of one window, at most `max` pixels on its longer side.
 #[tauri::command]
-pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>) -> Result<Value> {
+pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>, save: Option<String>) -> Result<Value> {
     off(move || {
         let (bgra, w, h, left, top) = imp::grab(window)?;
         let (w2, h2, scale) = fit(w, h, max.unwrap_or(1600).clamp(400, 2400));
@@ -224,6 +356,18 @@ pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>) -> Res
             let mut wr = enc.write_header().map_err(|e| e.to_string())?;
             wr.write_image_data(&rgba).map_err(|e| e.to_string())?;
         }
+        // kept as a file too, to attach it somewhere (the same picture the model sees)
+        if let Some(p) = save.filter(|p| !p.trim().is_empty()) {
+            let path = std::path::PathBuf::from(&p);
+            if super::fs::is_protected(&path) {
+                return Err("not done: the Assistant never writes in Windows' own folders".into());
+            }
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            std::fs::write(&path, &png_bytes).map_err(|e| format!("{p}: {e}"))?;
+            super::did(&format!("saved a picture of the screen to {p}"));
+        }
         let shot = Shot { left, top, scale };
         *LAST_SHOT.lock().map_err(|e| e.to_string())? = Some(shot);
         use base64::Engine;
@@ -234,8 +378,8 @@ pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>) -> Res
 
 /// The elements of a window, numbered; the numbers are used by ui_act until the next read.
 #[tauri::command]
-pub async fn assistant_ui_tree(window: i64, max: Option<usize>) -> Result<Value> {
-    off(move || imp::ui_tree(window, max.unwrap_or(300).clamp(20, 800))).await
+pub async fn assistant_ui_tree(window: i64, max: Option<usize>, find: Option<String>) -> Result<Value> {
+    off(move || imp::ui_tree(window, max.unwrap_or(300).clamp(20, 800), find)).await
 }
 
 /// What is known about a numbered element, for the rules.
@@ -311,8 +455,19 @@ pub async fn assistant_mouse(action: String, x: f64, y: f64, x2: Option<f64>, y2
 }
 
 #[tauri::command]
-pub async fn assistant_clipboard(text: Option<String>) -> Result<Value> {
-    off(move || match text {
+pub async fn assistant_clipboard(text: Option<String>, files: Option<Vec<String>>) -> Result<Value> {
+    off(move || match (text, files) {
+        (_, Some(f)) if !f.is_empty() => {
+            for p in &f {
+                if !std::path::Path::new(p).is_file() {
+                    return Err(format!("there is no file {p}"));
+                }
+            }
+            imp::clipboard_files(&f)?;
+            super::did(&format!("put {} file(s) on the clipboard: {}", f.len(), f.join(", ")));
+            Ok(json!({ "files": f.len() }))
+        }
+        (text, _) => match text {
         Some(t) => {
             imp::clipboard_set(&t)?;
             super::did(&format!("put {} characters on the clipboard", t.chars().count()));
@@ -324,6 +479,7 @@ pub async fn assistant_clipboard(text: Option<String>) -> Result<Value> {
             let cut: String = t.chars().take(20_000).collect();
             Ok(json!({ "text": cut, "chars": n, "cut": n > 20_000 }))
         }
+        },
     })
     .await
 }
@@ -398,6 +554,9 @@ mod imp {
     pub fn open(_: &str) -> Result<()> {
         Err(NO.into())
     }
+    pub fn open_app(_: &str) -> Result<()> {
+        Err(NO.into())
+    }
     pub fn windows() -> Result<Value> {
         Err(NO.into())
     }
@@ -413,7 +572,7 @@ mod imp {
     pub fn grab(_: Option<i64>) -> Result<(Vec<u8>, u32, u32, i32, i32)> {
         Err(NO.into())
     }
-    pub fn ui_tree(_: i64, _: usize) -> Result<Value> {
+    pub fn ui_tree(_: i64, _: usize, _: Option<String>) -> Result<Value> {
         Err(NO.into())
     }
     pub fn ui_facts(_: usize) -> Result<Value> {
@@ -433,6 +592,9 @@ mod imp {
         Err(NO.into())
     }
     pub fn clipboard_set(_: &str) -> Result<()> {
+        Err(NO.into())
+    }
+    pub fn clipboard_files(_: &[String]) -> Result<()> {
         Err(NO.into())
     }
     pub fn processes() -> Result<Value> {
@@ -474,6 +636,37 @@ mod tests {
         assert_eq!(t[8], Stroke::Vk(0x0D, true));
         // letters outside the basic plane are two units each
         assert_eq!(text_strokes("😀").len(), 4);
+    }
+
+    #[test]
+    fn a_program_is_found_by_its_name() {
+        let app = |n: &str| App { name: n.into(), id: n.into() };
+        let apps = vec![app("Telegram"), app("Discord"), app("Steam"), app("Microsoft Word"), app("Блокнот"), app("Word Online helper"), app("Steam Support")];
+        let names = |q: &str| find_apps(&apps, q).iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names("телега").first(), None);
+        assert_eq!(names("telegram")[0], "Telegram");
+        assert_eq!(names("Telegram Desktop")[0], "Telegram");
+        assert_eq!(names("TELEGRAM")[0], "Telegram");
+        assert_eq!(names("steam")[0], "Steam");
+        assert_eq!(names("word")[0], "Microsoft Word");
+        assert_eq!(names("блокнот")[0], "Блокнот");
+        assert!(names("photoshop").is_empty());
+        assert_eq!(fit_score("Telegram", "tele"), Some(2));
+        assert_eq!(fit_score("Microsoft Edge", "edge"), Some(1));
+        assert_eq!(fit_score("Ёлка", "елка"), Some(0));
+    }
+
+    /// Windows' real Start menu list (opens nothing): `cargo test -- --ignored the_start_menu_is_read`
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn the_start_menu_is_read() {
+        let all = start_apps().unwrap();
+        assert!(all.len() > 10, "{} programs", all.len());
+        assert!(all.iter().all(|a| !a.id.contains("://")));
+        for q in ["telegram", "discord", "steam", "word", "блокнот", "notepad", "калькулятор", "calculator"] {
+            eprintln!("{q:>12} -> {:?}", find_apps(&all, q).iter().take(3).map(|a| (&a.name, &a.id)).collect::<Vec<_>>());
+        }
     }
 
     #[test]

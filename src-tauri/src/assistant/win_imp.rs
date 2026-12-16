@@ -44,6 +44,18 @@ pub fn open(target: &str) -> Result<()> {
     Ok(())
 }
 
+/// A program from the Start menu by its id (`shell:AppsFolder\<id>`, as the Start menu starts it).
+pub fn open_app(id: &str) -> Result<()> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    com();
+    let (f, a, op) = (wide("explorer.exe"), wide(&format!("shell:AppsFolder\\{id}")), wide("open"));
+    let r = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(f.as_ptr()), PCWSTR(a.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL) };
+    if r.0 as isize <= 32 {
+        return Err(format!("Windows could not start it (error {})", r.0 as isize));
+    }
+    Ok(())
+}
+
 /// "notepad F:\a.txt" is a program and what it opens; a path with spaces stays whole.
 fn split_program(t: &str) -> (String, String) {
     let t = t.trim();
@@ -430,7 +442,9 @@ fn el_facts(u: &Uia, e: &IUIAutomationElement) -> Value {
     }
 }
 
-pub fn ui_tree(window: i64, max: usize) -> Result<Value> {
+/// `find`: only the elements whose name or value has these words (a long chat or list is read in parts).
+pub fn ui_tree(window: i64, max: usize, find: Option<String>) -> Result<Value> {
+    let find = find.map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty());
     let h = hwnd(window);
     if !unsafe { IsWindow(Some(h)) }.as_bool() {
         return Err("that window is gone: list the windows again".into());
@@ -465,7 +479,12 @@ pub fn ui_tree(window: i64, max: usize) -> Result<Value> {
             let name: String = bstr(e.CurrentName()).chars().take(120).collect();
             let shown = !offscreen && (!name.trim().is_empty() || actionable(role)) && !matches!(role, "scrollbar" | "thumb" | "separator" | "titlebar");
             let child_depth = if shown { depth + 1 } else { depth };
-            if shown {
+            let wanted = match &find {
+                None => true,
+                Some(f) => name.to_lowercase().contains(f.as_str()) || (matches!(role, "edit" | "combobox" | "document") && el_value(&e).is_some_and(|v| v.to_lowercase().contains(f.as_str()))),
+            };
+            let depth = if find.is_some() { 0 } else { depth };
+            if shown && wanted {
                 let n = u.refs.len() + 1;
                 let mut line = format!("{}[{n}] {role}", "  ".repeat(depth.min(12)));
                 if !name.trim().is_empty() {
@@ -505,7 +524,7 @@ pub fn ui_tree(window: i64, max: usize) -> Result<Value> {
 
 pub fn ui_facts(id: usize) -> Result<Value> {
     on_uia(move |u| {
-        let e = u.refs.get(id.wrapping_sub(1)).cloned().ok_or("no element with that number: read the window again (ui_read)")?;
+        let e = u.refs.get(id.wrapping_sub(1)).cloned().ok_or("no element with that number: read the window again (ui_tree)")?;
         Ok(el_facts(u, &e))
     })
 }
@@ -513,7 +532,7 @@ pub fn ui_facts(id: usize) -> Result<Value> {
 pub fn last_window_facts() -> Result<Value> {
     on_uia(|u| {
         if u.window.0.is_null() || !unsafe { IsWindow(Some(u.window)) }.as_bool() {
-            return Err("read a window first (ui_read)".to_string());
+            return Err("read a window first (ui_tree)".to_string());
         }
         let mut f = facts_of(u.window);
         f["label"] = json!("");
@@ -556,7 +575,7 @@ pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: 
     let plan = on_uia(move |u| -> Result<(String, Option<RECT>, isize)> {
         let win = u.window.0 as isize;
         let Some(i) = id else { return Ok(("keys".into(), None, win)) };
-        let e = u.refs.get(i.wrapping_sub(1)).cloned().ok_or("no element with that number: read the window again (ui_read)")?;
+        let e = u.refs.get(i.wrapping_sub(1)).cloned().ok_or("no element with that number: read the window again (ui_tree)")?;
         unsafe {
             if e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
                 return Err("that is a password box: the Assistant never types there".into());
@@ -570,6 +589,15 @@ pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: 
                 "click" => {
                     if hit_is(u, &e) {
                         return Ok(("mouse".into(), Some(r), win));
+                    }
+                    // scrolled away in a list: into sight first, then the mouse as usual
+                    if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) {
+                        if p.ScrollIntoView().is_ok() {
+                            std::thread::sleep(Duration::from_millis(150));
+                            if hit_is(u, &e) {
+                                return Ok(("mouse".into(), Some(el_rect(&e)), win));
+                            }
+                        }
                     }
                     // hidden or covered: the element's own action, like a screen reader does
                     if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
@@ -587,6 +615,12 @@ pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: 
                     if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
                         p.Expand().map_err(er)?;
                         return Ok(("expanded".into(), Some(r), win));
+                    }
+                    // programs that speak the old accessibility (Qt's Telegram, many others): their default action
+                    if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
+                        if !bstr(p.CurrentDefaultAction()).trim().is_empty() && p.DoDefaultAction().is_ok() {
+                            return Ok(("invoked".into(), Some(r), win));
+                        }
                     }
                     Ok(("mouse".into(), Some(r), win))
                 }
@@ -621,7 +655,7 @@ pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: 
         ("click", "mouse") => {
             let r = rect.unwrap_or_default();
             if r.right <= r.left {
-                return Err("that element has no place on the screen: it cannot be clicked".into());
+                return Err("that element is not on the screen now (the window changed, or it is scrolled away): read the window again with ui_tree, or scroll to it".into());
             }
             let (x, y) = center(&r);
             mouse("click", x, y, None, 0)?;
@@ -661,6 +695,13 @@ pub fn clipboard_get() -> Result<String> {
 
 pub fn clipboard_set(t: &str) -> Result<()> {
     clipboard_win::set_clipboard_string(t).map_err(|e| e.to_string())
+}
+
+/// Files on the clipboard as Explorer's Copy puts them: Ctrl+V in a chat or a mail attaches them, in a folder copies.
+pub fn clipboard_files(paths: &[String]) -> Result<()> {
+    let _c = clipboard_win::Clipboard::new_attempts(10).map_err(|e| e.to_string())?;
+    clipboard_win::raw::empty().map_err(|e| e.to_string())?;
+    clipboard_win::raw::set_file_list(paths).map_err(|e| e.to_string())
 }
 
 struct Proc {

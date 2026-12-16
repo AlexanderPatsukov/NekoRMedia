@@ -4,10 +4,11 @@ import * as AI from "../browser/ai";
 import { t, type I18nKey } from "../i18n";
 import { comboLabel, comboOf } from "../capconfig";
 import { h, iconButton, toast } from "../ui";
-import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type ToolGroup } from "./prefs";
+import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type SpeakMode, type ToolGroup } from "./prefs";
 import { api } from "../backend";
 import { applyWake, callWords, cancelModel, fetchModel, modelName, modelToUse, pauseModel, removeModel, restartWake, sizeText, suggestedModel, voiceErr, voiceInfo, type ModelState, type VoiceInfo } from "./voice";
 import { applyAssistantKeys, closeAssistantWidget, openAssistantWidget } from "./widget";
+import { hush, speak, voices } from "./speech";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 const field = (label: string, ...kids: HTMLElement[]) => h("label", { class: "field" }, h("span", {}, label), h("div", { class: "form-row" }, ...kids));
@@ -330,11 +331,36 @@ function voiceSection(): HTMLElement {
     onkeydown: (e: KeyboardEvent) => e.key === "Enter" && (e.target as HTMLInputElement).blur(),
   }) as HTMLInputElement;
 
+  // answers read aloud, by Windows' voices
+  const speakMode = (v: SpeakMode, label: I18nKey, note: I18nKey) =>
+    h("label", { class: "as-radio" }, h("input", { type: "radio", name: "as-vo-speak", checked: p.speak === v, onchange: () => (setAsstPrefs({ speak: v }), v === "off" && hush()) }), h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
+  const voiceSel = h("select", { class: "sel grow", onchange: (e: Event) => setAsstPrefs({ speakVoice: (e.target as HTMLSelectElement).value }) }, h("option", { value: "" }, t("as.vo.voiceAuto"))) as HTMLSelectElement;
+  const rateSel = h(
+    "select",
+    { class: "sel", onchange: (e: Event) => setAsstPrefs({ speakRate: Number((e.target as HTMLSelectElement).value) }) },
+    ...[0.75, 1, 1.25, 1.5, 1.75, 2].map((r) => h("option", { value: String(r), selected: r === p.speakRate }, `×${r}`)),
+  ) as HTMLSelectElement;
+  const tryBtn = h("button", { class: "btn", type: "button", onclick: () => void speak(t("as.vo.sample"), { voice: voiceSel.value || undefined, rate: Number(rateSel.value) }) }, t("as.vo.try"));
+  void voices().then((all) => {
+    const mine = asstPrefs().speakVoice;
+    for (const v of all) voiceSel.append(h("option", { value: v.voiceURI, selected: v.voiceURI === mine }, `${v.name} (${v.lang})${v.localService ? "" : ` · ${t("as.vo.online")}`}`));
+    if (!all.length) voiceSel.append(h("option", { value: "", disabled: true }, t("as.vo.noVoices")));
+  });
+  const speech = [
+    h("span", { class: "as-vo-h" }, t("as.vo.speak")),
+    speakMode("off", "as.vo.speakOff", "as.vo.speakOffD"),
+    speakMode("voice", "as.vo.speakVoice", "as.vo.speakVoiceD"),
+    speakMode("always", "as.vo.speakAll", "as.vo.speakAllD"),
+    field(t("as.vo.voice"), voiceSel),
+    field(t("as.vo.rate"), rateSel, tryBtn),
+    h("p", { class: "as-note" }, t("as.vo.speakD")),
+  ];
+
   void (async () => {
     try {
       info = await voiceInfo();
     } catch (e) {
-      body.replaceChildren(h("small", { class: "as-st bad" }, String(e)));
+      body.replaceChildren(h("small", { class: "as-st bad" }, String(e)), ...speech);
       return;
     }
     draw();
@@ -367,6 +393,7 @@ function voiceSection(): HTMLElement {
       check(p.voiceWake, "as.vo.wake", "as.vo.wakeD", (on) => (setAsstPrefs({ voiceWake: on }), void applyWake())),
       field(t("as.vo.callWords"), call),
       h("p", { class: "as-note" }, t("as.vo.callD")),
+      ...speech,
       h("p", { class: "as-note" }, t("as.vo.noVoice")),
     );
     const devs = await api.captureDevices().catch(() => null);
