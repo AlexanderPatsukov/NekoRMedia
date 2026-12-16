@@ -566,7 +566,16 @@ unsafe fn own_menu(app: &AppHandle, id: u32, env9: &ICoreWebView2Environment9, a
         let l = u.to_ascii_lowercase();
         l.starts_with("http://") || l.starts_with("https://")
     };
+    let sel = if flag(|b| target.HasSelection(b)) { pwstr(|p| target.SelectionText(p)) } else { String::new() };
+    let mut at = windows::Win32::Foundation::POINT::default();
+    let _ = args.Location(&mut at);
     let mut wanted: Vec<(&str, String)> = Vec::new();
+    if !sel.trim().is_empty() {
+        wanted.push(("translateSel", sel.chars().take(8000).collect()));
+    }
+    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE && web(&page) {
+        wanted.push(("translateImage", src.clone()));
+    }
     if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE && (web(&src) || src.starts_with("data:image/")) {
         wanted.push(("paintImage", src.clone()));
     }
@@ -578,6 +587,9 @@ unsafe fn own_menu(app: &AppHandle, id: u32, env9: &ICoreWebView2Environment9, a
     }
     if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE && link.is_empty() && web(&page) {
         wanted.push(("shotEdit", page.clone()));
+    }
+    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE && link.is_empty() && sel.trim().is_empty() && web(&page) {
+        wanted.push(("translatePage", page.clone()));
     }
     if wanted.is_empty() {
         return Ok(());
@@ -595,7 +607,7 @@ unsafe fn own_menu(app: &AppHandle, id: u32, env9: &ICoreWebView2Environment9, a
         let mut tok = 0i64;
         item.add_CustomItemSelected(
             &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
-                send(&a, "browser://menu", serde_json::json!({ "id": id, "action": action, "url": url }));
+                send(&a, "browser://menu", serde_json::json!({ "id": id, "action": action, "url": url, "x": at.x, "y": at.y }));
                 Ok(())
             })),
             &mut tok,
@@ -705,6 +717,62 @@ pub async fn browser_shot(app: AppHandle, id: u32, full: bool) -> Result<String,
     })
     .await
 }
+
+/// Runs the app's own script in a tab's page and gives back what it comes to (a promise is waited for), as JSON.
+/// Only the app's pages send scripts (the translator, the helper); a page never does.
+#[tauri::command]
+pub async fn browser_eval(app: AppHandle, id: u32, js: String) -> Result<serde_json::Value, String> {
+    on_ui(&app, move |app, tx| {
+        let Some((_, core)) = ready_view(app, id) else {
+            let _ = tx.send(Err("no page".into()));
+            return;
+        };
+        let p = serde_json::json!({ "expression": js, "awaitPromise": true, "returnByValue": true });
+        unsafe {
+            cdp(&core, "Runtime.evaluate", p, move |r| {
+                let _ = tx.send(r.and_then(|v| {
+                    if let Some(e) = v.get("exceptionDetails") {
+                        let msg = e.pointer("/exception/description").or_else(|| e.get("text")).and_then(|m| m.as_str()).unwrap_or("script error");
+                        return Err(msg.lines().next().unwrap_or("script error").to_string());
+                    }
+                    Ok(v.pointer("/result/value").cloned().unwrap_or(serde_json::Value::Null))
+                }));
+            });
+        }
+    })
+    .await
+}
+
+/// A JPEG (base64) of a part of what the page shows: `x, y, w, h` in the page's CSS pixels from the top left of what
+/// shows, `scale` times as big. For a picture the page will not hand over (from another site, drawn on a canvas).
+#[tauri::command]
+pub async fn browser_clip(app: AppHandle, id: u32, x: f64, y: f64, w: f64, h: f64, scale: f64) -> Result<String, String> {
+    on_ui(&app, move |app, tx| {
+        let Some((_, core)) = ready_view(app, id) else {
+            let _ = tx.send(Err("no page".into()));
+            return;
+        };
+        let core2 = core.clone();
+        unsafe {
+            // the clip is counted from the top of the page: add how far it is scrolled
+            cdp(&core, "Page.getLayoutMetrics", serde_json::json!({}), move |r| {
+                let m = match r {
+                    Ok(m) => m,
+                    Err(e) => return void(tx.send(Err(e))),
+                };
+                let vp = if m["cssVisualViewport"].is_object() { &m["cssVisualViewport"] } else { &m["visualViewport"] };
+                let (sx, sy) = (vp["pageX"].as_f64().unwrap_or(0.0), vp["pageY"].as_f64().unwrap_or(0.0));
+                let clip = serde_json::json!({ "x": x + sx, "y": y + sy, "width": w.max(1.0), "height": h.max(1.0), "scale": scale.clamp(0.1, 4.0) });
+                let p = serde_json::json!({ "format": "jpeg", "quality": 92, "clip": clip });
+                cdp(&core2, "Page.captureScreenshot", p, move |r| {
+                    let _ = tx.send(r.and_then(|v| v["data"].as_str().map(str::to_string).ok_or_else(|| "no picture".to_string())));
+                });
+            });
+        }
+    })
+    .await
+}
+fn void<T>(_: T) {}
 
 /// The page's text for an AI client: its title, address, main text without menus, and its links (`max` characters
 /// of text at most). Read by the app's own script; a client never sends one.

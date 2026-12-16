@@ -6,7 +6,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { api, isTauri, setOpenUrlHook } from "../backend";
 import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
-import { dialog, h, icon, iconButton, isTyping, showMenu, toast, type IconName, type MenuItem } from "../ui";
+import { askName, dialog, h, icon, iconButton, isTyping, showMenu, toast, type IconName, type MenuItem } from "../ui";
 import { coverBrowser, coverTarget, isCovered, uncoverBrowser } from "./cover";
 import { adState, allowedOn, exceptionFor, onAdState, setAdblock, setSiteAllowed, siteOf, startAdblock } from "./adblock";
 import { extPage, exts, loadExts, onExts, removeExt, setExtEnabled } from "./extensions";
@@ -14,6 +14,9 @@ import { grabVideo, paintImage, saveShot, sendMenuLabels, shotData, shotToEdit, 
 import { attachOmni } from "./omni";
 import { bookmarkDialog, clearData, folderName, nodeMenu, newFolder, pageOf, pageTitle, pageUrl, renderPage, type PageCtx, type PageKind } from "./pages";
 import * as B from "./store";
+import { aiPrefs, LANGS, setAiPrefs } from "./ai";
+import { buildHelper, helperOpen, toggleHelper } from "./helper";
+import { onTranslate, pageChanged, showOriginal, stopImages, tabClosed, translateImageAt, translateImages, translatePage, translateSelection, translating, translatingImages } from "./translate";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 
@@ -57,7 +60,28 @@ interface Tab extends TabInfo {
   typed: string | null;
   /** one of the browser's own pages shows in place of the page (History, Bookmarks, Settings) */
   page: PageKind | null;
+  /** the group the tab is in (`Group.id`) */
+  group: string | null;
 }
+/** Tabs kept together under a name and a colour; a group's tabs are always next to each other. */
+interface Group {
+  id: string;
+  name: string;
+  color: string;
+  collapsed: boolean;
+}
+/** the colours a group can have (the names other browsers use, so imported groups keep theirs) */
+export const GROUP_COLORS: Record<string, string> = {
+  grey: "#8b949e",
+  blue: "#4c8df6",
+  red: "#f0605a",
+  yellow: "#e8b931",
+  green: "#3fb966",
+  pink: "#f06fb4",
+  purple: "#a371f7",
+  cyan: "#2fc1d3",
+  orange: "#f08a3c",
+};
 interface Download {
   id: number;
   url: string;
@@ -79,6 +103,7 @@ const MAX_CLOSED = 25;
 let root: HTMLElement | null = null;
 let shown = false;
 let tabs: Tab[] = [];
+let groups: Group[] = [];
 let active: number | null = null;
 let full: "site" | "page" | null = null;
 const early = new Map<number, TabInfo>();
@@ -110,6 +135,8 @@ let adBtn: HTMLButtonElement;
 let vidBtn: HTMLButtonElement;
 let extBar: HTMLElement;
 let barBm: HTMLElement;
+let trBtn: HTMLButtonElement;
+let aiBtn: HTMLButtonElement;
 /** when each tab went out of sight (tabs asleep after a while) */
 const hiddenAt = new Map<number, number>();
 
@@ -176,7 +203,7 @@ coverTarget({
 // ------------------------------------------------------------------ tabs
 
 function fromInfo(i: TabInfo): Tab {
-  return { ...i, pinned: false, home: !i.url, cert: null, perms: [], popups: [], typed: null, page: null };
+  return { ...i, pinned: false, home: !i.url, cert: null, perms: [], popups: [], typed: null, page: null, group: null };
 }
 
 /** A new tab, after the shown one (or at the end); its page is made when it is first shown. */
@@ -195,7 +222,13 @@ async function newTab(url?: string, priv = false, activate = true, pinned = fals
   tab.pinned = pinned;
   const i = tabs.findIndex((x) => x.id === active);
   if (pinned) tabs.splice(tabs.filter((x) => x.pinned).length, 0, tab);
-  else tabs.splice(i < 0 ? tabs.length : Math.max(i + 1, tabs.filter((x) => x.pinned).length), 0, tab);
+  else {
+    // beside the shown tab, and in its group if it has one (a group's tabs stay together)
+    const at = i < 0 ? tabs.length : Math.max(i + 1, tabs.filter((x) => x.pinned).length);
+    tabs.splice(at, 0, tab);
+    const before = tabs[at - 1];
+    if (before?.group && (before.id === active || tabs[at + 1]?.group === before.group)) tab.group = before.group;
+  }
   if (activate) show(tab.id);
   else render();
   saveSession();
@@ -221,11 +254,13 @@ function closeTab(id: number) {
   const x = tabs[i];
   hiddenAt.delete(id);
   recorded.delete(id);
+  tabClosed(id);
   if (!x.private && x.url && !x.page) {
     closed.push({ url: x.url, title: x.title, pinned: x.pinned, at: i });
     if (closed.length > MAX_CLOSED) closed.shift();
   }
   tabs.splice(i, 1);
+  dropEmptyGroups();
   void invoke("browser_close_tab", { id }).catch(() => {});
   if (active === id) {
     // the tab that opened this one, else the one to its right, else to its left
@@ -248,15 +283,128 @@ function move(id: number, to: number) {
   const [x] = tabs.splice(i, 1);
   const pins = tabs.filter((y) => y.pinned).length;
   // pinned tabs stay together at the start
-  const at = x.pinned ? Math.min(to, pins) : Math.max(to, pins);
-  tabs.splice(Math.max(0, Math.min(tabs.length, at)), 0, x);
+  const at = Math.max(0, Math.min(tabs.length, x.pinned ? Math.min(to, pins) : Math.max(to, pins)));
+  tabs.splice(at, 0, x);
+  // dropped inside a group it joins it; dropped away from its own group it leaves it
+  const l = tabs[at - 1]?.group ?? null;
+  const r = tabs[at + 1]?.group ?? null;
+  if (x.pinned) x.group = null;
+  else if (l && l === r) x.group = l;
+  else if (x.group && l !== x.group && r !== x.group) x.group = null;
+  tidyGroups();
   render();
   saveSession();
 }
 
 function togglePin(x: Tab) {
   x.pinned = !x.pinned;
+  if (x.pinned) x.group = null;
   move(x.id, x.pinned ? tabs.filter((y) => y.pinned && y !== x).length : tabs.length);
+}
+
+// ------------------------------------------------------------------ groups
+
+const groupOf = (x: Tab | null) => (x?.group ? (groups.find((g) => g.id === x.group) ?? null) : null);
+const inGroup = (g: Group) => tabs.filter((x) => x.group === g.id);
+
+/** A group's tabs next to each other, where its first tab is; groups with no tabs go. */
+function tidyGroups() {
+  const out: Tab[] = [];
+  const placed = new Set<string>();
+  for (const x of tabs) {
+    if (!x.group) out.push(x);
+    else if (!placed.has(x.group)) {
+      placed.add(x.group);
+      out.push(...tabs.filter((y) => y.group === x.group));
+    }
+  }
+  tabs = out;
+  dropEmptyGroups();
+}
+function dropEmptyGroups() {
+  groups = groups.filter((g) => tabs.some((x) => x.group === g.id));
+}
+function newGroup(list: Tab[], name = "", color?: string): Group {
+  const used = new Set(groups.map((g) => g.color));
+  const free = Object.keys(GROUP_COLORS).filter((c) => !used.has(c));
+  const g: Group = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name, color: color && GROUP_COLORS[color] ? color : (free[0] ?? "grey"), collapsed: false };
+  groups.push(g);
+  for (const x of list) {
+    x.pinned = false;
+    x.group = g.id;
+  }
+  tidyGroups();
+  render();
+  saveSession();
+  return g;
+}
+function addToGroup(x: Tab, g: Group) {
+  x.pinned = false;
+  x.group = null;
+  const i = tabs.indexOf(x);
+  tabs.splice(i, 1);
+  const last = tabs.map((y) => y.group).lastIndexOf(g.id);
+  tabs.splice(last + 1, 0, x);
+  x.group = g.id;
+  if (g.collapsed && x.id === active) g.collapsed = false;
+  tidyGroups();
+  render();
+  saveSession();
+}
+function ungroup(list: Tab[]) {
+  for (const x of list) x.group = null;
+  dropEmptyGroups();
+  render();
+  saveSession();
+}
+function collapse(g: Group, on = !g.collapsed) {
+  g.collapsed = on;
+  // the shown tab never hides: the next tab outside the group shows instead
+  const x = cur();
+  if (on && x?.group === g.id) {
+    const i = tabs.indexOf(x);
+    const next = tabs.slice(i).find((y) => y.group !== g.id) ?? [...tabs.slice(0, i)].reverse().find((y) => y.group !== g.id);
+    if (next) show(next.id);
+    else void newTab();
+  }
+  render();
+  saveSession();
+}
+async function renameGroup(g: Group) {
+  const name = await askName(tt("br.grp.rename"), g.name, tt("br.grp.ok"), tt("br.cancel"));
+  if (name == null) return;
+  g.name = name;
+  render();
+  saveSession();
+}
+function groupMenu(g: Group, e: MouseEvent) {
+  const list = inGroup(g);
+  showMenu(e.clientX, e.clientY, [
+    { label: tt("br.grp.rename"), run: () => void renameGroup(g) },
+    { swatches: Object.entries(GROUP_COLORS).map(([c, hex]) => ({ color: hex, on: g.color === c, run: () => ((g.color = c), render(), saveSession()) })) },
+    { sep: true },
+    { label: tt("br.grp.newTab"), run: () => void newTab(undefined, false, true).then((x) => x && addToGroup(x, g)) },
+    { label: g.collapsed ? tt("br.grp.expand") : tt("br.grp.collapse"), run: () => collapse(g) },
+    { label: tt("br.grp.ungroup"), run: () => ungroup(list) },
+    { sep: true },
+    { label: tt("br.grp.close"), run: () => list.forEach((x) => closeTab(x.id)) },
+  ]);
+}
+function groupEl(g: Group): HTMLElement {
+  const n = inGroup(g).length;
+  return h(
+    "button",
+    {
+      class: `br-grp${g.collapsed ? " collapsed" : ""}${g.name ? "" : " dot"}`,
+      style: `--gc: ${GROUP_COLORS[g.color] ?? GROUP_COLORS.grey}`,
+      title: `${g.name || tt("br.grp.unnamed")} · ${tt("br.grp.count", { n })}`,
+      "aria-expanded": !g.collapsed,
+      onclick: () => collapse(g),
+      oncontextmenu: (e: MouseEvent) => (e.preventDefault(), groupMenu(g, e)),
+    },
+    g.name ? h("span", { class: "br-grp-t" }, g.name) : null,
+    g.collapsed ? h("span", { class: "br-grp-n" }, String(n)) : null,
+  );
 }
 
 function mute(x: Tab) {
@@ -342,11 +490,14 @@ async function listenAll() {
     findCount.textContent = !findInput.value ? "" : n <= 0 ? tt("br.findNone") : tt("br.findN", { i: Math.min(n, Math.max(1, e.payload.index + 1)), n });
   });
   await listen<{ id: number; error: string }>("browser://failed", (e) => toast(tt("br.failed", { e: e.payload.error }), "error"));
-  await listen<{ id: number; action: string; url: string }>("browser://menu", (e) => {
+  await listen<{ id: number; action: string; url: string; x: number; y: number }>("browser://menu", (e) => {
     const x = byId(e.payload.id);
     if (!x) return;
     const { action, url } = e.payload;
-    if (action === "paintImage") void paintImage(url, x.url);
+    if (action === "translateSel") void translateSelection(url);
+    else if (action === "translateImage") void translateImageAt(x.id, x.url, e.payload.x, e.payload.y);
+    else if (action === "translatePage") startTranslate(x);
+    else if (action === "paintImage") void paintImage(url, x.url);
     else if (action === "grabLink" || action === "grabPage") grabVideo(url);
     else if (action === "shotEdit") void shotToEdit(x, true);
   });
@@ -370,6 +521,7 @@ function onTab(i: TabInfo) {
   const wasUrl = x.url;
   const wasZoom = x.zoom;
   const wasOwn = ownPage(x);
+  const wasLoading = x.loading;
   const { pinned, home, cert, perms, popups, typed, page } = x;
   // the new-tab page stays until the tab goes somewhere
   Object.assign(x, i, { pinned, home: home && (i.url === "" || i.url === wasUrl), cert, perms, popups, typed, page: page && (i.url === "" || i.url === wasUrl) ? page : null });
@@ -389,9 +541,59 @@ function onTab(i: TabInfo) {
       localStorage.setItem(ZOOM_KEY, JSON.stringify(m));
     } catch {}
   }
+  if (i.url !== wasUrl) pageChanged(i.id, i.url);
+  // a site set to be translated always: as soon as its page has loaded
+  if (wasLoading && !i.loading && !i.private && host && aiPrefs().auto.includes(host) && !translating(i.id)) void translatePage(i.id, i.url, () => byId(i.id)?.title ?? "");
   render();
   if (ownPage(x) !== wasOwn) syncShown();
   if (!i.loading) saveSession();
+}
+
+// ------------------------------------------------------------------ translating and the helper
+
+function startTranslate(x: Tab) {
+  void translatePage(x.id, x.url, () => byId(x.id)?.title ?? "");
+}
+function trMenu(e: MouseEvent) {
+  const x = cur();
+  if (!x || ownPage(x)) return;
+  const p = aiPrefs();
+  const host = hostOf(x.url);
+  const on = translating(x.id);
+  const pics = translatingImages(x.id);
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  showMenu(r.left, r.bottom + 2, [
+    on ? { label: tt("br.tr.original"), run: () => void showOriginal(x.id) } : { label: tt("br.tr.page"), run: () => startTranslate(x) },
+    pics ? { label: tt("br.tr.picsStop"), run: () => stopImages(x.id) } : { label: tt("br.tr.pics"), run: () => void translateImages(x.id, x.url) },
+    {
+      label: tt("br.tr.always", { host }),
+      checked: p.auto.includes(host),
+      disabled: !host || x.private,
+      run: () => {
+        const auto = p.auto.includes(host) ? p.auto.filter((h) => h !== host) : [...p.auto, host];
+        setAiPrefs({ auto });
+        if (auto.includes(host) && !translating(x.id)) startTranslate(x);
+      },
+    },
+    { sep: true },
+    { label: tt("br.tr.to"), sub: () => LANGS.map(([code, name]) => ({ label: name, checked: p.to === code, run: () => setAiPrefs({ to: code }) })) },
+    {
+      label: tt("br.tr.engine"),
+      sub: () => [
+        { label: tt("br.tr.engine.llm"), checked: p.engine === "llm", run: () => setAiPrefs({ engine: "llm" }) },
+        { label: tt("br.tr.engine.ms"), checked: p.engine === "ms", disabled: !p.msKey, run: () => setAiPrefs({ engine: "ms" }) },
+      ],
+    },
+    { label: tt("br.tr.settings"), run: () => openPage("settings", "new") },
+  ]);
+}
+function renderTr(x: Tab | null) {
+  const page = !!x && !ownPage(x);
+  trBtn.hidden = !page;
+  const busy = !!x && (translating(x.id) || translatingImages(x.id));
+  trBtn.classList.toggle("on", busy);
+  trBtn.title = busy ? tt("br.tr.onTip") : tt("br.tr.tip");
+  aiBtn.classList.toggle("on", helperOpen());
 }
 /** a page that finished loading goes into the history (not a private tab's) */
 const recorded = new Map<number, string>();
@@ -419,12 +621,17 @@ function saveSession() {
   saveTimer = window.setTimeout(() => {
     // private tabs are never written down
     const kept = tabs.filter((x) => !x.private && (x.page || (x.url && !x.home)));
-    const json = JSON.stringify({ v: 1, active: kept.findIndex((x) => x.id === active), tabs: kept.map((x) => (x.page ? { url: pageUrl(x.page), title: "", pinned: x.pinned } : { url: x.url, title: x.title, pinned: x.pinned })) });
+    const json = JSON.stringify({
+      v: 2,
+      active: kept.findIndex((x) => x.id === active),
+      tabs: kept.map((x) => ({ url: x.page ? pageUrl(x.page) : x.url, title: x.page ? "" : x.title, pinned: x.pinned, group: x.group ?? undefined })),
+      groups: groups.filter((g) => kept.some((x) => x.group === g.id)),
+    });
     void invoke("browser_session_save", { json }).catch(() => {});
   }, 600);
 }
 async function restore() {
-  let s: { active?: number; tabs?: { url: string; title?: string; pinned?: boolean }[] } = {};
+  let s: { active?: number; tabs?: { url: string; title?: string; pinned?: boolean; group?: string }[]; groups?: Group[] } = {};
   try {
     const raw = await invoke<string>("browser_session_load");
     s = raw ? JSON.parse(raw) : {};
@@ -436,6 +643,7 @@ async function restore() {
   const list = (Array.isArray(s.tabs) ? s.tabs.filter((x) => x && typeof x.url === "string" && x.url) : []).filter((x) => p.startup === "restore" || x.pinned);
   if (p.startup !== "restore") s.active = -1;
   let first: number | null = null;
+  const known = new Map((Array.isArray(s.groups) ? s.groups : []).filter((g) => g && typeof g.id === "string").map((g) => [g.id, g]));
   for (const [i, x] of list.entries()) {
     const kind = pageOf(x.url);
     const tab = await newTab(kind ? undefined : x.url, false, false, !!x.pinned);
@@ -443,13 +651,22 @@ async function restore() {
       tab.title = x.title ?? "";
       tab.home = false;
       tab.page = kind;
+      const g = x.group && !x.pinned ? known.get(x.group) : undefined;
+      tab.group = g ? g.id : null;
+      if (g && !groups.includes(g)) groups.push({ id: g.id, name: String(g.name ?? ""), color: GROUP_COLORS[g.color] ? g.color : "grey", collapsed: !!g.collapsed });
       // only the shown tab loads now; the others when first shown
       if (i === (s.active ?? 0)) first = tab.id;
     }
   }
+  tidyGroups();
   if (p.startup === "home" && p.home) await newTab(p.home);
   else if (p.startup !== "restore" || !tabs.length) await newTab();
-  else show(first ?? tabs[0].id);
+  else {
+    const f = byId(first ?? tabs[0].id) ?? tabs[0];
+    const g = groupOf(f);
+    if (g) g.collapsed = false;
+    show(f.id);
+  }
 }
 
 // ------------------------------------------------------------------ full screen
@@ -764,6 +981,17 @@ function tabMenu(x: Tab, e: MouseEvent) {
     { label: tt("br.newTab"), shortcut: "Ctrl+T", run: () => void newTab() },
     { sep: true },
     { label: x.pinned ? tt("br.unpin") : tt("br.pin"), run: () => togglePin(x) },
+    groups.length
+      ? {
+          label: tt("br.grp.addTo"),
+          sub: () => [
+            { label: tt("br.grp.new"), run: () => void newGroupAsk([x]) },
+            { sep: true },
+            ...groups.map((g) => ({ label: g.name || tt("br.grp.unnamed"), checked: x.group === g.id, disabled: x.group === g.id, run: () => addToGroup(x, g) })),
+          ],
+        }
+      : { label: tt("br.grp.new"), run: () => void newGroupAsk([x]) },
+    ...(x.group ? [{ label: tt("br.grp.remove"), run: () => ungroup([x]) }] : []),
     { label: tt("br.duplicate"), disabled: !x.url || x.home, run: () => void newTab(x.url, x.private) },
     { label: x.muted ? tt("br.unmute") : tt("br.mute"), run: () => mute(x) },
     { sep: true },
@@ -775,6 +1003,71 @@ function tabMenu(x: Tab, e: MouseEvent) {
   showMenu(e.clientX, e.clientY, items);
 }
 
+interface InTab {
+  url: string;
+  title: string;
+  pinned: boolean;
+  group: [string, string] | null;
+}
+/** Opens the tabs open in another browser on this computer (each loads when first shown), groups and all. */
+async function importTabs() {
+  let sources: { name: string; path: string }[] = [];
+  try {
+    sources = await invoke("browser_tabs_sources");
+  } catch {}
+  const bring = async (path: string, name: string) => {
+    d.close();
+    let list: InTab[];
+    try {
+      list = await invoke<InTab[]>("browser_tabs_import", { path });
+    } catch (e) {
+      return void toast(String(e) === "busy" ? tt("br.tabsIn.busy", { name }) : tt("br.tabsIn.failed", { e: String(e) }), "error");
+    }
+    const open = new Set(tabs.map((x) => x.url));
+    const fresh = list.filter((x) => !open.has(x.url));
+    if (!fresh.length) return void toast(list.length ? tt("br.tabsIn.already") : tt("br.tabsIn.none", { name }));
+    const made = new Map<string, Group>();
+    for (const x of fresh) {
+      const tab = await newTab(x.url, false, false, x.pinned);
+      if (!tab) continue;
+      tab.title = x.title;
+      tab.home = false;
+      if (x.group && !x.pinned) {
+        const key = x.group.join("\n");
+        let g = made.get(key);
+        if (!g) {
+          g = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name: x.group[0], color: GROUP_COLORS[x.group[1]] ? x.group[1] : "grey", collapsed: true };
+          groups.push(g);
+          made.set(key, g);
+        }
+        tab.group = g.id;
+        // at the end, so the group's tabs come together
+        tabs.splice(tabs.indexOf(tab), 1);
+        tabs.push(tab);
+      }
+    }
+    tidyGroups();
+    render();
+    saveSession();
+    toast(tt("br.tabsIn.done", { n: fresh.length, name }));
+  };
+  const d = dialog(
+    tt("br.tabsIn.title"),
+    h(
+      "div",
+      { class: "form" },
+      h("p", {}, sources.length ? tt("br.tabsIn.from") : tt("br.tabsIn.nothing")),
+      ...sources.map((s) => h("button", { class: "btn brp-src", title: s.path, onclick: () => void bring(s.path, s.name) }, icon("globe", 15), s.name)),
+    ),
+    [h("button", { class: "btn", onclick: () => d.close() }, tt("br.cancel"))],
+  );
+}
+
+async function newGroupAsk(list: Tab[]) {
+  const g = newGroup(list);
+  await renameGroup(g);
+}
+
 function mainMenu(e: MouseEvent) {
   const x = cur();
   const page = !!x && !ownPage(x);
@@ -784,6 +1077,7 @@ function mainMenu(e: MouseEvent) {
     { label: tt("br.newTab"), shortcut: "Ctrl+T", run: () => void newTab() },
     { label: tt("br.newPrivate"), shortcut: "Ctrl+Shift+N", run: () => void newTab(undefined, true) },
     { label: tt("br.reopen"), shortcut: "Ctrl+Shift+T", disabled: !closed.length, run: reopen },
+    { label: tt("br.tabsIn.open"), run: () => void importTabs() },
     { sep: true },
     { label: tt("br.zoomIn"), shortcut: "Ctrl++", disabled: !page, run: () => x && zoom(x, 1) },
     { label: tt("br.zoomOut"), shortcut: "Ctrl+-", disabled: !page, run: () => x && zoom(x, -1) },
@@ -985,6 +1279,7 @@ const pageCtx: PageCtx = {
     clearDownloads();
     renderDownloads();
   },
+  importTabs: () => void importTabs(),
 };
 
 /** History, Bookmarks or Settings: the tab that already shows it, or one of its own */
@@ -1161,14 +1456,14 @@ function startDrag(id: number, x0: number) {
     moved = true;
     // the slot under the pointer, by the tabs' centres
     const els = [...stripEl.querySelectorAll<HTMLElement>(".br-tab")];
-    let to = els.findIndex((t) => {
+    const slot = els.find((t) => {
       const r = t.getBoundingClientRect();
       return e.clientX < r.left + r.width / 2;
     });
-    if (to < 0) to = els.length;
+    let to = slot ? tabs.findIndex((y) => y.id === Number(slot.dataset.id)) : tabs.length;
     const from = tabs.findIndex((y) => y.id === id);
     if (to > from) to--;
-    if (from >= 0 && to !== from) move(id, to);
+    if (from >= 0 && to >= 0 && to !== from) move(id, to);
   };
   const up = (e: PointerEvent) => {
     window.removeEventListener("pointermove", mv);
@@ -1192,7 +1487,9 @@ function tabEl(x: Tab): HTMLElement {
   const el = h(
     "div",
     {
-      class: `br-tab${x.id === active ? " on" : ""}${x.pinned ? " pinned" : ""}${x.private ? " private" : ""}${x.asleep ? " asleep" : ""}`,
+      class: `br-tab${x.id === active ? " on" : ""}${x.pinned ? " pinned" : ""}${x.private ? " private" : ""}${x.asleep ? " asleep" : ""}${x.group ? " grouped" : ""}`,
+      style: x.group ? `--gc: ${GROUP_COLORS[groupOf(x)?.color ?? "grey"] ?? GROUP_COLORS.grey}` : undefined,
+      "data-id": x.id,
       role: "tab",
       "aria-selected": x.id === active,
       title: x.asleep ? `${title}\n${tt("br.asleep")}` : x.url && !x.page ? `${title}\n${x.url}` : title,
@@ -1222,8 +1519,16 @@ function tabEl(x: Tab): HTMLElement {
 function render() {
   if (!root) return;
   const x = cur();
+  const strip: HTMLElement[] = [];
+  let last: string | null = null;
+  for (const t of tabs) {
+    const g = groupOf(t);
+    if (g && t.group !== last) strip.push(groupEl(g));
+    last = t.group;
+    if (!g?.collapsed) strip.push(tabEl(t));
+  }
   stripEl.replaceChildren(
-    ...tabs.map(tabEl),
+    ...strip,
     h("button", { class: "br-new", title: `${tt("br.newTab")} (Ctrl+T)`, "aria-label": tt("br.newTab"), onclick: () => void newTab() }, icon("plus", 14)),
   );
   root.classList.toggle("private", !!x?.private);
@@ -1243,6 +1548,7 @@ function render() {
   starBtn.classList.toggle("on", marked);
   starBtn.title = `${marked ? tt("br.bm.edit") : tt("br.bm.add")} (Ctrl+D)`;
   renderAd(x);
+  renderTr(x);
   vidBtn.hidden = !x || ownPage(x) || !videoPage(x.url);
   const z = Math.round((x?.zoom ?? 1) * 100);
   zoomBtn.hidden = !x || ownPage(x) || z === 100;
@@ -1436,12 +1742,15 @@ export function buildBrowser(): HTMLElement {
   starBtn = h("button", { class: "br-star", hidden: true, onclick: () => doKey("bookmark") }, icon("star", 14)) as HTMLButtonElement;
   adBtn = h("button", { class: "br-ad", hidden: true, onclick: adClick, oncontextmenu: adMenu }) as HTMLButtonElement;
   vidBtn = h("button", { class: "br-vid", hidden: true, title: tt("br.vidTip"), onclick: () => cur() && grabVideo(cur()!.url) }, icon("download", 13), h("span", {}, tt("br.vidShort"))) as HTMLButtonElement;
-  const addr = h("div", { class: "br-addrbox" }, siteBtn, addrEl, zoomBtn, popupBtn, vidBtn, adBtn, starBtn);
+  trBtn = h("button", { class: "br-tr", hidden: true, title: tt("br.tr.tip"), "aria-label": tt("br.tr.tip"), onclick: trMenu }, icon("earth", 14)) as HTMLButtonElement;
+  const addr = h("div", { class: "br-addrbox" }, siteBtn, addrEl, zoomBtn, popupBtn, vidBtn, trBtn, adBtn, starBtn);
   extBar = h("div", { class: "br-exts" });
   onExts(renderExts);
   dlBtn = iconButton("download", tt("br.downloads"), toggleDownloads, "br-dlbtn");
   dlBtn.hidden = true;
-  barEl = h("div", { class: "br-bar" }, backBtn, fwdBtn, reloadBtn, homeBtn, addr, extBar, dlBtn, iconButton("more", tt("br.menu"), mainMenu));
+  aiBtn = iconButton("sparkle", tt("br.ai.title"), () => (toggleHelper(), render()));
+  aiBtn.classList.add("br-aibtn");
+  barEl = h("div", { class: "br-bar" }, backBtn, fwdBtn, reloadBtn, homeBtn, addr, extBar, dlBtn, aiBtn, iconButton("more", tt("br.menu"), mainMenu));
 
   findInput = h("input", { type: "text", spellcheck: false, placeholder: tt("br.findPh"), "aria-label": tt("br.findPh") }) as HTMLInputElement;
   findInput.addEventListener("input", runFind);
@@ -1476,7 +1785,27 @@ export function buildBrowser(): HTMLElement {
       { label: tt("br.bm.manager"), shortcut: "Ctrl+Shift+O", run: () => openPage("bookmarks", "new") },
     ]);
   });
-  root = h("section", { class: "br", hidden: true, "aria-label": tt("ws.browser") }, stripEl, barEl, barBm, permEl, findEl, pageEl);
+  const helperEl = buildHelper({
+    tab: () => {
+      const x = cur();
+      return x && !ownPage(x) ? { id: x.id, url: x.url, title: x.title } : null;
+    },
+    translatePage: () => {
+      const x = cur();
+      if (x && !ownPage(x)) startTranslate(x);
+    },
+    translateImages: () => {
+      const x = cur();
+      if (x && !ownPage(x)) void translateImages(x.id, x.url);
+    },
+    showOriginal: () => {
+      const x = cur();
+      if (x) void showOriginal(x.id);
+    },
+    open: (url) => void go(url, true),
+  });
+  onTranslate(render);
+  root = h("section", { class: "br", hidden: true, "aria-label": tt("ws.browser") }, stripEl, barEl, barBm, permEl, findEl, h("div", { class: "br-body" }, pageEl, helperEl));
   // a link dragged here from the app (a row in the Downloader, a link in a document): a new tab
   root.addEventListener("dragover", (e) => {
     if (e.dataTransfer?.types.some((k) => k === "text/uri-list" || k === "text/plain")) e.preventDefault();
