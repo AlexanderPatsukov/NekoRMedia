@@ -119,10 +119,31 @@ async fn on_ui<T: Send + 'static>(app: &AppHandle, f: impl FnOnce(&AppHandle, mp
         .map_err(err)?
 }
 
-/// Runs `f` on the window's thread and does not wait.
+/// Runs `f` on the window's thread and does not wait: always from the event loop's own turn, in the order asked.
+/// `run_on_main_thread` asked on the window's thread runs `f` at once, inside the call that asked: a sync command (the
+/// app page's call to Rust) or a tab's event. A page made there waits for WebView2 inside one of its own callbacks,
+/// and WebView2 never answers then: the tab loads forever and every browser command waits (the first search hung).
+/// So the request goes through a thread of its own, which posts it to the event loop.
 fn later(app: &AppHandle, f: impl FnOnce(&AppHandle) + Send + 'static) -> Result<(), String> {
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: std::sync::OnceLock<mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    let q = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let _ = std::thread::Builder::new().name("browser-later".into()).spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    });
     let a = app.clone();
-    app.run_on_main_thread(move || f(&a)).map_err(err)
+    q.send(Box::new(move || {
+        let b = a.clone();
+        if let Err(e) = a.run_on_main_thread(move || f(&b)) {
+            crate::elog!("browser: not run on the window's thread: {e}");
+        }
+    }))
+    .map_err(err)
 }
 
 fn view(id: u32) -> Option<(ICoreWebView2Controller, ICoreWebView2)> {
