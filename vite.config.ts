@@ -31,5 +31,5 @@ export default defineConfig({
     },
   },
   // three pages: the app, the Player's desktop widget and the Assistant's (small windows of their own)
-  build: { target: "es2022", sourcemap: false, rollupOptions: { input: { main: "index.html", widget: "widget.html", assistantWidget: "assistant-widget.html" } } },
+  build: { target: "es2022", sourcemap: false, rollupOptions: { input: { main: "index.html", widget: "widget.html", assistantWidget: "assistant-widget.html", calendarQuick: "calendar-quick.html" } } },
 });

@@ -81,6 +81,132 @@ const browser = async () => {
   await b.ready();
   return b;
 };
+// ------------------------------------------------------------------ the Calendar
+const calApi = async () => import("../calendar/api");
+type CalItem = import("../calendar/api").Item;
+/** "2026-12-18" or "2026-12-18T09:30"; a day alone means its start (or, for an end, its last minute) */
+function calTime(v: string | undefined, what: string, end = false): string {
+  const s = need(v, what).trim().replace(" ", "T");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return end ? `${s}T23:59` : `${s}T00:00`;
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(:\d{2})?$/.exec(s);
+  if (!m) throw new Error(`${what} must look like 2026-12-18 or 2026-12-18T09:30`);
+  return m[1];
+}
+/** a record named in a list's answer: "id", or "id@2026-12-18T09:00" for one time a repeating record happens */
+const splitRef = (r: string) => {
+  const i = r.indexOf("@");
+  return i < 0 ? { id: r, occ: undefined } : { id: r.slice(0, i), occ: r.slice(i + 1) };
+};
+const refsOf = (a: Json) => {
+  const v = strs(a, "refs") ?? (optStr(a, "ref") ? [a.ref as string] : []);
+  if (!v.length) throw new Error("ref (or refs) is required: take it from calendar_list");
+  return v.slice(0, 200);
+};
+const WEEKDAY = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const calWhen = (s: string) => {
+  const d = new Date(Number(s.slice(0, 4)), Number(s.slice(5, 7)) - 1, Number(s.slice(8, 10)));
+  return `${s} (${WEEKDAY[d.getDay()]})`;
+};
+/** a record as the model reads it */
+function calBrief(it: CalItem, o?: { occ: string; start: string; end: string | null; done: boolean; repeats: boolean }, cals: { id: string; name: string }[] = []) {
+  const start = o?.start ?? it.start;
+  const out: Json = {
+    ref: o?.repeats ? `${it.id}@${o.occ}` : it.id,
+    kind: it.kind,
+    title: it.title,
+    start: start ? calWhen(start) : null,
+    end: o ? o.end : it.end,
+    done: o ? o.done : it.done,
+    calendar: cals.find((c) => c.id === it.calendar)?.name || it.calendar,
+  };
+  if (it.rrule || it.afterDone) out.repeat = it.rrule ?? `${it.afterDone} days after it is done`;
+  if (it.tags.length) out.tags = it.tags;
+  if (it.priority) out.priority = it.priority === 2 ? "urgent" : "important";
+  if (it.reminders) out.reminders = it.reminders;
+  if (it.note) out.note = it.note.length > 300 ? `${it.note.slice(0, 300)}…` : it.note;
+  if (it.checklist.length) out.checklist = it.checklist.map((c) => `${c.done ? "[x]" : "[ ]"} ${c.text}`);
+  return out;
+}
+const calFieldsSchema = {
+  title: str("what it is called"),
+  kind: str("event (has a time), task (to do) or birthday", { enum: ["event", "task", "birthday"] }),
+  start: str("2026-12-18T09:30, or 2026-12-18 for a whole day; empty for a task without a date (the Inbox)"),
+  end: str("for an event: when it ends, the same form as start"),
+  note: str("free text"),
+  rrule: str("a repeat as an RRULE without the DTSTART, like FREQ=WEEKLY;BYDAY=MO,TH or FREQ=MONTHLY;COUNT=6; empty: no repeat"),
+  after_done: int("repeats this many days after it is ticked done (instead of rrule)"),
+  reminders: { type: "array", items: { type: "integer" }, description: "minutes before the start (0: at the start); [] for none; leave out for the person's defaults" },
+  calendar: str("a calendar's id or name (calendar_list shows them)"),
+  tags: { type: "array", items: { type: "string" }, description: "tags, without #" },
+  priority: int("0 ordinary, 1 important, 2 urgent"),
+  estimate: int("for a task: how many minutes it takes"),
+};
+/** the fields given, as a record's own names; a calendar may be named instead of its id */
+function calFields(f: Json, cals: { id: string; name: string }[]): Partial<CalItem> {
+  const p: Partial<CalItem> = {};
+  if (typeof f.title === "string") p.title = f.title;
+  if (f.kind === "event" || f.kind === "task" || f.kind === "birthday") p.kind = f.kind;
+  if (typeof f.start === "string") p.start = f.start.trim() ? (/^\d{4}-\d{2}-\d{2}$/.test(f.start.trim()) ? f.start.trim() : calTime(f.start, "start")) : null;
+  if (typeof f.end === "string") p.end = f.end.trim() ? (/^\d{4}-\d{2}-\d{2}$/.test(f.end.trim()) ? f.end.trim() : calTime(f.end, "end")) : null;
+  if (typeof f.note === "string") p.note = f.note;
+  if (typeof f.rrule === "string") (p.rrule = f.rrule.trim().replace(/^RRULE:/i, "") || null), (p.afterDone = null);
+  if (typeof f.after_done === "number") (p.afterDone = f.after_done > 0 ? Math.round(f.after_done) : null), (p.rrule = null);
+  if (Array.isArray(f.reminders)) p.reminders = f.reminders.filter((x): x is number => typeof x === "number").map(Math.round);
+  if (typeof f.calendar === "string" && f.calendar) {
+    const c = cals.find((x) => x.id === f.calendar || x.name.toLowerCase() === (f.calendar as string).toLowerCase());
+    if (!c) throw new Error(`there is no calendar "${f.calendar}"; these are: ${cals.map((x) => x.name || x.id).join(", ")}`);
+    p.calendar = c.id;
+  }
+  if (Array.isArray(f.tags)) p.tags = f.tags.filter((x): x is string => typeof x === "string").map((x) => x.replace(/^#/, "").trim()).filter(Boolean);
+  if (typeof f.priority === "number") p.priority = Math.max(0, Math.min(2, Math.round(f.priority)));
+  if (typeof f.estimate === "number") p.estimate = f.estimate > 0 ? Math.round(f.estimate) : null;
+  return p;
+}
+/** the calendars with the names the person sees */
+async function calNames() {
+  const { cal, calName } = await calApi();
+  const s = await cal.state();
+  return { s, cals: s.calendars.map((c) => ({ id: c.id, name: calName(c.id, c.name) })) };
+}
+/** records changed or deleted lately by separate calls count together: a minute's worth is "at once" */
+const calRecent = { change: [] as number[], remove: [] as number[], okUntil: { change: 0, remove: 0 } };
+async function calGuard(ctx: Ctx, what: "change" | "remove", titles: string[]) {
+  const now = Date.now();
+  const list = calRecent[what].filter((x) => now - x < 60000);
+  const total = list.length + titles.length;
+  const shown = titles.slice(0, 8).map((x) => `«${x || t("cal.untitled")}»`).join(", ") + (titles.length > 8 ? ` +${titles.length - 8}` : "");
+  // deleting: always asked in Ask mode, and past five records in Free mode; changing: past five in Ask mode
+  const ask = what === "remove" ? (ctx.mode === "free" ? total > 5 : true) : ctx.mode !== "free" && total > 5;
+  if (ask && now > calRecent.okUntil[what]) {
+    const q = what === "remove" ? t("mcp.q.calDelete", { n: titles.length, list: shown }) : t("mcp.q.calMany", { n: total, list: shown });
+    if (!(await ctx.ask(q))) throw new Error(`the person said no: nothing was ${what === "remove" ? "deleted" : "changed"}`);
+    // one yes covers the rest of the same piece of work
+    if (what === "change" || ctx.mode === "free") calRecent.okUntil[what] = now + 120000;
+  }
+  calRecent[what] = [...list, ...titles.map(() => now)];
+}
+/** the record a ref names, with the times of the one occurrence it may name */
+function calPick(items: CalItem[], ref: string) {
+  const { id, occ } = splitRef(ref);
+  const it = items.find((x) => x.id === id);
+  if (!it) throw new Error(`no record ${id}: take refs from calendar_list`);
+  return { it, occ: it.rrule && occ ? occ : undefined };
+}
+const minutesBetween = (a: string, b: string) => {
+  const d = (s: string) => new Date(Number(s.slice(0, 4)), Number(s.slice(5, 7)) - 1, Number(s.slice(8, 10)), Number(s.slice(11, 13) || 0), Number(s.slice(14, 16) || 0)).getTime();
+  return Math.round((d(b) - d(a)) / 60000);
+};
+/** a stored time moved by minutes (a whole day moves by whole days) */
+const calShift = (s: string, min: number) => {
+  const day = !s.includes("T");
+  const d = new Date(Number(s.slice(0, 4)), Number(s.slice(5, 7)) - 1, Number(s.slice(8, 10)), Number(s.slice(11, 13) || 0), Number(s.slice(14, 16) || 0));
+  if (day) d.setDate(d.getDate() + Math.round(min / 1440));
+  else d.setMinutes(d.getMinutes() + min);
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  const ds = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+  return day ? ds : `${ds}T${p2(d.getHours())}:${p2(d.getMinutes())}`;
+};
+
 /** a picture the client sees as one (not as text) */
 export interface ImageResult {
   mcpImage: string;
@@ -1030,6 +1156,170 @@ export const TOOLS: Tool[] = [
       if (theirs !== null && ctx.mode === "ask" && !(await ctx.ask(t("mcp.q.closeTab", { title: theirs })))) throw new Error("the person said no: the tab stays open");
       b.close(id);
       return "closed";
+    },
+  },
+  // ---- the Calendar
+  {
+    name: "calendar_list",
+    title: "What is in the calendar",
+    description:
+      "The person's events, tasks and birthdays between two times, each time a repeating one happens listed apart, plus the time now. Each comes with a ref for calendar_update, calendar_done and calendar_delete. query looks in titles, notes and tags; inbox adds the tasks that have no date yet. Times are the computer's local wall-clock time.",
+    inputSchema: obj(
+      {
+        from: str("2026-12-18 or 2026-12-18T09:00"),
+        to: str("2026-12-18 (to its end) or 2026-12-18T18:00"),
+        query: str("words to look for"),
+        calendars: { type: "array", items: { type: "string" }, description: "only these calendars (ids or names)" },
+        inbox: bool("also the tasks without a date"),
+      },
+      ["from", "to"],
+    ),
+    read: true,
+    async run(a) {
+      const { cal } = await calApi();
+      const from = calTime(optStr(a, "from"), "from");
+      const to = calTime(optStr(a, "to"), "to", true);
+      const [{ s, cals }, occs] = await Promise.all([calNames(), cal.list(from, to)]);
+      const only = strs(a, "calendars")?.map((x) => x.toLowerCase());
+      const q = optStr(a, "query")?.toLowerCase();
+      const fits = (it: CalItem) =>
+        (!only?.length || only.some((c) => c === it.calendar.toLowerCase() || c === (cals.find((x) => x.id === it.calendar)?.name ?? "").toLowerCase())) &&
+        (!q || `${it.title}\n${it.note}\n${it.tags.join(" ")}`.toLowerCase().includes(q));
+      const byId = new Map(s.items.map((i) => [i.id, i]));
+      const items = occs.flatMap((o) => {
+        const it = byId.get(o.id);
+        return it && fits(it) ? [calBrief(it, o, cals)] : [];
+      });
+      const inbox = a.inbox === true || q ? s.items.filter((i) => !i.start && !i.done && fits(i)).map((i) => calBrief(i, undefined, cals)) : [];
+      return { now: calWhen(s.now), calendars: cals.map((c) => c.name || c.id), items: items.slice(0, 300), more: items.length > 300 ? items.length - 300 : undefined, inbox: inbox.length ? inbox : undefined };
+    },
+  },
+  {
+    name: "calendar_add",
+    title: "Add to the calendar",
+    description:
+      "Adds an event, task or birthday. Either text, a phrase as the person would type it (\"tomorrow 3pm call with Pete #work !important\", \"завтра в 15 созвон с Петей\", \"every Monday at 9 standup\", \"in 20 minutes take the pizza out\"), which the app reads itself, or fields; with both, the fields win over what the text says. Answers with what was saved. When the text has date or time words the app did not understand, nothing is saved and those words are named: add again with fields.",
+    inputSchema: obj({ text: str("the phrase"), fields: obj(calFieldsSchema) }),
+    async run(a) {
+      const { cal } = await calApi();
+      const { cals } = await calNames();
+      const text = optStr(a, "text");
+      const f = a.fields && typeof a.fields === "object" ? calFields(a.fields as Json, cals) : {};
+      let base: Partial<CalItem> = { kind: "task", title: "" };
+      if (text) {
+        const p = await cal.parse(text);
+        if (p.unsure.length && !Object.keys(f).some((k) => k === "start" || k === "end" || k === "rrule")) {
+          return { saved: false, notUnderstood: p.unsure, understood: calBrief(p.item, undefined, cals), hint: "say the date and time with fields (start, end, rrule) and add again" };
+        }
+        base = p.item;
+      } else if (!Object.keys(f).length) throw new Error("text or fields is required");
+      const it = await cal.add({ ...base, ...f, id: "" });
+      return { saved: true, item: calBrief(it, undefined, cals) };
+    },
+  },
+  {
+    name: "calendar_update",
+    title: "Change calendar records",
+    description:
+      "Changes one record or several (refs from calendar_list) the same way: new fields, and/or moved by move_days and move_minutes (keeping the length). A ref with @time names one occurrence of a repeating record: which says whether only it changes (this, the default for such a ref), it and the ones after (following) or the whole series (all). Change several records in one call so the person is asked once; in Ask mode, more than 5 at once are asked about.",
+    inputSchema: obj(
+      {
+        ref: str("one record"),
+        refs: { type: "array", items: { type: "string" }, description: "several records" },
+        fields: obj(calFieldsSchema),
+        move_days: int("move by this many days (negative: earlier)"),
+        move_minutes: int("move by this many minutes"),
+        which: str("for a repeating record", { enum: ["this", "following", "all"] }),
+      },
+      [],
+    ),
+    async run(a, ctx) {
+      const { cal } = await calApi();
+      const { s, cals } = await calNames();
+      const refs = refsOf(a);
+      const f = a.fields && typeof a.fields === "object" ? calFields(a.fields as Json, cals) : {};
+      const shift = (optNum(a, "move_days") ?? 0) * 1440 + (optNum(a, "move_minutes") ?? 0);
+      if (!Object.keys(f).length && !shift) throw new Error("nothing to change: give fields or move_days / move_minutes");
+      const picked = refs.map((r) => calPick(s.items, r));
+      await calGuard(ctx, "change", picked.map((p) => p.it.title));
+      const out = [];
+      for (const { it, occ } of picked) {
+        const patch: Partial<CalItem> = { ...f };
+        if (shift) {
+          const start = occ ?? it.start;
+          if (!start) throw new Error(`«${it.title}» has no date to move: give it a start`);
+          const len = it.start && it.end ? minutesBetween(it.start, it.end) : null;
+          patch.start = calShift(start, shift);
+          if (len !== null && !("end" in f)) patch.end = calShift(patch.start, len);
+        }
+        const which = (a.which as "this" | "following" | "all" | undefined) ?? (occ ? "this" : undefined);
+        const r = await cal.update(it.id, patch, it.rrule ? which : undefined, it.rrule ? (occ ?? it.start ?? undefined) : undefined);
+        out.push(calBrief(r, undefined, cals));
+      }
+      return { changed: out };
+    },
+  },
+  {
+    name: "calendar_done",
+    title: "Tick a task done",
+    description:
+      "Marks tasks (refs from calendar_list) done, or not done again with done false. A repeating task's ref with @time ticks that time; without it, the latest time due by today (or the next one).",
+    inputSchema: obj({ ref: str("one record"), refs: { type: "array", items: { type: "string" }, description: "several" }, done: bool("false: not done after all") }),
+    async run(a, ctx) {
+      const { cal, dayStr } = await calApi();
+      const { s, cals } = await calNames();
+      const picked = refsOf(a).map((r) => calPick(s.items, r));
+      await calGuard(ctx, "change", picked.map((p) => p.it.title));
+      const done = a.done !== false;
+      const out = [];
+      for (const { it, occ } of picked) {
+        let when = occ;
+        if (it.rrule && !when) {
+          const today = new Date();
+          const back = dayStr(new Date(today.getTime() - 60 * 86400000));
+          const ahead = dayStr(new Date(today.getTime() + 60 * 86400000));
+          const os = (await cal.list(`${back}T00:00`, `${ahead}T23:59`)).filter((o) => o.id === it.id);
+          const end = `${dayStr(today)}T23:59`;
+          const due = os.filter((o) => o.start <= end && o.done !== done);
+          when = (due.length ? due[due.length - 1] : os.find((o) => o.start > end && o.done !== done))?.occ;
+          if (!when) throw new Error(`«${it.title}»: no time of it to tick within two months`);
+        }
+        const r = await cal.done(it.id, done, it.rrule ? when : undefined);
+        out.push({ ...calBrief(r, undefined, cals), ticked: when ?? undefined });
+      }
+      return { done, items: out };
+    },
+  },
+  {
+    name: "calendar_delete",
+    title: "Delete from the calendar",
+    description:
+      "Deletes records (refs from calendar_list) into the Calendar's bin, where the person can bring them back. A ref with @time deletes just that occurrence of a repeating record unless which says following or all. In Ask mode the person is asked first; in Free mode, when more than 5 go at once.",
+    inputSchema: obj({ ref: str("one record"), refs: { type: "array", items: { type: "string" }, description: "several" }, which: str("for a repeating record", { enum: ["this", "following", "all"] }) }),
+    destructive: true,
+    async run(a, ctx) {
+      const { cal } = await calApi();
+      const { s } = await calNames();
+      const picked = refsOf(a).map((r) => calPick(s.items, r));
+      await calGuard(ctx, "remove", picked.map((p) => p.it.title));
+      for (const { it, occ } of picked) {
+        const which = (a.which as "this" | "following" | "all" | undefined) ?? (occ ? "this" : "all");
+        await cal.remove(it.id, it.rrule ? which : undefined, it.rrule ? (occ ?? it.start ?? undefined) : undefined);
+      }
+      return { deleted: picked.map((p) => p.it.title), bin: "the Calendar's bin keeps them" };
+    },
+  },
+  {
+    name: "calendar_free",
+    title: "Find free time",
+    description:
+      "Stretches of at least duration minutes with nothing planned between from and to, inside the person's working hours (a setting, 9:00 to 22:00 unless changed), never before now. Use it before putting something into a free slot with calendar_add.",
+    inputSchema: obj({ duration: int("minutes needed"), from: str("2026-12-18 or 2026-12-18T09:00"), to: str("2026-12-20 (to its end) or a time") }, ["duration", "from", "to"]),
+    read: true,
+    async run(a) {
+      const { cal } = await calApi();
+      const gaps = await cal.free(Math.max(5, Math.round(need(optNum(a, "duration"), "duration"))), calTime(optStr(a, "from"), "from"), calTime(optStr(a, "to"), "to", true));
+      return { free: gaps.map((g) => ({ start: calWhen(g.start), end: g.end, minutes: g.minutes })) };
     },
   },
 ];

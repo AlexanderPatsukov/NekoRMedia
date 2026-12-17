@@ -12,6 +12,7 @@ import { buildConvert, convertActive, convertConfirmClose, convertDrop, convertP
 import { buildVoice, showVoice, voiceActive } from "./voice/panel";
 import { assistantActive, buildAssistant, showAssistant } from "./assistant/panel";
 import { startAssistantWidget } from "./assistant/widget";
+import { asst, send as sendToAssistant } from "./assistant/chat";
 import { cal, startCalendar } from "./calendar/api";
 import { buildCalendar, calendarActive, calendarKey, calendarOpen, showCalendar } from "./calendar/panel";
 import { voiceHasHotkey } from "./voice/live";
@@ -1042,6 +1043,14 @@ emit("project", "selection", "time", "status", "media", "tool");
     () => {
       quitting = true;
       void getCurrentWindow().close();
+    },
+    // the quick box's words the parser did not get: the Assistant reads them and adds the record itself
+    (text) => {
+      openApp("assistant");
+      ensureBuilt("assistant");
+      setWorkspace("assistant");
+      if (asst.busy()) return void toast(t("cal.q.busy"));
+      void sendToAssistant(t("cal.q.askText", { text }));
     },
   );
   // pictures follow the project's autosave rhythm (a Paint never made has none, and must not clear the saved ones)

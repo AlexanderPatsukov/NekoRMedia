@@ -57,6 +57,25 @@ export interface Settings {
   trayHintShown: boolean;
   /** tasks not done on their day move to today by themselves */
   carry: boolean;
+  /** the key that opens the quick-add box from anywhere ("Ctrl+Alt+KeyN"); "": none */
+  quickKey: string;
+  /** free time is looked for between these ("09:00", "22:00") */
+  workFrom: string;
+  workTo: string;
+}
+/** what a phrase was understood as */
+export interface Parsed {
+  item: Item;
+  /** words that look like a date or a time but were not understood */
+  unsure: string[];
+  /** "@name" named a calendar there is none of */
+  noCalendar: string | null;
+}
+/** a stretch of free time */
+export interface Gap {
+  start: string;
+  end: string;
+  minutes: number;
 }
 export interface Fire {
   item: string;
@@ -98,7 +117,63 @@ export const cal = {
   /** Ctrl+Z (or, with redo, Ctrl+Y); false: nothing to take back */
   undo: (redo: boolean) => invoke<boolean>("calendar_undo", { redo }),
   toTray: () => invoke<boolean>("calendar_to_tray"),
+  /** a phrase as a record, not saved */
+  parse: (text: string) => invoke<Parsed>("calendar_parse", { text }),
+  /** stretches of at least this many minutes with nothing planned, inside the working hours */
+  free: (minutes: number, from: string, to: string) => invoke<Gap[]>("calendar_free", { minutes, from, to }),
+  quickOpen: () => invoke<void>("calendar_quick_open"),
+  /** the quick box hidden; back: the window that was in front before gets the focus again */
+  quickClose: (back: boolean) => invoke<void>("calendar_quick_close", { back }),
+  /** the quick box's phrase handed to the Assistant in the main window */
+  quickAsk: (text: string) => invoke<void>("calendar_quick_ask", { text }),
 };
+
+export const calName = (id: string, name: string) => name || (id === "personal" ? t("cal.c.personal") : id === "work" ? t("cal.c.work") : id);
+
+const hmText = (min: number) => `${Math.floor(min / 60)}:${String(min % 60).padStart(2, "0")}`;
+/** a reminder as words: minutes before the start, or (whole days) before the day's start */
+export function remText(off: number, wholeDay: boolean): string {
+  if (wholeDay) {
+    const days = Math.max(0, Math.ceil(off / 1440));
+    const at = hmText(days * 1440 - off);
+    return days === 0 ? t("cal.r.dayAt", { t: at }) : days === 1 ? t("cal.r.dayBefore", { t: at }) : t("cal.r.daysBefore", { n: days, t: at });
+  }
+  if (off === 0) return t("cal.r.atStart");
+  if (off < 0) return t("cal.r.after", { n: -off });
+  if (off % 1440 === 0) return t("cal.r.d", { n: off / 1440 });
+  if (off % 60 === 0) return t("cal.r.h", { n: off / 60 });
+  return t("cal.r.m", { n: off });
+}
+
+const WD_CODES = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+/** a repeat as words: "Every day", "Every 2 weeks", "Every Mon, Fri, 10 times" */
+export function repText(rrule: string | null, afterDone: number | null, locale: string): string {
+  if (afterDone) return t("cal.q.afterDone", { n: afterDone });
+  if (!rrule) return t("cal.rep.none");
+  const f = Object.fromEntries(rrule.split(";").map((p) => p.split("=") as [string, string]));
+  const n = Number(f.INTERVAL ?? 1);
+  const freq = (f.FREQ ?? "").toLowerCase();
+  const days = (f.BYDAY ?? "").split(",").filter(Boolean);
+  const dayName = (code: string) => {
+    const i = WD_CODES.indexOf(code);
+    // 2023-01-01 was a Sunday
+    return i < 0 ? code : new Date(2023, 0, 1 + i).toLocaleDateString(locale, { weekday: "short" });
+  };
+  let s: string;
+  if (days.some((d) => /^-?\d/.test(d))) s = f.FREQ === "MONTHLY" && days.length === 1 && days[0].startsWith("-1") ? t("cal.rep.lastWd") : t("cal.rep.custom");
+  else if (f.FREQ === "WEEKLY" && n === 1 && days.join() === "MO,TU,WE,TH,FR") s = t("cal.rep.weekdays");
+  else if (f.FREQ === "WEEKLY" && n === 1 && days.join() === "SA,SU") s = t("cal.q.weekends");
+  else if (f.FREQ === "WEEKLY" && days.length) s = t(n > 1 ? "cal.q.everyNWeeksOn" : "cal.q.everyOn", { n, d: days.map(dayName).join(", ") });
+  else if (n > 1 && ["daily", "weekly", "monthly", "yearly"].includes(freq)) s = t(`cal.q.every.${freq}` as I18nKey, { n });
+  else if (["daily", "weekly", "monthly", "yearly"].includes(freq) && !f.BYMONTHDAY && !f.BYMONTH) s = t(`cal.rep.${freq}` as I18nKey);
+  else s = t("cal.rep.custom");
+  if (f.COUNT) s += `, ${t("cal.q.times", { n: f.COUNT })}`;
+  if (f.UNTIL) {
+    const u = f.UNTIL;
+    s += `, ${t("cal.q.until", { d: new Date(Number(u.slice(0, 4)), Number(u.slice(4, 6)) - 1, Number(u.slice(6, 8))).toLocaleDateString(locale, { day: "numeric", month: "long" }) })}`;
+  }
+  return s;
+}
 
 // ------------------------------------------------------------ times as stored ("2026-12-17T19:00" / "2026-12-17")
 
@@ -147,6 +222,7 @@ const TEXTS: Record<string, I18nKey> = {
   "cal.t.none": "cal.t.none",
   "cal.t.quit": "cal.t.quit",
   "cal.t.tip": "cal.t.tip",
+  "cal.q.title": "cal.q.title",
 };
 function sendTexts() {
   // Rust fills {n}, {title} and the like itself: the placeholders stay as they are
@@ -163,11 +239,13 @@ export interface OpenReq {
 
 /**
  * At the app's start: the words sent to Rust; a notification's or the tray's "open" shows the Calendar (through
- * `show`), the tray's "Quit" closes the window the usual way (`quit`).
+ * `show`), the tray's "Quit" closes the window the usual way (`quit`), and the quick box's "Ask the Assistant"
+ * brings its phrase here (`ask`).
  */
-export async function startCalendar(show: (r: OpenReq) => void, quit: () => void) {
+export async function startCalendar(show: (r: OpenReq) => void, quit: () => void, ask: (text: string) => void) {
   sendTexts();
   on("lang", sendTexts);
   await listen("calendar-open", (e: { payload: OpenReq }) => show(e.payload));
   await listen("calendar-quit", () => quit());
+  await listen("calendar-ask", (e: { payload: string }) => ask(e.payload));
 }

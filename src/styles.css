@@ -3616,3 +3616,29 @@ body.cal-dragging, body.cal-dragging * { cursor: grabbing !important; }
 .cal-bin-r { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; }
 .cal-bin-r:hover { background: var(--hover); }
 .cal-bin-r small { color: var(--text-3); font-size: 11px; }
+
+/* Calendar, part 3: the box that reads a phrase, and what it understood as chips under it */
+.cal-head2 { height: auto; min-height: 40px; padding: 6px 10px; }
+.cal-q { display: flex; flex: 1; flex-direction: column; gap: 6px; min-width: 0; }
+.cal-head .cal-q-in, .cal-q-in { width: 100%; max-width: none; margin: 0; }
+.cal-q-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.cal-q-chips:empty { display: none; }
+.cal-q-title { max-width: 260px; overflow: hidden; color: var(--text); font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
+.cal-q-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; color: var(--text); font: inherit; font-size: 12px; background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 11px; white-space: nowrap; }
+button.cal-q-chip { cursor: pointer; }
+button.cal-q-chip:hover { background: var(--hover); }
+.cal-q-chip .ic { color: var(--text-2); }
+.cal-q-chip.important { color: var(--still); }
+.cal-q-chip.urgent { color: var(--danger); }
+.cal-q-chip.warn { color: var(--still); border-color: transparent; background: none; }
+.cal-q-pair { display: inline-flex; align-items: center; }
+.cal-q-pair .cal-q-chip { padding-right: 4px; border-right: 0; border-radius: 11px 0 0 11px; }
+.cal-q-x { display: inline-flex; align-items: center; height: 22px; padding: 0 6px 0 3px; color: var(--text-3); background: var(--panel-2); border: 1px solid var(--line-2); border-left: 0; border-radius: 0 11px 11px 0; cursor: pointer; }
+.cal-q-x:hover { color: var(--text); background: var(--hover); }
+.cal-q-calw { gap: 4px; padding-right: 2px; }
+.cal-q-calw .cal-dot { width: 8px; height: 8px; background: var(--c, var(--blue)); }
+.cal-q-cal { height: 20px; padding: 0 2px; color: var(--text); font: inherit; font-size: 12px; background: none; border: 0; outline: 0; cursor: pointer; }
+.cal-q-cal option { background: var(--panel-2); }
+.cal-q-date { height: 22px; font-size: 12px; }
+.cal-q-unsure { display: inline-flex; align-items: center; gap: 5px; color: var(--still); font-size: 12px; }
+.cal-q-ask .ic { color: var(--violet, #b07cff); }

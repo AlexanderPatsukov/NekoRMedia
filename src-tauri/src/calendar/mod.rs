@@ -3,13 +3,15 @@
 //! notifications change records only through the `calendar_*` commands, and every change is announced to all windows
 //! with `calendar-changed`. Times are stored as wall-clock times ("2026-12-17T19:00"), a date alone for a whole day.
 
+pub mod parse;
+pub mod quick;
 pub mod recur;
 pub mod sched;
 pub mod store;
 pub mod toast;
 pub mod tray;
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -118,10 +120,15 @@ pub struct Settings {
     pub tray_hint_shown: bool,
     /// tasks not done on their day move to today by themselves
     pub carry: bool,
+    /// the key that opens the quick-add window anywhere in Windows ("Ctrl+Alt+KeyN"; "" none)
+    pub quick_key: String,
+    /// the hours free time is looked for in ("09:00", "22:00")
+    pub work_from: String,
+    pub work_to: String,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { remind: vec![15], day_at: 9 * 60, quiet: Quiet::default(), keep_in_tray: true, tray_hint_shown: false, carry: true }
+        Settings { remind: vec![15], day_at: 9 * 60, quiet: Quiet::default(), keep_in_tray: true, tray_hint_shown: false, carry: true, quick_key: "Ctrl+Alt+KeyN".into(), work_from: "09:00".into(), work_to: "22:00".into() }
     }
 }
 
@@ -601,6 +608,72 @@ fn carried_days(it: &Item, today: NaiveDate) -> u32 {
     it.carried_from.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()).map(|d| (today - d).num_days().max(0) as u32 + 1).unwrap_or(0)
 }
 
+/// A stretch of free time.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Gap {
+    pub start: String,
+    pub end: String,
+    pub minutes: i64,
+}
+
+/// Free stretches of at least `minutes` in `from..=to`, inside the working hours of each day and not before `now`:
+/// events, and tasks with a time and a length (not done), take their time; whole days take none.
+pub fn free(data: &Data, minutes: i64, from: NaiveDateTime, to: NaiveDateTime, now: NaiveDateTime, limit: usize) -> Vec<Gap> {
+    let s = &data.settings;
+    let wf = hm(&s.work_from).unwrap_or(9 * 60) as i64;
+    let wt = hm(&s.work_to).map(|m| m as i64).filter(|&m| m > wf).unwrap_or(24 * 60);
+    let mut busy: Vec<(NaiveDateTime, NaiveDateTime)> = vec![];
+    for it in data.items.iter().filter(|i| i.deleted.is_none() && i.start.is_some() && !i.whole_day()) {
+        let Some(len) = it.length().or_else(|| it.estimate.map(|m| Duration::minutes(m as i64))) else { continue };
+        for t in it.starts(from - Duration::days(2), to, 5000) {
+            if it.is_task() && it.occ_done(&it.stored(t)) {
+                continue;
+            }
+            busy.push((t, t + len));
+        }
+    }
+    busy.sort();
+    let mut out = vec![];
+    let gap = |a: NaiveDateTime, b: NaiveDateTime| Gap { start: fmt(a), end: fmt(b), minutes: (b - a).num_minutes() };
+    let mut day = from.date();
+    while day <= to.date() && out.len() < limit {
+        let midnight = day.and_time(NaiveTime::MIN);
+        let mut lo = (midnight + Duration::minutes(wf)).max(from);
+        if lo < now {
+            // from now on, at the next whole five minutes
+            let whole = now.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(now);
+            lo = whole + Duration::minutes(((5 - whole.minute() % 5) % 5) as i64);
+            if lo < now {
+                lo += Duration::minutes(5);
+            }
+        }
+        let hi = (midnight + Duration::minutes(wt)).min(to);
+        let mut cur = lo;
+        for &(a, b) in &busy {
+            if cur >= hi {
+                break;
+            }
+            if b <= cur || a >= hi {
+                continue;
+            }
+            if a > cur && (a - cur).num_minutes() >= minutes {
+                out.push(gap(cur, a));
+            }
+            cur = cur.max(b);
+        }
+        if hi > cur && (hi - cur).num_minutes() >= minutes {
+            out.push(gap(cur, hi));
+        }
+        day = match day.succ_opt() {
+            Some(d) => d,
+            None => break,
+        };
+    }
+    out.truncate(limit);
+    out
+}
+
 pub fn add(data: &mut Data, item: Item, now: NaiveDateTime) -> Item {
     let mut it = item;
     it.id = new_id();
@@ -657,6 +730,21 @@ pub fn calendar_list(from: String, to: String) -> Result<Vec<Occ>> {
         v.sort_by(|a, b| a.start.cmp(&b.start));
         Ok(v)
     })
+}
+
+/// Free stretches of at least `minutes` between `from` and `to` (20 at most).
+#[tauri::command]
+pub fn calendar_free(minutes: i64, from: String, to: String) -> Result<Vec<Gap>> {
+    let (f, t) = (parse_time(&from).ok_or("bad from")?, parse_time(&to).ok_or("bad to")?);
+    let now = local_now();
+    with(|d| Ok(free(d, minutes.max(5), f, t, now, 20)))
+}
+
+/// How a quick-add phrase reads, before anything is saved.
+#[tauri::command]
+pub fn calendar_parse(text: String) -> Result<parse::Parsed> {
+    let now = local_now();
+    with(|d| Ok(parse::parse(&text, now, &d.calendars)))
 }
 
 #[tauri::command]
@@ -737,6 +825,7 @@ pub fn calendar_undo(app: AppHandle, redo: bool) -> Result<bool> {
 
 #[tauri::command]
 pub fn calendar_settings(app: AppHandle, patch: Value) -> Result<Settings> {
+    let old_key = with(|d| Ok(d.settings.quick_key.clone()))?;
     let s = with(|d| {
         let mut v = serde_json::to_value(&d.settings).map_err(|e| e.to_string())?;
         if let (Some(o), Some(p)) = (v.as_object_mut(), patch.as_object()) {
@@ -747,6 +836,17 @@ pub fn calendar_settings(app: AppHandle, patch: Value) -> Result<Settings> {
         d.settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
         Ok(d.settings.clone())
     })?;
+    // a key another program holds: the old one stays
+    if s.quick_key != old_key {
+        if let Err(e) = quick::bind(&app, &s.quick_key) {
+            with(|d| {
+                d.settings.quick_key = old_key.clone();
+                Ok(())
+            })?;
+            changed(&app);
+            return Err(format!("taken: {e}"));
+        }
+    }
     changed(&app);
     Ok(s)
 }
@@ -842,6 +942,10 @@ pub fn init(app: &AppHandle) {
     toast::init(app, &dir);
     tray::init(app);
     sched::start(app.clone());
+    let key = with(|d| Ok(d.settings.quick_key.clone())).unwrap_or_default();
+    if let Err(e) = quick::bind(app, &key) {
+        crate::elog!("calendar: the quick-add key {key} cannot be had: {e}");
+    }
 }
 
 /// The text the page or a notification shows for a word, with `{n}` and the like filled in.
@@ -989,5 +1093,24 @@ mod tests {
         assert_eq!(d.items[0].kind, Kind::Event);
         assert_eq!(d.settings.remind, vec![15]);
         assert!(d.items[0].whole_day());
+        assert_eq!((d.settings.quick_key.as_str(), d.settings.work_from.as_str()), ("Ctrl+Alt+KeyN", "09:00"));
+    }
+
+    #[test]
+    fn free_time_between_what_is_planned() {
+        let mut d = Data::default();
+        let now = dt("2026-12-17T08:00");
+        add(&mut d, Item { end: Some("2026-12-17T11:00".into()), ..item("meeting", "2026-12-17T10:00", None) }, now);
+        add(&mut d, Item { kind: Kind::Task, estimate: Some(30), ..item("call", "2026-12-17T13:00", None) }, now);
+        add(&mut d, item("holiday", "2026-12-17", None), now);
+        let done = add(&mut d, Item { kind: Kind::Task, estimate: Some(60), ..item("done", "2026-12-17T15:00", None) }, now);
+        set_done(&mut d, &done.id, true, None, now).unwrap();
+        let g = free(&d, 60, dt("2026-12-17T00:00"), dt("2026-12-17T23:59"), now, 20);
+        let spans: Vec<(&str, &str)> = g.iter().map(|g| (&g.start[11..], &g.end[11..])).collect();
+        assert_eq!(spans, vec![("09:00", "10:00"), ("11:00", "13:00"), ("13:30", "22:00")]);
+        // later in the day: from the next whole five minutes, and on into the next day
+        let g = free(&d, 90, dt("2026-12-17T00:00"), dt("2026-12-18T23:59"), dt("2026-12-17T11:02"), 20);
+        let spans: Vec<(&str, &str)> = g.iter().map(|g| (g.start.as_str(), g.end.as_str())).collect();
+        assert_eq!(spans, vec![("2026-12-17T11:05", "2026-12-17T13:00"), ("2026-12-17T13:30", "2026-12-17T22:00"), ("2026-12-18T09:00", "2026-12-18T22:00")]);
     }
 }

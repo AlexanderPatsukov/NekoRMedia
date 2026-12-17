@@ -1204,6 +1204,11 @@ pub fn run() {
             calendar::calendar_bin,
             calendar::calendar_purge,
             calendar::calendar_undo,
+            calendar::calendar_parse,
+            calendar::calendar_free,
+            calendar::quick::calendar_quick_open,
+            calendar::quick::calendar_quick_close,
+            calendar::quick::calendar_quick_ask,
             calendar::calendar_to_tray
         ])
         .build(tauri::generate_context!())
@@ -1211,7 +1216,7 @@ pub fn run() {
         .run(|app, event| match event {
             // the Player's and the Assistant's widgets (windows of their own) do not outlive the main one
             tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == "main" => {
-                for l in ["music-widget", "assistant-widget"] {
+                for l in ["music-widget", "assistant-widget", calendar::quick::LABEL] {
                     if let Some(w) = app.get_webview_window(l) {
                         let _ = w.destroy();
                     }
