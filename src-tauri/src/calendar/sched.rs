@@ -213,18 +213,19 @@ pub fn start(app: AppHandle) {
     let _ = std::thread::Builder::new().name("calendar-reminders".into()).spawn(move || loop {
         let now = local_now();
         let r = store::with(|d| {
+            let moved = super::carry(d, now);
             let shows = scan(d, now);
             let notes: Vec<(Show, Option<Note>)> = shows.into_iter().map(|s| {
                 let n = if let Show::One(f, _) = &s { note_for(d, f, now) } else { None };
                 (s, n)
             }).collect();
-            Ok((notes, next_look(d, now), d.texts.clone()))
+            Ok((notes, next_look(d, now), d.texts.clone(), moved))
         });
-        let Ok((notes, next, texts)) = r else {
+        let Ok((notes, next, texts, moved)) = r else {
             std::thread::sleep(std::time::Duration::from_secs(5));
             continue;
         };
-        if !notes.is_empty() {
+        if !notes.is_empty() || moved {
             store::save();
             let _ = tauri::Emitter::emit(&app, "calendar-changed", ());
         }
@@ -255,7 +256,7 @@ pub fn act(app: &AppHandle, act: &str, item: &str, occ: &str, choice: &str) {
         "missed" => super::show_main(app, Some(serde_json::json!({ "missed": true }))),
         "done" => {
             let one = !occ.is_empty();
-            let r = store::with(|d| {
+            let r = store::undoable(|d| {
                 let occ = (one && d.items.iter().any(|i| i.id == item && i.rrule.is_some())).then_some(occ);
                 super::set_done(d, item, true, occ, now)
             });

@@ -40,6 +40,8 @@ export interface Item {
   created: string;
   updated: string;
   deleted: string | null;
+  /** a task not done on its day moves to today by itself: the day it was first planned for */
+  carriedFrom: string | null;
 }
 export interface Cal {
   id: string;
@@ -53,6 +55,8 @@ export interface Settings {
   quiet: { on: boolean; from: string; to: string };
   keepInTray: boolean;
   trayHintShown: boolean;
+  /** tasks not done on their day move to today by themselves */
+  carry: boolean;
 }
 export interface Fire {
   item: string;
@@ -88,6 +92,11 @@ export const cal = {
   settings: (patch: Partial<Settings>) => invoke<Settings>("calendar_settings", { patch }),
   calendars: (calendars: Cal[]) => invoke<void>("calendar_calendars", { calendars }),
   missedClear: () => invoke<void>("calendar_missed_clear"),
+  bin: () => invoke<Item[]>("calendar_bin"),
+  /** gone for good: the records named, or the whole bin */
+  purge: (ids?: string[]) => invoke<void>("calendar_purge", { ids }),
+  /** Ctrl+Z (or, with redo, Ctrl+Y); false: nothing to take back */
+  undo: (redo: boolean) => invoke<boolean>("calendar_undo", { redo }),
   toTray: () => invoke<boolean>("calendar_to_tray"),
 };
 

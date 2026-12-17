@@ -13,7 +13,7 @@ import { buildVoice, showVoice, voiceActive } from "./voice/panel";
 import { assistantActive, buildAssistant, showAssistant } from "./assistant/panel";
 import { startAssistantWidget } from "./assistant/widget";
 import { cal, startCalendar } from "./calendar/api";
-import { buildCalendar, calendarActive, calendarOpen, showCalendar } from "./calendar/panel";
+import { buildCalendar, calendarActive, calendarKey, calendarOpen, showCalendar } from "./calendar/panel";
 import { voiceHasHotkey } from "./voice/live";
 import { buildDocs, docsActive, docsConfirmClose, docsDirty, docsDrop, showDocs } from "./office/docs";
 import { buildSheets, sheetsActive, sheetsConfirmClose, sheetsDirty, sheetsDrop, showSheets } from "./office/sheets";
@@ -32,7 +32,7 @@ import { exportDialog, loadStatus, sequenceDialog, settingsDialog, shortcutsDial
 import { deleteSelectedKeys, deleteSelectedTransition, buildEffects, setSelectedInterp } from "./effects";
 import { deleteClips, editPoints, rippleDelete, rippleTrimEnd, rippleTrimStart, splitLinked } from "./edits";
 import { getLang, t, type I18nKey } from "./i18n";
-import { getScheme, keyLabel, match, type Cmd } from "./keymap";
+import { getScheme, keyLabel, match, type Cmd, type EditCmd } from "./keymap";
 import { addTransitionAtPlayhead, buildLibrary } from "./library";
 import { addMarkerAtPlayhead, chaptersDialog, gotoMarker } from "./markers";
 import { duckDialog, silenceDialog } from "./silence";
@@ -714,7 +714,7 @@ function setTool(tool: Tool) {
   emit("tool");
 }
 
-const COMMANDS: Record<Cmd, () => void> = {
+const COMMANDS: Record<EditCmd, () => void> = {
   play: togglePlay,
   shuttleFwd: () => shuttle(1),
   shuttleBack: () => shuttle(-1),
@@ -823,6 +823,7 @@ document.addEventListener("keydown", (e) => {
   // shortcuts only the file ones work there, and Ctrl+V in the Downloader takes the copied addresses
   if (musicActive() || grabActive() || convertActive() || voiceActive() || assistantActive() || calendarActive() || activeWs === "home") {
     if (document.querySelector("dialog[open]") || isTyping(e)) return;
+    if (calendarActive() && calendarKey(e)) return;
     if (musicActive() && (!(e.ctrlKey || e.metaKey) || e.key === "ArrowLeft" || e.key === "ArrowRight")) return void musicKey(e);
     if (grabActive() && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
       e.preventDefault();

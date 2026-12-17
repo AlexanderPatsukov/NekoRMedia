@@ -1,7 +1,7 @@
 //! The Calendar's file: read once at the start, held in memory, written whole and atomically after a change. Records
 //! in the bin longer than 30 days are dropped when the file is read.
 
-use super::{fmt, parse_time, Data};
+use super::{fmt, parse_time, Data, Item};
 use chrono::{Duration, NaiveDateTime};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -58,6 +58,56 @@ pub fn with<T>(f: impl FnOnce(&mut Data) -> Result<T, String>) -> Result<T, Stri
     }
 }
 
+/// The records before each change Ctrl+Z can take back, and the ones taken back for Ctrl+Y. Kept in memory only.
+#[derive(Default)]
+pub struct History {
+    back: Vec<Vec<Item>>,
+    fwd: Vec<Vec<Item>>,
+}
+
+const HISTORY_MAX: usize = 100;
+
+impl History {
+    /// A change was made: the records as they were before it.
+    pub fn record(&mut self, before: Vec<Item>) {
+        self.back.push(before);
+        if self.back.len() > HISTORY_MAX {
+            self.back.remove(0);
+        }
+        self.fwd.clear();
+    }
+    /// The records swapped for the ones before the last change (or, with `redo`, after the last one taken back).
+    pub fn step(&mut self, items: &mut Vec<Item>, redo: bool) -> bool {
+        let (from, to) = if redo { (&mut self.fwd, &mut self.back) } else { (&mut self.back, &mut self.fwd) };
+        let Some(prev) = from.pop() else { return false };
+        to.push(std::mem::replace(items, prev));
+        true
+    }
+}
+
+static HISTORY: Mutex<History> = Mutex::new(History { back: Vec::new(), fwd: Vec::new() });
+
+/// A change to the data that Ctrl+Z can take back (kept only when it changed the records).
+pub fn undoable<T>(f: impl FnOnce(&mut Data) -> Result<T, String>) -> Result<T, String> {
+    with(|d| {
+        let before = d.items.clone();
+        let r = f(d)?;
+        if d.items != before {
+            HISTORY.lock().unwrap_or_else(|e| e.into_inner()).record(before);
+        }
+        Ok(r)
+    })
+}
+
+pub fn undo(redo: bool) -> bool {
+    with(|d| Ok(HISTORY.lock().unwrap_or_else(|e| e.into_inner()).step(&mut d.items, redo))).unwrap_or(false)
+}
+
+/// After records are gone for good, an undo must not bring them back.
+pub fn forget_undo() {
+    *HISTORY.lock().unwrap_or_else(|e| e.into_inner()) = History::default();
+}
+
 pub fn save() {
     let (path, json) = {
         let g = STORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -75,7 +125,27 @@ pub fn save() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calendar::Item;
+
+    #[test]
+    fn undo_and_redo() {
+        let a = |id: &str| Item { id: id.into(), ..Default::default() };
+        let mut h = History::default();
+        let mut items = vec![a("x")];
+        h.record(items.clone());
+        items.push(a("y"));
+        h.record(items.clone());
+        items.retain(|i| i.id != "x");
+        assert!(h.step(&mut items, false));
+        assert_eq!(items, vec![a("x"), a("y")]);
+        assert!(h.step(&mut items, false));
+        assert_eq!(items, vec![a("x")]);
+        assert!(!h.step(&mut items, false));
+        assert!(h.step(&mut items, true));
+        assert_eq!(items, vec![a("x"), a("y")]);
+        // a new change drops what could be made again
+        h.record(items.clone());
+        assert!(!h.step(&mut items, true));
+    }
 
     #[test]
     fn the_bin_keeps_30_days() {

@@ -12,7 +12,15 @@ export type Cmd =
   | "save" | "saveAs" | "open" | "new" | "import" | "export"
   | "snap" | "linkedSel" | "zoomIn" | "zoomOut" | "zoomFit"
   | "ease" | "easeIn" | "easeOut" | "help" | "addText" | "addTransition"
-  | "addMarker" | "prevMarker" | "nextMarker" | "freeze";
+  | "addMarker" | "prevMarker" | "nextMarker" | "freeze"
+  | CalCmd;
+
+/** the Calendar tab's commands */
+export type CalCmd =
+  | "calToday" | "calNew" | "calDay" | "calWeek" | "calMonth" | "calAgenda" | "calPrev" | "calNext" | "calUp" | "calDown"
+  | "calOpen" | "calDone" | "calDelete" | "calSearch";
+/** the video editor's commands (and the app's file ones) */
+export type EditCmd = Exclude<Cmd, CalCmd>;
 
 interface Bind {
   code: string;
@@ -69,6 +77,28 @@ const COMMON: [Cmd, string][] = [
   ["nextMarker", "Shift+ArrowDown"],
   ["freeze", "Shift+KeyF"],
 ];
+
+/** The Calendar's own keys: they work only on its tab, where Ctrl+Z / Ctrl+Y come from the common ones. */
+const CALENDAR: [CalCmd, string][] = [
+  ["calToday", "KeyT"],
+  ["calNew", "KeyN"],
+  ["calDay", "KeyD"],
+  ["calWeek", "KeyW"],
+  ["calMonth", "KeyM"],
+  ["calAgenda", "KeyA"],
+  ["calPrev", "ArrowLeft"],
+  ["calNext", "ArrowRight"],
+  ["calUp", "ArrowUp"],
+  ["calDown", "ArrowDown"],
+  ["calOpen", "Enter"],
+  ["calDone", "Space"],
+  ["calDelete", "Delete"],
+  ["calSearch", "Slash"],
+];
+/** The commands of the Calendar's tab: its keys can be the same as the editor's, they never meet. */
+const CAL_CMDS = new Set<Cmd>(CALENDAR.map(([c]) => c));
+export const isCalCmd = (c: Cmd): c is CalCmd => CAL_CMDS.has(c);
+const sameTab = (a: Cmd, b: Cmd) => CAL_CMDS.has(a) === CAL_CMDS.has(b);
 
 const SCHEMES: Record<Scheme, [Cmd, string][]> = {
   resolve: [
@@ -190,11 +220,11 @@ export function specsOf(cmd: Cmd): string[] {
     .filter(([c]) => c === cmd)
     .map(([, bd]) => [bd.ctrl && "Ctrl", bd.alt && "Alt", bd.shift && "Shift", bd.code].filter(Boolean).join("+"));
 }
-/** The command a spec would trigger now (other than `except`). */
+/** The command a spec would trigger now (other than `except`; with it, only commands of the same tab). */
 export function commandFor(spec: string, except?: Cmd): Cmd | null {
   const want = b(spec);
   for (const [cmd, bd] of table()) {
-    if (cmd === except) continue;
+    if (cmd === except || (except && !sameTab(cmd, except))) continue;
     if (bd.code === want.code && !!bd.ctrl === !!want.ctrl && !!bd.shift === !!want.shift && !!bd.alt === !!want.alt) return cmd;
   }
   return null;
@@ -206,16 +236,26 @@ export function specLabel(spec: string): string {
 }
 
 function table(): [Cmd, Bind][] {
-  const base = [...SCHEMES[scheme], ...COMMON].filter(([c]) => custom[c] === undefined);
+  const base = [...SCHEMES[scheme], ...COMMON, ...CALENDAR].filter(([c]) => custom[c] === undefined);
   const mine = (Object.entries(custom) as [Cmd, string[]][]).flatMap(([c, specs]) => specs.map((sp) => [c, sp] as [Cmd, string]));
   // custom bindings come first, so they win over a default that uses the same keys
   return [...mine, ...base].map(([c, s]) => [c, b(s)]);
 }
 
-/** Command for a key event, or null. Scheme-specific bindings win over common ones. */
-export function match(e: KeyboardEvent): Cmd | null {
+/** Command for a key event, or null. Scheme-specific bindings win over common ones. The Calendar's are left out. */
+export function match(e: KeyboardEvent): EditCmd | null {
+  return matchIn(e, (c) => !CAL_CMDS.has(c)) as EditCmd | null;
+}
+
+/** On the Calendar's tab: its own commands, and undo / redo. */
+export function matchCalendar(e: KeyboardEvent): Cmd | null {
+  return matchIn(e, (c) => CAL_CMDS.has(c) || c === "undo" || c === "redo");
+}
+
+function matchIn(e: KeyboardEvent, want: (c: Cmd) => boolean): Cmd | null {
   const ctrl = e.ctrlKey || e.metaKey;
   for (const [cmd, bind] of table()) {
+    if (!want(cmd)) continue;
     if (bind.code !== e.code) continue;
     if (!!bind.ctrl !== ctrl || !!bind.shift !== e.shiftKey || !!bind.alt !== e.altKey) continue;
     return cmd;
@@ -226,6 +266,7 @@ export function match(e: KeyboardEvent): Cmd | null {
 const PRETTY: Record<string, string> = {
   Space: "Space", ArrowLeft: "←", ArrowRight: "→", ArrowUp: "↑", ArrowDown: "↓", Equal: "=", Minus: "−",
   Backslash: "\\", BracketLeft: "[", BracketRight: "]", Backspace: "Backspace", Delete: "Del", Escape: "Esc",
+  Slash: "/", Enter: "Enter",
 };
 
 export function keyLabel(cmd: Cmd): string {
@@ -249,7 +290,7 @@ export function allBindings(): { cmd: Cmd; keys: string[] }[] {
   return [...out].map(([cmd, keys]) => ({ cmd, keys }));
 }
 
-export type CmdGroup = "playback" | "tools" | "edit" | "file" | "view";
+export type CmdGroup = "playback" | "tools" | "edit" | "file" | "view" | "calendar";
 
 /** Group and English / Russian description of every command, for the shortcuts reference. */
 export const CMD_INFO: Record<Cmd, [CmdGroup, string, string]> = {
@@ -309,4 +350,18 @@ export const CMD_INFO: Record<Cmd, [CmdGroup, string, string]> = {
   zoomOut: ["view", "Zoom timeline out", "Отдалить таймлайн"],
   zoomFit: ["view", "Zoom to sequence", "Весь таймлайн"],
   help: ["view", "Keyboard shortcuts", "Горячие клавиши"],
+  calToday: ["calendar", "Go to today", "К сегодняшнему дню"],
+  calNew: ["calendar", "New record (the quick add box)", "Новая запись (поле быстрого добавления)"],
+  calDay: ["calendar", "Day view", "Вид «День»"],
+  calWeek: ["calendar", "Week view", "Вид «Неделя»"],
+  calMonth: ["calendar", "Month view", "Вид «Месяц»"],
+  calAgenda: ["calendar", "What's next (the list)", "Список «Что дальше»"],
+  calPrev: ["calendar", "Back a day, week or month", "Назад на день, неделю или месяц"],
+  calNext: ["calendar", "Forward a day, week or month", "Вперёд на день, неделю или месяц"],
+  calUp: ["calendar", "Previous record", "Предыдущая запись"],
+  calDown: ["calendar", "Next record", "Следующая запись"],
+  calOpen: ["calendar", "Open the record", "Открыть запись"],
+  calDone: ["calendar", "Mark the task done", "Отметить задачу сделанной"],
+  calDelete: ["calendar", "Delete the record", "Удалить запись"],
+  calSearch: ["calendar", "Search", "Поиск"],
 };

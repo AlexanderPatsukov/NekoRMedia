@@ -1,6 +1,6 @@
 // What the MCP tools need from the app's shell (main.ts), handed over once it is made: the tools cannot import
 // main.ts, which imports them.
-import type { Cmd } from "../keymap";
+import type { EditCmd } from "../keymap";
 import type { MediaItem } from "../model";
 
 export interface McpHost {
@@ -11,7 +11,7 @@ export interface McpHost {
   /** opens the program and shows it (its first tab, or the tab named) */
   show(app: string, tab?: string): void;
   /** the video editor's commands, as its shortcuts run them */
-  commands: Record<Cmd, () => void>;
+  commands: Record<EditCmd, () => void>;
   /** puts media on the timeline at the playhead, one after another */
   place(items: MediaItem[]): void;
 }

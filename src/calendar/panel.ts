@@ -1,22 +1,47 @@
-// The Calendar's tab, first version: the calendars and what was missed on the left, "What's next" (the coming days as
-// one list) in the middle, the chosen record's card on the right. Every change in the card is saved at once.
-// Days, weeks, months, dragging and the keys come in the next part.
+// The Calendar's tab. On the left: a small month, the calendars, the Inbox (tasks without a date), Today and what was
+// missed. In the middle: a day, a week, a month or "What's next" (the coming days as one list), or what a search found.
+// On the right: the chosen record's card, where every change is saved at once. Records are dragged between all of them.
 import { listen } from "@tauri-apps/api/event";
 import { getLang, t, type I18nKey } from "../i18n";
-import { dialog, field, h, icon, iconButton, toast } from "../ui";
-import { cal, dayStr, isDay, stamp, timeStr, toDate, type CalState, type Item, type Occ, type OpenReq, type Settings, type Which } from "./api";
+import { matchCalendar } from "../keymap";
+import { askName, dialog, field, h, icon, iconButton, toast } from "../ui";
+import { cal, dayStr, isDay, stamp, timeStr, toDate, type Cal, type CalState, type Item, type Occ, type OpenReq, type Settings, type Which } from "./api";
+import { addDays, chip, dayStart, miniMonth, monthGrid, rangeTitle, timeGrid, viewDays, viewRange, HOUR, type Ctx, type Src, type Target, type View } from "./views";
 
 let root: HTMLElement | null = null;
 let shown = false;
 let st: CalState | null = null;
 let occs: Occ[] = [];
+/** today's repeats, for the Today list on the left */
+let todayOccs: Occ[] = [];
 let sel: { id: string; occ?: string } | null = null;
 let side: HTMLElement;
-let list: HTMLElement;
+let center: HTMLElement;
 let card: HTMLElement;
 let addBox: HTMLInputElement;
+let searchBox: HTMLInputElement;
+let titleEl: HTMLElement;
+let viewBtns: HTMLElement;
 /** days "What's next" looks ahead */
 const AHEAD = 60;
+const VIEWS: View[] = ["day", "week", "month", "agenda"];
+let view: View = (() => {
+  try {
+    const v = localStorage.getItem("nv.cal.view") as View | null;
+    if (v && VIEWS.includes(v)) return v;
+  } catch {}
+  return "week";
+})();
+/** the day the view is on */
+let cursor = dayStart(new Date());
+/** the month the small month shows */
+let miniAt = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
+/** the range the grid was last scrolled for, so a redraw keeps the place and a new range starts in the morning */
+let drawnFor = "";
+/** the next drawing redraws the card even while something in it has the focus */
+let forceCard = false;
+/** after the card is drawn again: what gets the focus */
+let focusAfter = "";
 
 export const calendarActive = () => shown;
 
@@ -25,9 +50,8 @@ const p2 = (n: number) => String(n).padStart(2, "0");
 const hmText = (min: number) => `${Math.floor(min / 60)}:${p2(min % 60)}`;
 
 function dayTitle(d: Date): string {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const diff = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() - today.getTime()) / 86400000);
+  const today = dayStart(new Date());
+  const diff = Math.round((dayStart(d).getTime() - today.getTime()) / 86400000);
   const date = d.toLocaleDateString(locale(), { weekday: "short", day: "numeric", month: "long" });
   if (diff === 0) return `${t("cal.today")} · ${date}`;
   if (diff === 1) return `${t("cal.tomorrow")} · ${date}`;
@@ -52,6 +76,17 @@ const item = (id: string) => st?.items.find((i) => i.id === id);
 const calOf = (it: Item) => st?.calendars.find((c) => c.id === it.calendar) ?? st?.calendars[0];
 const calName = (id: string, name: string) => name || (id === "personal" ? t("cal.c.personal") : id === "work" ? t("cal.c.work") : id);
 const hiddenCal = (it: Item) => !!st?.calendars.find((c) => c.id === it.calendar)?.hidden;
+const visible = (o: Occ) => {
+  const it = item(o.id);
+  return !!it && !hiddenCal(it);
+};
+/** how many days a task has been moving on by itself: 0 when it has not */
+function carriedDays(it: Item): number {
+  if (!it.carriedFrom) return 0;
+  return Math.max(0, Math.round((dayStart(new Date()).getTime() - toDate(it.carriedFrom).getTime()) / 86400000)) + 1;
+}
+/** a record without a date (a task in the Inbox) as a "repeat" the lists can show */
+const bare = (it: Item): Occ => ({ id: it.id, occ: "", start: it.start ?? "", end: it.end, done: it.done, repeats: false });
 
 // ------------------------------------------------------------ loading
 
@@ -59,17 +94,164 @@ async function reload() {
   try {
     st = await cal.state();
     const now = new Date();
-    const from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const to = new Date(from.getTime() + AHEAD * 86400000);
-    occs = await cal.list(stamp(from), stamp(to));
+    const [from, to] = viewRange(view, cursor, now, AHEAD);
+    occs = await cal.list(from, to);
+    const d0 = dayStart(now);
+    todayOccs = await cal.list(stamp(d0), stamp(new Date(addDays(d0, 1).getTime() - 60000)));
   } catch (e) {
     toast(String(e), "error");
     return;
   }
+  drawAll();
+}
+
+function drawAll() {
   drawSide();
-  drawList();
+  drawCenter();
   // the card is left alone while something in it is being typed in
-  if (!card.contains(document.activeElement) || !sel || !item(sel.id)) drawCard();
+  if (forceCard || !card.contains(document.activeElement) || !sel || !item(sel.id)) {
+    forceCard = false;
+    drawCard();
+  }
+}
+
+/** The chosen record shown as chosen everywhere, without drawing anything again. */
+function markSel() {
+  root?.querySelectorAll<HTMLElement>("[data-key]").forEach((el) => {
+    const [id, occ] = el.dataset.key!.split("|");
+    el.classList.toggle("on", ctx.isSel(id, occ));
+  });
+}
+
+function select(id: string, occ?: string) {
+  const it = item(id);
+  sel = { id, occ: it?.rrule ? occ : undefined };
+  markSel();
+  drawCard();
+}
+
+// ------------------------------------------------------------ what the views do
+
+/** A drop: the record moved there (a copy with Ctrl); a repeat asks which of its repeats. */
+async function drop(src: Src, tg: Target, copy: boolean) {
+  const it = item(src.id);
+  if (!it) return;
+  const s = src.start || null;
+  const e = src.end;
+  const timed = !!s && !isDay(s);
+  const lenMs = timed && e && !isDay(e) ? toDate(e).getTime() - toDate(s!).getTime() : null;
+  let patch: Partial<Item>;
+  if (tg.kind === "time") {
+    const len = lenMs ?? (it.estimate ?? 60) * 60000;
+    patch = { start: tg.start, end: stamp(new Date(toDate(tg.start).getTime() + len)) };
+  } else if (tg.kind === "day") {
+    if (tg.whole || !timed) {
+      // a whole day, or a task's day without a time; a whole-day event over several days keeps them
+      let ne: string | null = null;
+      if (s && isDay(s) && e && isDay(e)) ne = dayStr(addDays(toDate(tg.day), Math.round((toDate(e).getTime() - toDate(s).getTime()) / 86400000)));
+      patch = { start: tg.day, end: ne };
+    } else {
+      const ns = `${tg.day}T${s!.slice(11, 16)}`;
+      patch = { start: ns, end: lenMs !== null ? stamp(new Date(toDate(ns).getTime() + lenMs)) : null };
+    }
+  } else if (tg.kind === "inbox") {
+    if (it.kind !== "task" || it.rrule || it.afterDone) return;
+    patch = { start: null, end: null };
+  } else {
+    if (it.kind !== "task") return;
+    patch = { start: dayStr(new Date()), end: null };
+  }
+  if (!copy && patch.start === s && (patch.end ?? null) === (e ?? null)) return;
+  try {
+    if (copy) {
+      const r = await cal.add({ ...it, ...patch, id: "", rrule: null, afterDone: it.afterDone, exdates: [], parent: null, recurrenceId: null, doneOcc: [], done: false, doneAt: null, carriedFrom: null });
+      sel = { id: r.id };
+      return;
+    }
+    let which: Which | undefined;
+    if (it.rrule && src.occ) {
+      const w = await askWhich(false);
+      if (!w) return;
+      which = w;
+    }
+    const r = await cal.update(it.id, patch, which, src.occ || undefined);
+    sel = { id: r.id, occ: r.rrule ? (patch.start ?? undefined) : undefined };
+  } catch (x) {
+    toast(String(x), "error");
+  }
+}
+
+async function resize(src: Src, end: string) {
+  const it = item(src.id);
+  if (!it || !src.start) return;
+  let which: Which | undefined;
+  if (it.rrule && src.occ) {
+    const w = await askWhich(false);
+    if (!w) return drawCenter();
+    which = w;
+  }
+  try {
+    const r = await cal.update(it.id, { start: src.start, end }, which, src.occ || undefined);
+    sel = { id: r.id, occ: r.rrule ? src.start : undefined };
+  } catch (x) {
+    toast(String(x), "error");
+    drawCenter();
+  }
+}
+
+async function newEvent(start: string, end: string, title: string) {
+  try {
+    const r = await cal.add({ kind: "event", title, start, end, reminders: null });
+    sel = { id: r.id };
+    if (!title) setTimeout(() => (card.querySelector(".cal-ttl") as HTMLInputElement | null)?.focus(), 80);
+  } catch (x) {
+    toast(String(x), "error");
+  }
+}
+
+const doTick = (it: Item, o: Occ, done: boolean) => void cal.done(it.id, done, it.rrule ? o.occ : undefined).catch((x) => toast(String(x), "error"));
+
+const ctx: Ctx = {
+  item,
+  color: (it) => calOf(it)?.color ?? "#4ea1ff",
+  isSel: (id, occ) => !!sel && sel.id === id && (sel.occ ?? "") === (item(id)?.rrule ? occ : ""),
+  select,
+  drop: (s, tg, c) => void drop(s, tg, c),
+  resize: (s, e) => void resize(s, e),
+  newEvent: (s, e, ti) => void newEvent(s, e, ti),
+  tick: doTick,
+  openDay: (d) => go("day", toDate(d)),
+};
+
+// ------------------------------------------------------------ moving about
+
+function go(v: View, at?: Date) {
+  if (v !== view) {
+    view = v;
+    try {
+      localStorage.setItem("nv.cal.view", v);
+    } catch {}
+  }
+  if (at) cursor = dayStart(at);
+  miniAt = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
+  void reload();
+}
+
+/** back or forward by the view's own step */
+function step(by: number) {
+  if (view === "agenda") return;
+  if (view === "day") cursor = addDays(cursor, by);
+  else if (view === "week") cursor = addDays(cursor, 7 * by);
+  else cursor = new Date(cursor.getFullYear(), cursor.getMonth() + by, 1);
+  go(view);
+}
+
+async function undo(redo: boolean) {
+  try {
+    if (!(await cal.undo(redo))) toast(t(redo ? "cal.nothingRedo" : "cal.nothingUndo"));
+  } catch (x) {
+    toast(String(x), "error");
+  }
 }
 
 // ------------------------------------------------------------ the left column
@@ -77,40 +259,80 @@ async function reload() {
 function drawSide() {
   if (!st) return;
   const s = st;
+  const now = new Date();
+  const mini = miniMonth(miniAt, cursor, view, now, (d) => go(view === "agenda" ? "day" : view, d), (by) => {
+    miniAt = new Date(miniAt.getFullYear(), miniAt.getMonth() + by, 1);
+    drawSide();
+  });
   const cals = h(
     "div",
     { class: "cal-cals" },
-    h("h3", {}, t("cal.calendars")),
-    ...s.calendars.map((c) =>
-      h(
-        "label",
+    h("h3", {}, t("cal.calendars"), iconButton("plus", t("cal.c.add"), () => void addCalendar(), "ibtn-sm")),
+    ...s.calendars.map((c) => {
+      const color = h("input", { type: "color", class: "cal-color", value: c.color, title: t("cal.c.color") }) as HTMLInputElement;
+      color.addEventListener("change", () => void saveCals(s.calendars.map((x) => (x.id === c.id ? { ...x, color: color.value } : x))));
+      return h(
+        "div",
         { class: "cal-cal" },
         h("input", {
           type: "checkbox",
           checked: !c.hidden,
-          onchange: (e: Event) => void cal.calendars(s.calendars.map((x) => (x.id === c.id ? { ...x, hidden: !(e.target as HTMLInputElement).checked } : x))),
+          title: t("cal.c.show"),
+          onchange: (e: Event) => void saveCals(s.calendars.map((x) => (x.id === c.id ? { ...x, hidden: !(e.target as HTMLInputElement).checked } : x))),
         }),
-        h("span", { class: "cal-dot", style: `background:${c.color}` }),
-        calName(c.id, c.name),
-      ),
-    ),
+        color,
+        h("span", { class: "cal-cal-n", title: t("cal.c.rename"), ondblclick: () => void renameCalendar(c) }, calName(c.id, c.name)),
+        iconButton("pencil", t("cal.c.rename"), () => void renameCalendar(c), "ibtn-sm cal-hov"),
+        s.calendars.length > 1 ? iconButton("trash", t("cal.c.delete"), () => void deleteCalendar(c), "ibtn-sm cal-hov") : "",
+      );
+    }),
+  );
+  // the Inbox: tasks without a date; a task dropped here loses its date
+  const inbox = s.items.filter((i) => i.kind === "task" && !i.start && !i.done && !hiddenCal(i));
+  const inboxEl = h(
+    "div",
+    { class: "cal-sec", "data-drop": "inbox" },
+    h("h3", {}, t("cal.inbox"), h("small", {}, inbox.length ? String(inbox.length) : "")),
+    ...inbox.map((i) => chip(ctx, i, bare(i))),
+    inbox.length ? "" : h("p", { class: "cal-hint" }, t("cal.inboxEmpty")),
+  );
+  // Today: today's tasks, those moved on by themselves among them
+  const today = todayOccs.filter((o) => item(o.id)?.kind === "task" && visible(o)).sort((a, b) => Number(a.done) - Number(b.done) || a.start.localeCompare(b.start));
+  const todayEl = h(
+    "div",
+    { class: "cal-sec", "data-drop": "today" },
+    h("h3", {}, t("cal.today"), h("small", {}, today.length ? `${today.filter((o) => o.done).length}/${today.length}` : "")),
+    ...today.map((o) => {
+      const it = item(o.id)!;
+      const row = chip(ctx, it, o);
+      const n = carriedDays(it);
+      if (n > 1 && !o.done) {
+        row.append(h("span", { class: `cal-carry${n >= 3 ? " long" : ""}`, title: t("cal.carried", { n }) }, `${n}`));
+        if (n >= 3)
+          row.append(
+            h("button", { class: "ibtn ibtn-sm", title: t("cal.toInbox"), onpointerdown: (e: PointerEvent) => e.stopPropagation(), onclick: (e: MouseEvent) => (e.stopPropagation(), void drop({ id: it.id, occ: "", start: it.start, end: it.end }, { kind: "inbox" }, false)) }, icon("down", 12)),
+          );
+      }
+      return row;
+    }),
+    today.length ? "" : h("p", { class: "cal-hint" }, t("cal.todayEmpty")),
   );
   const missed = s.missed.length
     ? h(
         "div",
         { class: "cal-missed" },
-        h("h3", {}, t("cal.missed", { n: s.missed.length }), iconButton("x", t("cal.missedClear"), () => void cal.missedClear())),
+        h("h3", {}, t("cal.missed", { n: s.missed.length }), iconButton("x", t("cal.missedClear"), () => void cal.missedClear(), "ibtn-sm")),
         ...s.missed.slice(0, 30).map((f) => {
           const it = item(f.item);
           return h(
             "div",
-            { class: "cal-mrow", role: "button", tabindex: 0, onclick: () => select(f.item, f.occ) },
+            { class: "cal-mrow", role: "button", tabindex: 0, onclick: () => jump(f.item, f.occ) },
             h("span", {}, it?.title || t("cal.untitled")),
             h("small", {}, toDate(f.at).toLocaleString(locale(), { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })),
           );
         }),
       )
-    : null;
+    : "";
   side.replaceChildren(
     h(
       "div",
@@ -118,51 +340,90 @@ function drawSide() {
       h("button", { class: "btn primary", onclick: () => void create("event") }, icon("plus", 14), t("cal.newEvent")),
       h("button", { class: "btn", onclick: () => void create("task") }, icon("check", 14), t("cal.newTask")),
     ),
+    mini,
+    todayEl,
+    inboxEl,
     cals,
-    missed ?? "",
+    missed,
+    h("button", { class: "btn cal-binbtn", onclick: () => void openBin() }, icon("trash", 14), t("cal.bin")),
   );
 }
 
-// ------------------------------------------------------------ "What's next"
+// ------------------------------------------------------------ calendars
 
-function row(o: Occ, it: Item): HTMLElement {
-  const c = calOf(it);
-  const time = o.start && !isDay(o.start) ? timeStr(toDate(o.start)) + (o.end && !isDay(o.end) ? `–${timeStr(toDate(o.end))}` : "") : it.kind === "task" ? "" : t("cal.allDay");
-  const on = sel?.id === it.id && (sel.occ ?? null) === (o.occ || null);
-  return h(
-    "div",
-    {
-      class: `cal-row${on ? " on" : ""}${o.done ? " done" : ""}${it.priority >= 2 ? " urgent" : it.priority === 1 ? " important" : ""}`,
-      role: "button",
-      tabindex: 0,
-      "data-key": `${it.id}|${o.occ}`,
-      onclick: () => select(it.id, o.occ || undefined),
-      onkeydown: (e: KeyboardEvent) => e.key === "Enter" && select(it.id, o.occ || undefined),
-    },
-    h("span", { class: "cal-bar", style: `background:${c?.color ?? "var(--blue)"}` }),
-    it.kind === "task"
-      ? h("input", {
-          type: "checkbox",
-          class: "cal-tick",
-          checked: o.done,
-          title: t("cal.markDone"),
-          onclick: (e: MouseEvent) => e.stopPropagation(),
-          onchange: (e: Event) => void cal.done(it.id, (e.target as HTMLInputElement).checked, it.rrule ? o.occ : undefined).catch((x) => toast(String(x), "error")),
-        })
-      : h("span", { class: "cal-kind" }, icon(it.kind === "birthday" ? "star" : "calendar", 13)),
-    h("span", { class: "cal-time" }, time),
-    h("span", { class: "cal-title" }, it.title || t("cal.untitled")),
-    it.rrule || it.afterDone ? h("span", { class: "cal-ic", title: t("cal.repeats") }, icon("repeat", 12)) : "",
-  );
+const COLORS = ["#4ea1ff", "#f0883e", "#3fb950", "#d2a8ff", "#ff7b72", "#e3b341", "#39c5cf", "#f778ba"];
+
+async function saveCals(list: Cal[]) {
+  try {
+    await cal.calendars(list);
+  } catch (e) {
+    toast(String(e), "error");
+  }
 }
 
-function drawList() {
+async function addCalendar() {
   if (!st) return;
+  const name = await askName(t("cal.c.add"), "", t("cal.c.addOk"), t("cal.cancel"));
+  if (!name) return;
+  const used = new Set(st.calendars.map((c) => c.color));
+  const color = COLORS.find((c) => !used.has(c)) ?? COLORS[st.calendars.length % COLORS.length];
+  await saveCals([...st.calendars, { id: `c${Date.now().toString(36)}`, name, color, hidden: false }]);
+}
+
+async function renameCalendar(c: Cal) {
+  if (!st) return;
+  const name = await askName(t("cal.c.rename"), calName(c.id, c.name), t("cal.c.renameOk"), t("cal.cancel"));
+  if (!name) return;
+  await saveCals(st.calendars.map((x) => (x.id === c.id ? { ...x, name } : x)));
+}
+
+function deleteCalendar(c: Cal) {
+  if (!st) return;
+  const s = st;
+  const n = s.items.filter((i) => i.calendar === c.id).length;
+  const d = dialog(t("cal.c.delete"), h("p", {}, t("cal.c.deleteQ", { name: calName(c.id, c.name), n })), [
+    h("button", { class: "btn", onclick: () => d.close() }, t("cal.cancel")),
+    h("button", { class: "btn primary", onclick: () => (d.close(), void saveCals(s.calendars.filter((x) => x.id !== c.id))) }, t("cal.c.deleteOk")),
+  ]);
+}
+
+// ------------------------------------------------------------ the middle
+
+function drawCenter() {
+  if (!st) return;
+  titleEl.textContent = rangeTitle(view, cursor);
+  viewBtns.querySelectorAll<HTMLElement>("[data-view]").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
+  const q = searchBox.value.trim();
+  if (q) return drawSearch(q);
+  const prev = center.querySelector<HTMLElement>(".cal-tg");
+  const keep = prev ? prev.scrollTop : null;
+  const shownOccs = occs.filter(visible);
+  const now = new Date();
+  let body: HTMLElement;
+  if (view === "agenda") body = agenda();
+  else if (view === "month") body = monthGrid(ctx, cursor, shownOccs, now);
+  else body = timeGrid(ctx, viewDays(view, cursor), shownOccs, now);
+  center.replaceChildren(body);
+  const tg = center.querySelector<HTMLElement>(".cal-tg");
+  if (tg) {
+    const key = `${view}|${dayStr(cursor)}`;
+    if (keep !== null && drawnFor === key) tg.scrollTop = keep;
+    else {
+      // a new range opens in the morning, or an hour before now on today
+      const showsToday = !!tg.querySelector(".cal-col.today");
+      tg.scrollTop = Math.max(0, (showsToday ? now.getHours() - 1 : 7) * HOUR);
+    }
+    drawnFor = key;
+  } else drawnFor = "";
+}
+
+/** "What's next": the late tasks, the coming days, then the Inbox. */
+function agenda(): HTMLElement {
+  const s = st!;
   const today = dayStr(new Date());
   const groups: HTMLElement[] = [];
-  // tasks whose day has passed without a tick
-  const late = st.items.filter((i) => i.kind === "task" && !i.done && !i.rrule && i.start && i.start.slice(0, 10) < today && !hiddenCal(i));
-  if (late.length) groups.push(h("div", { class: "cal-day late" }, h("h4", {}, t("cal.overdue")), ...late.map((i) => row({ id: i.id, occ: "", start: i.start!, end: i.end, done: false, repeats: false }, i))));
+  const late = s.items.filter((i) => i.kind === "task" && !i.done && !i.rrule && i.start && i.start.slice(0, 10) < today && !hiddenCal(i));
+  if (late.length) groups.push(h("div", { class: "cal-day late" }, h("h4", {}, t("cal.overdue")), ...late.map((i) => row(bare(i), i))));
   const byDay = new Map<string, HTMLElement[]>();
   for (const o of occs) {
     const it = item(o.id);
@@ -171,16 +432,179 @@ function drawList() {
     if (!byDay.has(d)) byDay.set(d, []);
     byDay.get(d)!.push(row(o, it));
   }
-  for (const [d, rows] of byDay) groups.push(h("div", { class: `cal-day${d === today ? " today" : ""}` }, h("h4", {}, dayTitle(toDate(d))), ...rows));
-  const inbox = st.items.filter((i) => i.kind === "task" && !i.start && !i.done && !hiddenCal(i));
-  if (inbox.length) groups.push(h("div", { class: "cal-day" }, h("h4", {}, t("cal.inbox")), ...inbox.map((i) => row({ id: i.id, occ: "", start: "", end: null, done: false, repeats: false }, i))));
-  list.replaceChildren(...(groups.length ? groups : [h("div", { class: "cal-empty" }, icon("calendar", 32), h("p", {}, t("cal.empty")))]));
+  for (const [d, rows] of byDay) groups.push(h("div", { class: `cal-day${d === today ? " today" : ""}`, "data-drop": `cell:${d}` }, h("h4", {}, dayTitle(toDate(d))), ...rows));
+  const inbox = s.items.filter((i) => i.kind === "task" && !i.start && !i.done && !hiddenCal(i));
+  if (inbox.length) groups.push(h("div", { class: "cal-day", "data-drop": "inbox" }, h("h4", {}, t("cal.inbox")), ...inbox.map((i) => row(bare(i), i))));
+  return h("div", { class: "cal-list" }, ...(groups.length ? groups : [h("div", { class: "cal-empty" }, icon("calendar", 32), h("p", {}, t("cal.empty")))]));
 }
 
-function select(id: string, occ?: string) {
-  sel = { id, occ };
-  drawList();
-  drawCard();
+function row(o: Occ, it: Item): HTMLElement {
+  const time = o.start && !isDay(o.start) ? timeStr(toDate(o.start)) + (o.end && !isDay(o.end) ? `–${timeStr(toDate(o.end))}` : "") : it.kind === "task" ? "" : t("cal.allDay");
+  const el = chip(ctx, it, o, false);
+  el.classList.add("cal-row");
+  el.insertBefore(h("span", { class: "cal-time" }, time), el.querySelector(".cal-title"));
+  const n = carriedDays(it);
+  if (n > 1 && !o.done) el.append(h("span", { class: `cal-carry${n >= 3 ? " long" : ""}`, title: t("cal.carried", { n }) }, t("cal.carried", { n })));
+  if (it.tags.length) el.append(h("span", { class: "cal-tags" }, ...it.tags.slice(0, 3).map((g) => h("span", {}, `#${g}`))));
+  return el;
+}
+
+// ------------------------------------------------------------ search
+
+function found(q: string): Item[] {
+  const s = q.toLowerCase().replace(/^#/, "");
+  return (st?.items ?? [])
+    .filter((i) => !hiddenCal(i) && [i.title, i.note, ...i.tags, ...i.checklist.map((c) => c.text)].some((x) => x.toLowerCase().includes(s)))
+    .sort((a, b) => (a.start ?? "9999").localeCompare(b.start ?? "9999"));
+}
+
+/** What a search found, by date; Enter (or a click) goes to the record. */
+function drawSearch(q: string) {
+  const list = found(q);
+  const byDay = new Map<string, HTMLElement[]>();
+  for (const it of list) {
+    const k = it.start ? it.start.slice(0, 10) : "";
+    if (!byDay.has(k)) byDay.set(k, []);
+    const el = row(bare(it), it);
+    // a click goes to the record's day instead of only picking it
+    el.addEventListener("click", () => jump(it.id), true);
+    byDay.get(k)!.push(el);
+  }
+  center.replaceChildren(
+    h(
+      "div",
+      { class: "cal-list" },
+      ...(list.length
+        ? [...byDay].map(([d, rows]) => h("div", { class: "cal-day" }, h("h4", {}, d ? dayTitle(toDate(d)) : t("cal.inbox")), ...rows))
+        : [h("div", { class: "cal-empty" }, icon("search", 28), h("p", {}, t("cal.notFound")))]),
+    ),
+  );
+}
+
+/** Goes to a record: its day in the view, and its card. */
+function jump(id: string, occ?: string) {
+  const it = item(id);
+  if (!it) return;
+  searchBox.value = "";
+  sel = { id, occ: it.rrule ? occ || it.start || undefined : undefined };
+  const at = occ || it.start;
+  if (at && view !== "agenda") cursor = dayStart(toDate(at));
+  go(view);
+  setTimeout(() => root?.querySelector(".cal-main [data-key].on")?.scrollIntoView({ block: "center" }), 60);
+}
+
+// ------------------------------------------------------------ the bin
+
+async function openBin() {
+  let items: Item[];
+  try {
+    items = await cal.bin();
+  } catch (e) {
+    return toast(String(e), "error");
+  }
+  const list = h("div", { class: "cal-bin" });
+  const fill = () =>
+    list.replaceChildren(
+      ...(items.length
+        ? items.map((it) =>
+            h(
+              "div",
+              { class: "cal-bin-r" },
+              h("span", { class: "cal-dot", style: `background:${calOf(it)?.color ?? "var(--blue)"}` }),
+              h("span", { class: "cal-title" }, it.title || t("cal.untitled")),
+              h("small", {}, it.deleted ? toDate(it.deleted).toLocaleString(locale(), { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : ""),
+              h("button", { class: "btn", onclick: () => void cal.restore(it.id).then(() => ((items = items.filter((x) => x.id !== it.id)), fill()), (e) => toast(String(e), "error")) }, t("cal.restore")),
+              iconButton("trash", t("cal.purgeOne"), () => void cal.purge([it.id]).then(() => ((items = items.filter((x) => x.id !== it.id)), fill()), (e) => toast(String(e), "error")), "ibtn-sm"),
+            ),
+          )
+        : [h("p", { class: "cal-hint" }, t("cal.binEmpty"))]),
+    );
+  fill();
+  const empty = h("button", { class: "btn", onclick: () => askEmpty() }, t("cal.binClear"));
+  const askEmpty = () => {
+    if (!items.length) return;
+    const q = dialog(t("cal.binClear"), h("p", {}, t("cal.binClearQ", { n: items.length })), [
+      h("button", { class: "btn", onclick: () => q.close() }, t("cal.cancel")),
+      h("button", { class: "btn primary", onclick: () => (q.close(), void cal.purge().then(() => ((items = []), fill()), (e) => toast(String(e), "error"))) }, t("cal.binClearOk")),
+    ]);
+  };
+  const d = dialog(t("cal.bin"), h("div", {}, h("p", { class: "as-note" }, t("cal.binNote")), list), [empty, h("button", { class: "btn primary", onclick: () => d.close() }, t("cal.close"))]);
+}
+
+// ------------------------------------------------------------ keys
+
+/** The Calendar's own keys (see the shortcuts list); false: not one of them. */
+export function calendarKey(e: KeyboardEvent): boolean {
+  const cmd = matchCalendar(e);
+  if (!cmd) return false;
+  // Enter and Space keep pressing the button that has the focus
+  if ((cmd === "calOpen" || cmd === "calDone") && (e.target as HTMLElement | null)?.closest("button, a")) return false;
+  e.preventDefault();
+  const it = sel && item(sel.id);
+  switch (cmd) {
+    case "calToday":
+      go(view, new Date());
+      break;
+    case "calNew":
+      addBox.focus();
+      break;
+    case "calDay":
+    case "calWeek":
+    case "calMonth":
+    case "calAgenda":
+      go(({ calDay: "day", calWeek: "week", calMonth: "month", calAgenda: "agenda" } as const)[cmd]);
+      break;
+    case "calPrev":
+      step(-1);
+      break;
+    case "calNext":
+      step(1);
+      break;
+    case "calUp":
+    case "calDown":
+      moveSel(cmd === "calDown" ? 1 : -1);
+      break;
+    case "calOpen":
+      if (it) (card.querySelector(".cal-ttl") as HTMLInputElement | null)?.focus();
+      break;
+    case "calDone":
+      if (it?.kind === "task") {
+        const done = it.rrule && sel?.occ ? it.doneOcc.includes(sel.occ) : it.done;
+        void cal.done(it.id, !done, it.rrule ? sel?.occ : undefined).catch((x) => toast(String(x), "error"));
+      }
+      break;
+    case "calDelete":
+      void removeSel();
+      break;
+    case "calSearch":
+      searchBox.focus();
+      searchBox.select();
+      break;
+    case "undo":
+      void undo(false);
+      break;
+    case "redo":
+      void undo(true);
+      break;
+    default:
+      return false;
+  }
+  return true;
+}
+
+/** ↑ ↓: the record before or after the chosen one in the view */
+function moveSel(by: number) {
+  const els = [...center.querySelectorAll<HTMLElement>("[data-key]")];
+  const keys = [...new Set(els.map((e) => e.dataset.key!))];
+  if (!keys.length) return;
+  const cur = keys.findIndex((k) => {
+    const [id, occ] = k.split("|");
+    return ctx.isSel(id, occ);
+  });
+  const next = keys[cur < 0 ? (by > 0 ? 0 : keys.length - 1) : Math.min(keys.length - 1, Math.max(0, cur + by))];
+  const [id, occ] = next.split("|");
+  select(id, occ || undefined);
+  center.querySelector(`[data-key="${CSS.escape(next)}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
 // ------------------------------------------------------------ the card
@@ -229,6 +653,9 @@ async function change(patch: Partial<Item>, times = false) {
   } catch (e) {
     toast(String(e), "error");
   }
+  // the card shows the change at once (a new tag, a new point of the list), keeping the place being typed in
+  forceCard = true;
+  await reload();
 }
 
 async function removeSel() {
@@ -273,6 +700,16 @@ function shownTimes(it: Item): { start: string | null; end: string | null } {
 }
 
 function drawCard() {
+  const fields = () => [...card.querySelectorAll<HTMLElement>("input, select, textarea, button")];
+  const had = fields().indexOf(document.activeElement as HTMLElement);
+  fillCard();
+  if (focusAfter) {
+    card.querySelector<HTMLElement>(focusAfter)?.focus();
+    focusAfter = "";
+  } else if (had >= 0) fields()[had]?.focus();
+}
+
+function fillCard() {
   const it = sel && item(sel.id);
   if (!it || !st) {
     card.replaceChildren(h("div", { class: "cal-empty" }, h("p", {}, t("cal.pick"))));
@@ -377,12 +814,79 @@ function drawCard() {
         )
       : "";
 
+  // a task moved on by itself: how long, and from the third day a way to put it aside
+  const carried = carriedDays(it);
+  const carriedEl =
+    it.kind === "task" && carried > 1 && !it.done
+      ? h(
+          "div",
+          { class: `cal-carried${carried >= 3 ? " long" : ""}` },
+          icon("history", 13),
+          h("span", {}, t("cal.carried", { n: carried })),
+          carried >= 3 ? h("button", { class: "btn", onclick: () => void change({ start: null, end: null }) }, t("cal.toInbox")) : "",
+        )
+      : "";
+  const estimate = h("input", { class: "inp cal-num", type: "number", min: 5, max: 1440, step: 5, value: it.estimate ? String(it.estimate) : "", placeholder: "30" }) as HTMLInputElement;
+  estimate.addEventListener("change", () => void change({ estimate: estimate.value ? Math.max(1, Math.round(Number(estimate.value))) : null }));
+
+  // tags: Enter or a comma adds one
+  const tagIn = h("input", { class: "inp cal-tagin", placeholder: t("cal.tagPh"), spellcheck: false }) as HTMLInputElement;
+  const addTag = () => {
+    const v = tagIn.value.trim().replace(/^#/, "").replace(/,$/, "").trim();
+    tagIn.value = "";
+    if (v && !it.tags.includes(v)) {
+      focusAfter = ".cal-tagin";
+      void change({ tags: [...it.tags, v] });
+    }
+  };
+  tagIn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === ",") {
+      e.preventDefault();
+      addTag();
+    }
+  });
+  tagIn.addEventListener("change", addTag);
+  const tags = h(
+    "div",
+    { class: "cal-rems" },
+    ...it.tags.map((g) => h("span", { class: "cal-chip" }, `#${g}`, iconButton("x", t("cal.tagRemove"), () => void change({ tags: it.tags.filter((x) => x !== g) })))),
+    tagIn,
+  );
+
+  // the checklist: points ticked, renamed, taken away, added with Enter
+  const setChecks = (c: Item["checklist"]) => void change({ checklist: c });
+  const newCk = h("input", { class: "inp cal-ckin", placeholder: t("cal.ckAdd"), spellcheck: true }) as HTMLInputElement;
+  newCk.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || !newCk.value.trim()) return;
+    focusAfter = ".cal-ckin";
+    setChecks([...it.checklist, { text: newCk.value.trim(), done: false }]);
+  });
+  const checks = h(
+    "div",
+    { class: "cal-checks" },
+    ...it.checklist.map((c, i) => {
+      const txt = h("input", { class: "inp", value: c.text, spellcheck: true }) as HTMLInputElement;
+      txt.addEventListener("change", () => setChecks(it.checklist.map((x, j) => (j === i ? { ...x, text: txt.value.trim() || x.text } : x))));
+      txt.addEventListener("keydown", (e) => e.key === "Enter" && txt.blur());
+      return h(
+        "div",
+        { class: `cal-ck${c.done ? " done" : ""}` },
+        h("input", { type: "checkbox", checked: c.done, onchange: (e: Event) => setChecks(it.checklist.map((x, j) => (j === i ? { ...x, done: (e.target as HTMLInputElement).checked } : x))) }),
+        txt,
+        iconButton("x", t("cal.ckRemove"), () => setChecks(it.checklist.filter((_, j) => j !== i)), "ibtn-sm"),
+      );
+    }),
+    newCk,
+  );
+  const ckDone = it.checklist.filter((c) => c.done).length;
+
   card.replaceChildren(
     h(
       "div",
       { class: "cal-card-in" },
       h("div", { class: "cal-card-h" }, title, iconButton("trash", t("cal.delete"), () => void removeSel())),
       done,
+      carriedEl,
       field(t("cal.kind"), kind),
       field(t("cal.date"), h("div", { class: "cal-line" }, date, h("label", { class: "cal-check" }, wholeBox, t(it.kind === "task" ? "cal.noTime" : "cal.allDay")))),
       whole || !start ? "" : field(t("cal.time"), h("div", { class: "cal-line" }, from, h("span", {}, "–"), to)),
@@ -390,7 +894,9 @@ function drawCard() {
       custom,
       start ? field(t("cal.reminders"), rems) : h("p", { class: "as-note" }, t("cal.inboxNote")),
       it.kind === "birthday" ? field(t("cal.birthYear"), year) : "",
-      h("div", { class: "cal-line" }, field(t("cal.priority"), prio), field(t("cal.calendar"), calSel)),
+      h("div", { class: "cal-line" }, field(t("cal.priority"), prio), field(t("cal.calendar"), calSel), it.kind === "task" ? field(t("cal.estimate"), estimate) : ""),
+      it.kind === "birthday" ? "" : field(it.checklist.length ? t("cal.checklistN", { d: ckDone, n: it.checklist.length }) : t("cal.checklist"), checks),
+      field(t("cal.tags"), tags),
       start ? wake : "",
       field(t("cal.note"), note),
     ),
@@ -399,19 +905,21 @@ function drawCard() {
 
 // ------------------------------------------------------------ new records
 
+/** A new event (the next whole hour, or the view's day) or task (today, or the view's day). */
 async function create(kind: "event" | "task", titleText = "") {
   const now = new Date();
+  const onDay = view === "day" && dayStr(cursor) !== dayStr(now) ? cursor : now;
   let patch: Partial<Item>;
   if (kind === "event") {
-    const s = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours() + 1);
+    const s = onDay === now ? new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours() + 1) : new Date(onDay.getFullYear(), onDay.getMonth(), onDay.getDate(), 10);
     patch = { kind, title: titleText, start: stamp(s), end: stamp(new Date(s.getTime() + 3600000)) };
-  } else patch = { kind, title: titleText, start: dayStr(now) };
+  } else patch = { kind, title: titleText, start: dayStr(onDay) };
   try {
     const it = await cal.add({ ...patch, reminders: null });
     sel = { id: it.id };
+    if (!titleText) focusAfter = ".cal-ttl";
+    forceCard = true;
     await reload();
-    drawCard();
-    if (!titleText) (card.querySelector(".cal-ttl") as HTMLInputElement | null)?.focus();
   } catch (e) {
     toast(String(e), "error");
   }
@@ -440,6 +948,7 @@ function openSettings() {
   const qFrom = h("input", { class: "inp", type: "time", value: q.from, onchange: () => ((q.from = qFrom.value || q.from), set({ quiet: { ...q } })) }) as HTMLInputElement;
   const qTo = h("input", { class: "inp", type: "time", value: q.to, onchange: () => ((q.to = qTo.value || q.to), set({ quiet: { ...q } })) }) as HTMLInputElement;
   const tray = h("input", { type: "checkbox", checked: s.keepInTray, onchange: () => set({ keepInTray: tray.checked }) }) as HTMLInputElement;
+  const carry = h("input", { type: "checkbox", checked: s.carry, onchange: () => set({ carry: carry.checked }) }) as HTMLInputElement;
   const body = h(
     "div",
     { class: "as-set cal-set" },
@@ -452,6 +961,7 @@ function openSettings() {
       h("div", { class: "cal-line" }, qFrom, h("span", {}, "–"), qTo),
       h("p", { class: "as-note" }, t("cal.set.quietNote")),
     ),
+    h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.tasks")), h("label", { class: "cal-check" }, carry, t("cal.set.carry")), h("p", { class: "as-note" }, t("cal.set.carryNote"))),
     h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.tray")), h("label", { class: "cal-check" }, tray, t("cal.set.keepInTray")), h("p", { class: "as-note" }, t("cal.set.trayNote"))),
   );
   const d = dialog(t("cal.settings"), body, [h("button", { class: "btn primary", onclick: () => d.close() }, t("cal.close"))]);
@@ -461,14 +971,44 @@ function openSettings() {
 
 export function buildCalendar(): HTMLElement {
   side = h("div", { class: "cal-side" });
-  list = h("div", { class: "cal-list" });
+  center = h("div", { class: "cal-center" });
   card = h("div", { class: "cal-card" });
-  addBox = h("input", { class: "inp grow", placeholder: t("cal.addPh"), spellcheck: true }) as HTMLInputElement;
+  addBox = h("input", { class: "inp cal-add", placeholder: t("cal.addPh"), spellcheck: true }) as HTMLInputElement;
   addBox.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") return addBox.blur();
     if (e.key !== "Enter" || !addBox.value.trim()) return;
     void create("task", addBox.value.trim());
     addBox.value = "";
   });
+  searchBox = h("input", { class: "inp cal-search", type: "search", placeholder: t("cal.searchPh"), spellcheck: false }) as HTMLInputElement;
+  searchBox.addEventListener("input", () => drawCenter());
+  searchBox.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      searchBox.value = "";
+      drawCenter();
+      searchBox.blur();
+    } else if (e.key === "Enter") {
+      const first = found(searchBox.value.trim())[0];
+      if (first) jump(first.id);
+    }
+  });
+  titleEl = h("b", { class: "cal-range" });
+  viewBtns = h(
+    "div",
+    { class: "cal-views" },
+    ...VIEWS.map((v) => h("button", { class: "cal-vb", "data-view": v, onclick: () => go(v) }, t(`cal.v.${v}` as I18nKey))),
+  );
+  center.addEventListener(
+    "wheel",
+    (e) => {
+      // Shift and the wheel go back and forth by days, weeks or months
+      if (!e.shiftKey || view === "agenda") return;
+      e.preventDefault();
+      const d = e.deltaY || e.deltaX;
+      if (d) step(d > 0 ? 1 : -1);
+    },
+    { passive: false },
+  );
   root = h(
     "div",
     { class: "cal", hidden: true },
@@ -476,14 +1016,27 @@ export function buildCalendar(): HTMLElement {
     h(
       "div",
       { class: "cal-main" },
-      h("div", { class: "cal-head" }, h("b", {}, t("cal.next")), addBox, iconButton("settings", t("cal.settings"), openSettings)),
-      list,
+      h(
+        "div",
+        { class: "cal-head" },
+        h("button", { class: "btn", onclick: () => go(view, new Date()) }, t("cal.today")),
+        iconButton("left", t("cal.prev"), () => step(-1)),
+        iconButton("right", t("cal.nextP"), () => step(1)),
+        titleEl,
+        h("span", { class: "grow" }),
+        viewBtns,
+        searchBox,
+        iconButton("undo", t("cal.undo"), () => void undo(false)),
+        iconButton("settings", t("cal.settings"), openSettings),
+      ),
+      h("div", { class: "cal-head cal-head2" }, addBox),
+      center,
     ),
     card,
   );
   void listen("calendar-changed", () => void reload());
-  // the time in "What's next" moves on (today becomes yesterday at midnight)
-  setInterval(() => shown && void reload(), 60000);
+  // the time moves on (the line in the grid, today becoming yesterday at midnight); not while a new event is named
+  setInterval(() => shown && !document.activeElement?.closest(".cal-newblk") && void reload(), 60000);
   void reload();
   return root;
 }
@@ -497,11 +1050,10 @@ export function showCalendar(v: boolean) {
 /** A notification's or the tray's "open": the record chosen, the list of missed ones, or the box to add to. */
 export function calendarOpen(r: OpenReq) {
   if (r.id) {
-    sel = { id: r.id, occ: r.occ || undefined };
-    void reload().then(() => {
-      if (item(r.id!)?.rrule === null) sel = { id: r.id! };
-      drawCard();
-      list.querySelector(".cal-row.on")?.scrollIntoView({ block: "center" });
+    const id = r.id;
+    void cal.state().then((s) => {
+      st = s;
+      jump(id, r.occ || undefined);
     });
   } else if (r.add) setTimeout(() => addBox.focus(), 50);
   else if (r.missed) setTimeout(() => side.querySelector(".cal-missed")?.scrollIntoView(), 50);

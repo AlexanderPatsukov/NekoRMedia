@@ -74,6 +74,8 @@ pub struct Item {
     pub updated: String,
     /// in the Calendar's bin since then
     pub deleted: Option<String>,
+    /// a task not done on its day moves to today by itself: the day it was first planned for
+    pub carried_from: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -114,10 +116,12 @@ pub struct Settings {
     /// closing the window hides it in the tray while reminders are ahead
     pub keep_in_tray: bool,
     pub tray_hint_shown: bool,
+    /// tasks not done on their day move to today by themselves
+    pub carry: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { remind: vec![15], day_at: 9 * 60, quiet: Quiet::default(), keep_in_tray: true, tray_hint_shown: false }
+        Settings { remind: vec![15], day_at: 9 * 60, quiet: Quiet::default(), keep_in_tray: true, tray_hint_shown: false, carry: true }
     }
 }
 
@@ -423,6 +427,10 @@ pub fn update(data: &mut Data, id: &str, patch: &Value, which: Option<&str>, occ
             let moved = if repeats { with_moved_start(&old, patch, occ)? } else { old.clone() };
             let patch = if repeats && occ.is_some() { strip_times(patch) } else { patch.clone() };
             let mut it = merged(&moved, &patch)?;
+            // a task put on a day by hand starts counting again
+            if patch.get("start").is_some() && patch.get("carriedFrom").is_none() {
+                it.carried_from = None;
+            }
             it.updated = stamp;
             if it.rrule.is_none() {
                 it.exdates.clear();
@@ -542,6 +550,57 @@ pub fn delete(data: &mut Data, id: &str, which: Option<&str>, occ: Option<&str>,
     Ok(())
 }
 
+/// Tasks not done move on by themselves: a task of a past day to today (as a task for the day, without a time),
+/// and a block of time that is over to today without its time. Returns whether anything moved.
+pub fn carry(data: &mut Data, now: NaiveDateTime) -> bool {
+    if !data.settings.carry {
+        return false;
+    }
+    let today = now.date();
+    let day = today.format("%Y-%m-%d").to_string();
+    let stamp = fmt(now);
+    let mut moved = false;
+    for it in data.items.iter_mut() {
+        if !it.is_task() || it.done || it.deleted.is_some() || it.rrule.is_some() || it.after_done.is_some() {
+            continue;
+        }
+        let Some(start) = it.start.as_deref().and_then(parse_time) else { continue };
+        let timed = !it.whole_day();
+        let over = if start.date() < today {
+            true
+        } else if timed && start.date() == today {
+            let end = it.end.as_deref().and_then(parse_time).unwrap_or(start + Duration::minutes(it.estimate.unwrap_or(0) as i64));
+            end <= now
+        } else {
+            false
+        };
+        if !over {
+            continue;
+        }
+        if start.date() < today && it.carried_from.is_none() {
+            it.carried_from = Some(start.date().format("%Y-%m-%d").to_string());
+        }
+        // the length of a block is kept as the time it will take
+        if timed && it.estimate.is_none() {
+            if let Some(len) = it.length().filter(|l| l.num_minutes() > 0) {
+                it.estimate = Some(len.num_minutes() as u32);
+            }
+        }
+        it.start = Some(day.clone());
+        it.end = None;
+        it.updated = stamp.clone();
+        moved = true;
+    }
+    moved
+}
+
+/// How many days a carried task has been moving: "moved, day 3" (the first day it was planned counts as 1).
+/// The panel counts the same way in `carriedDays()`; this copy pins the rule down in the tests.
+#[cfg(test)]
+fn carried_days(it: &Item, today: NaiveDate) -> u32 {
+    it.carried_from.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()).map(|d| (today - d).num_days().max(0) as u32 + 1).unwrap_or(0)
+}
+
 pub fn add(data: &mut Data, item: Item, now: NaiveDateTime) -> Item {
     let mut it = item;
     it.id = new_id();
@@ -566,6 +625,11 @@ fn changed(app: &AppHandle) {
 
 fn with<T>(f: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
     store::with(f)
+}
+
+/// A change Ctrl+Z can take back.
+fn undoable<T>(f: impl FnOnce(&mut Data) -> Result<T>) -> Result<T> {
+    store::undoable(f)
 }
 
 #[derive(Serialize)]
@@ -597,28 +661,28 @@ pub fn calendar_list(from: String, to: String) -> Result<Vec<Occ>> {
 
 #[tauri::command]
 pub fn calendar_add(app: AppHandle, item: Item) -> Result<Item> {
-    let it = with(|d| Ok(add(d, item, local_now())))?;
+    let it = undoable(|d| Ok(add(d, item, local_now())))?;
     changed(&app);
     Ok(it)
 }
 
 #[tauri::command]
 pub fn calendar_update(app: AppHandle, id: String, patch: Value, which: Option<String>, occ: Option<String>) -> Result<Item> {
-    let it = with(|d| update(d, &id, &patch, which.as_deref(), occ.as_deref(), local_now()))?;
+    let it = undoable(|d| update(d, &id, &patch, which.as_deref(), occ.as_deref(), local_now()))?;
     changed(&app);
     Ok(it)
 }
 
 #[tauri::command]
 pub fn calendar_done(app: AppHandle, id: String, done: bool, occ: Option<String>) -> Result<Item> {
-    let it = with(|d| set_done(d, &id, done, occ.as_deref(), local_now()))?;
+    let it = undoable(|d| set_done(d, &id, done, occ.as_deref(), local_now()))?;
     changed(&app);
     Ok(it)
 }
 
 #[tauri::command]
 pub fn calendar_delete(app: AppHandle, id: String, which: Option<String>, occ: Option<String>) -> Result<()> {
-    with(|d| delete(d, &id, which.as_deref(), occ.as_deref(), local_now()))?;
+    undoable(|d| delete(d, &id, which.as_deref(), occ.as_deref(), local_now()))?;
     changed(&app);
     Ok(())
 }
@@ -626,7 +690,7 @@ pub fn calendar_delete(app: AppHandle, id: String, which: Option<String>, occ: O
 /// Back out of the bin.
 #[tauri::command]
 pub fn calendar_restore(app: AppHandle, id: String) -> Result<()> {
-    with(|d| {
+    undoable(|d| {
         for x in d.items.iter_mut().filter(|x| x.id == id || x.parent.as_deref() == Some(id.as_str())) {
             x.deleted = None;
         }
@@ -634,6 +698,41 @@ pub fn calendar_restore(app: AppHandle, id: String) -> Result<()> {
     })?;
     changed(&app);
     Ok(())
+}
+
+/// What is in the bin (a series' own changed repeats go with it and are not listed).
+#[tauri::command]
+pub fn calendar_bin() -> Result<Vec<Item>> {
+    with(|d| {
+        let mut v: Vec<Item> = d.items.iter().filter(|i| i.deleted.is_some() && i.parent.as_ref().is_none_or(|p| !d.items.iter().any(|x| &x.id == p && x.deleted.is_some()))).cloned().collect();
+        v.sort_by(|a, b| b.deleted.cmp(&a.deleted));
+        Ok(v)
+    })
+}
+
+/// Gone for good: the records named, or the whole bin.
+#[tauri::command]
+pub fn calendar_purge(app: AppHandle, ids: Option<Vec<String>>) -> Result<()> {
+    with(|d| {
+        d.items.retain(|i| {
+            i.deleted.is_none()
+                || ids.as_ref().is_some_and(|ids| !ids.iter().any(|x| *x == i.id || i.parent.as_ref() == Some(x)))
+        });
+        Ok(())
+    })?;
+    store::forget_undo();
+    changed(&app);
+    Ok(())
+}
+
+/// Ctrl+Z and Ctrl+Y: the last change (a move, a delete, a tick) taken back or made again. False: nothing to do.
+#[tauri::command]
+pub fn calendar_undo(app: AppHandle, redo: bool) -> Result<bool> {
+    let done = store::undo(redo);
+    if done {
+        changed(&app);
+    }
+    Ok(done)
 }
 
 #[tauri::command]
@@ -737,7 +836,9 @@ pub fn init(app: &AppHandle) {
     let dir = app.path().app_local_data_dir().map(|d| d.join("calendar")).unwrap_or_default();
     // the test copy keeps a file of its own, so checks never touch the owner's calendar
     let name = if cfg!(debug_assertions) { "calendar.dev.json" } else { "calendar.json" };
-    store::open(dir.join(name), local_now());
+    let now = local_now();
+    store::open(dir.join(name), now);
+    let _ = with(|d| Ok(carry(d, now)));
     toast::init(app, &dir);
     tray::init(app);
     sched::start(app.clone());
@@ -762,6 +863,42 @@ mod tests {
     }
     pub fn item(title: &str, start: &str, rrule: Option<&str>) -> Item {
         Item { title: title.into(), start: Some(start.into()), rrule: rrule.map(String::from), ..Default::default() }
+    }
+
+    #[test]
+    fn undone_tasks_move_to_today() {
+        let mut d = Data::default();
+        let then = dt("2027-01-03T08:00");
+        let task = |t: &str, s: &str| Item { kind: Kind::Task, ..item(t, s, None) };
+        let old = add(&mut d, task("yesterday", "2027-01-03"), then);
+        let block = add(&mut d, Item { end: Some("2027-01-04T11:00".into()), ..task("block", "2027-01-04T10:00") }, then);
+        let later = add(&mut d, Item { end: Some("2027-01-04T16:00".into()), ..task("later", "2027-01-04T15:00") }, then);
+        let done = add(&mut d, Item { done: true, ..task("done", "2027-01-02") }, then);
+        let ev = add(&mut d, item("event", "2027-01-02T10:00", None), then);
+        let now = dt("2027-01-04T12:00");
+        assert!(carry(&mut d, now));
+        fn get(d: &Data, id: &str) -> Item {
+            d.items.iter().find(|i| i.id == id).unwrap().clone()
+        }
+        let o = get(&d, &old.id);
+        assert_eq!((o.start.as_deref(), o.carried_from.as_deref()), (Some("2027-01-04"), Some("2027-01-03")));
+        assert_eq!(carried_days(&o, now.date()), 2);
+        // a block of time that is over: today without its time, its length kept as the time it takes
+        let b = get(&d, &block.id);
+        assert_eq!((b.start.as_deref(), b.end.as_deref(), b.estimate, b.carried_from.as_deref()), (Some("2027-01-04"), None, Some(60), None));
+        assert_eq!(get(&d, &later.id).start.as_deref(), Some("2027-01-04T15:00"));
+        assert_eq!(get(&d, &done.id).start.as_deref(), Some("2027-01-02"));
+        assert_eq!(get(&d, &ev.id).start.as_deref(), Some("2027-01-02T10:00"));
+        // the next day it keeps counting from the first day; nothing more to move today
+        assert!(!carry(&mut d, now));
+        assert!(carry(&mut d, dt("2027-01-05T07:00")));
+        assert_eq!(carried_days(&get(&d, &old.id), dt("2027-01-05T07:00").date()), 3);
+        // put on a day by hand: the count starts again
+        update(&mut d, &old.id, &json!({ "start": "2027-01-06" }), None, None, now).unwrap();
+        assert_eq!(get(&d, &old.id).carried_from, None);
+        // and it can be turned off
+        d.settings.carry = false;
+        assert!(!carry(&mut d, dt("2027-01-09T07:00")));
     }
 
     #[test]
