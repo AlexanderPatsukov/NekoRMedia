@@ -200,7 +200,9 @@ const refused = new Set<string>();
 const localServer = (base: string) => /^https?:\/\/(localhost|127\.|\[::1\]|0\.0\.0\.0|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(base.trim());
 /** One turn with tools: several calls in one answer are asked for (llama.cpp gives only one without it), and a local
  *  server is asked to keep what it read of the start (llama.cpp's cache_prompt; newer ones do it anyway). */
-export async function streamTurn(messages: unknown[], tools: unknown[], onText: (text: string, think: string) => void, o: { signal?: AbortSignal; temperature?: number; model?: string } = {}): Promise<Turn> {
+/** `onCall` (Skydive): each tool call as soon as it is whole, while the model writes on (the last comes with the end) */
+type TurnOpts = { signal?: AbortSignal; temperature?: number; model?: string; onCall?: (index: number, call: ToolCall) => void };
+export async function streamTurn(messages: unknown[], tools: unknown[], onText: (text: string, think: string) => void, o: TurnOpts = {}): Promise<Turn> {
   for (;;) {
     const extra: Record<string, unknown> = {};
     if (tools.length && !refused.has("parallel_tool_calls")) extra.parallel_tool_calls = true;
@@ -214,7 +216,7 @@ export async function streamTurn(messages: unknown[], tools: unknown[], onText: 
     }
   }
 }
-async function turnOnce(messages: unknown[], tools: unknown[], onText: (text: string, think: string) => void, o: { signal?: AbortSignal; temperature?: number; model?: string }, extra: Record<string, unknown>): Promise<Turn> {
+async function turnOnce(messages: unknown[], tools: unknown[], onText: (text: string, think: string) => void, o: TurnOpts, extra: Record<string, unknown>): Promise<Turn> {
   const p = aiPrefs();
   const model = o.model ?? (await modelFor("chat"));
   const rid = seq++;
@@ -229,6 +231,11 @@ async function turnOnce(messages: unknown[], tools: unknown[], onText: (text: st
     think += e.payload.think;
     onText(text, think);
   });
+  const un3 = o.onCall
+    ? await listen<{ id: number; index: number; call: ToolCall }>("llm://call", (e) => {
+        if (e.payload.id === rid) o.onCall?.(e.payload.index, e.payload.call);
+      })
+    : () => {};
   const un2 = await listen<{ id: number; error: string | null; cancelled: boolean; tool_calls?: ToolCall[]; content?: string | null }>("llm://done", (e) => {
     if (e.payload.id !== rid) return;
     if (e.payload.cancelled) fail(new DOMException("stopped", "AbortError"));
@@ -248,6 +255,7 @@ async function turnOnce(messages: unknown[], tools: unknown[], onText: (text: st
     o.signal?.removeEventListener("abort", stop);
     un1();
     un2();
+    un3();
   }
 }
 

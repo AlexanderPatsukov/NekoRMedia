@@ -4,6 +4,7 @@
 //! choice of a browser tab that is already on a site.
 
 pub mod fs;
+pub mod hands;
 pub mod models;
 pub mod rules;
 pub mod shell;

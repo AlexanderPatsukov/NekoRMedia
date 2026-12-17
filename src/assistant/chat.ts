@@ -1,17 +1,19 @@
 // The Assistant's mind, shared by its tab, the Browser's side panel and its widget (widget.ts): the talks, the loop with
 // the model and its tools (the model calls tools until it answers in words, 60 steps at a go), and the person's say
 // over risky steps. The views only draw what is here and listen for changes.
-import { log } from "../applog";
+import { listen } from "@tauri-apps/api/event";
+import { invoke, log } from "../applog";
 import { chat as llmChat, models, modelFor, splitThink, streamTurn, type ToolCall } from "../browser/ai";
 import { getLang, t } from "../i18n";
 import { mcpHost } from "../mcp/host";
 import { INSTRUCTIONS } from "../mcp/tools";
 import { dialog, h } from "../ui";
-import { asstPrefs, setAsstPrefs } from "./prefs";
+import { asstPrefs, gridFor, setAsstPrefs } from "./prefs";
 import { deleteChat, listChats, loadChat, newId, picUrl, saveChat, type Chat, type ChatInfo, type Entry } from "./store";
 import { hush, readAnswer } from "./speech";
 import { appName, BATCH, runTool, schemaOf, toolsFor, type ATool, type ToolCtx } from "./tools";
-import { eventsSince, newRequest } from "./computer";
+import { eventsSince, gridSchema, newRequest, runInstant, setSkydive } from "./computer";
+import { instantOf, type Instant } from "./instant";
 import { resetGuards } from "./guards";
 
 /** where the person asked from: the Assistant's tab, or the Browser beside a page (that page is in the picture) */
@@ -574,8 +576,80 @@ async function request(q: string, o: { images?: string[]; origin?: Origin; spoke
   setAsstPrefs({ chat: c.id });
   void store(c);
   hush();
+  // Skydive: a short command is done at once, without the model
+  const p = asstPrefs();
+  const ins = p.skydive && p.mode !== "read" && p.groups.computer && !o.images?.length && !o.auto && origin.from === "app" ? instantOf(q) : null;
+  if (ins && (await quick(c, ins))) return;
   await work(c, origin, !!o.spoken, !!o.auto);
   void nameChat(c);
+}
+
+/** an instant command as the tool step it stands for, so the model knows later what was done */
+const INSTANT_TOOL: Record<Instant["kind"], string> = { scroll: "scroll", click: "mouse_click", double: "mouse_click", right: "mouse_click", key: "ui_key", type: "ui_type", volume: "volume_set", open: "app_open" };
+function instantArgs(i: Instant) {
+  switch (i.kind) {
+    case "scroll":
+      return { amount: i.dy, at: "the mouse pointer" };
+    case "click":
+    case "double":
+    case "right":
+      return { at: "the mouse pointer", button: i.kind === "right" ? "right" : "left", double: i.kind === "double" };
+    case "key":
+      return { keys: i.keys, in: "the program in front" };
+    case "type":
+      return { text: i.text, in: "the program in front" };
+    case "volume":
+      return { level: i.level, change: i.delta, mute: i.mute };
+    case "open":
+      return { name: i.name };
+  }
+}
+
+/** Skydive: an instant command done; false when the model should take the request after all (a program not found by
+ *  that name) */
+async function quick(c: Chat, ins: Instant): Promise<boolean> {
+  const ac = new AbortController();
+  busy = ac;
+  busyChat = c.id;
+  emit("busy");
+  const p = asstPrefs();
+  const ctx: ToolCtx = { mode: p.mode, ask: (what) => askPerson(what, ac.signal), priv: false, signal: ac.signal };
+  try {
+    const out = await runInstant(ins, ctx);
+    if (!out.ok && ins.kind === "open") {
+      log("info", "assistant", `instant: no program "${ins.name}", the model goes on (${out.text})`);
+      return false;
+    }
+    const call: ToolCall = { id: `instant_${Date.now().toString(36)}`, type: "function", function: { name: INSTANT_TOOL[ins.kind], arguments: JSON.stringify(instantArgs(ins)) } };
+    push(c, { role: "assistant", text: "", calls: [call], at: Date.now() });
+    push(c, { role: "tool", id: call.id, name: call.function.name, args: call.function.arguments, result: `${out.ok ? "Done at once (an instant command, without you)" : "Failed"}: ${out.text}`, line: out.line, ok: out.ok, at: Date.now() });
+    log(out.ok ? "info" : "warn", "assistant", `instant ${ins.kind}: ${out.line}${out.ok ? "" : ` (${out.text.slice(0, 200)})`}`);
+    return true;
+  } finally {
+    busy = null;
+    busyChat = null;
+    pending?.answer(false);
+    emit("busy");
+    await store(c);
+  }
+}
+
+/** Skydive: these use the real mouse and keys (or may): they wait while the person uses theirs */
+const HANDS = new Set(["mouse_click", "mouse_drag", "scroll", "ui_click", "ui_type", "ui_key"]);
+/** the person has not touched the keyboard or mouse for this long: the Assistant's turn */
+const HANDS_QUIET = 1200;
+async function handsOff(signal: AbortSignal, waiting: () => void) {
+  let said = false;
+  for (;;) {
+    const idle = await invoke<number>("assistant_hands_idle").catch(() => Number.MAX_SAFE_INTEGER);
+    if (idle >= HANDS_QUIET) return;
+    if (signal.aborted) throw new DOMException("stopped", "AbortError");
+    if (!said) {
+      said = true;
+      waiting();
+    }
+    await new Promise((r) => setTimeout(r, Math.min(300, HANDS_QUIET - idle + 20)));
+  }
 }
 
 /** A talk gets a name by what it is about (the first message's words are its name until then: «Пишка» heard by the
@@ -620,9 +694,39 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
   emit("busy");
   const p = asstPrefs();
   const offered = toolsFor(p.mode, p.groups);
-  const schema = schemaOf(offered);
+  let schema = schemaOf(offered);
   const ctx: ToolCtx = { mode: p.mode, ask: (what) => askPerson(what, ac.signal), priv: origin.from === "browser" && !!origin.tab?.private, signal: ac.signal };
   let last: Entry & { role: "assistant" } = { role: "assistant", text: "", at: Date.now() };
+  // Skydive: steps run as the model writes them, buttons pressed in the background, points on Qwen's grid, Esc twice
+  // (anywhere) stops, and the mouse and keys wait while the person uses theirs
+  const sky = p.skydive;
+  let unEsc = () => {};
+  if (sky) {
+    const grid = gridFor(p.grid, await modelFor("chat").catch(() => ""));
+    setSkydive({ grid, quiet: true });
+    if (grid) schema = gridSchema(schema);
+    await invoke("assistant_hands", { on: true }).catch((e) => log("warn", "assistant", `the keyboard watch: ${e}`));
+    unEsc = await listen("assistant://esc2", () => {
+      log("info", "assistant", "Esc twice: stopped");
+      ac.abort();
+      hush();
+    }).catch(() => () => {});
+  } else setSkydive({ grid: false, quiet: false });
+  /** one step the model called: shown, run (waiting for the person's hands in Skydive), its answer kept */
+  const runCall = async (call: ToolCall) => {
+    if (ac.signal.aborted) throw new DOMException("stopped", "AbortError");
+    const r: Entry & { role: "tool" } = { role: "tool", id: call.id, name: call.function.name, args: call.function.arguments, result: "", line: "", ok: true, at: Date.now() };
+    push(c, r);
+    if (sky && HANDS.has(call.function.name))
+      await handsOff(ac.signal, () => {
+        r.line = t("as.line.waitHands");
+        touch(r);
+      });
+    const out = call.function.name === BATCH.name && offered.includes(BATCH) ? await runBatch(c, call, ctx, offered) : await runTool(call.function.name, call.function.arguments, ctx, offered);
+    Object.assign(r, { result: out.text, line: out.line, ok: out.ok, image: out.image });
+    touch(r);
+    log(out.ok ? "info" : "warn", "assistant", `${call.function.name}: ${out.line}${out.ok ? "" : ` (${out.text.slice(0, 200)})`}`);
+  };
   try {
     const sees = await modelSees();
     toolChars = JSON.stringify(schema).length;
@@ -641,6 +745,20 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
       last = e;
       push(c, e);
       let turn;
+      // Skydive: the calls started while the answer still came (in order, one after another)
+      const started = new Set<string>();
+      let chain: Promise<void> = Promise.resolve();
+      const onCall = sky
+        ? (_i: number, call: ToolCall) => {
+            if (started.has(call.id)) return;
+            started.add(call.id);
+            // the talk holds the call before its answer, so a stop half way leaves it whole
+            e.calls = [...(e.calls ?? []), call];
+            touch(e);
+            chain = chain.then(() => runCall(call));
+            chain.catch(() => {});
+          }
+        : undefined;
       try {
         const ask = (tight: boolean) =>
           streamTurn([sys, ...withNotes(toApi(c, sees.pictures || sees.attached, tight), c.summary, now)], schema, (text, think) => {
@@ -648,7 +766,7 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
             e.text = s.text.trimStart();
             e.think = `${think}${s.think}` || undefined;
             touch(e);
-          }, { signal: ac.signal });
+          }, { signal: ac.signal, onCall });
         // too long for the model all the same: once more with less of the old readings (in /auto, then with the
         // run's own steps squeezed into notes)
         const once = () =>
@@ -672,15 +790,19 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
             }, ac.signal)
           : await once();
       } catch (err) {
-        // a model (or server) without tools says so instead of answering without them
-        if (!ac.signal.aborted && schema.length && NOTOOLS.test(String(err))) {
+        // steps already taken stay taken: the answer broke after them, so it is ended there (they are not asked again)
+        if (started.size && !ac.signal.aborted) {
+          log("warn", "assistant", `the answer broke after ${started.size} step(s) were run: ${err}`);
+          turn = { content: e.text, think: e.think ?? "", tool_calls: e.calls ?? [] };
+        } else if (!ac.signal.aborted && schema.length && NOTOOLS.test(String(err))) {
+          // a model (or server) without tools says so instead of answering without them
           e.error = "notools";
           log("warn", "assistant", `the model does not take tools: ${err}`);
           touch(e);
           return;
-        }
-        throw err;
+        } else throw err;
       }
+      await chain;
       const s = splitThink(turn.content);
       e.text = s.text.trim();
       e.think = `${turn.think}${s.think}`.trim() || undefined;
@@ -698,18 +820,11 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
         if (e.text && e.text !== "…") readAnswer(e.text, spoken);
         return;
       }
-      e.calls = turn.tool_calls;
+      // the ones run early first (as they were), then the rest
+      e.calls = [...turn.tool_calls.filter((x) => started.has(x.id)), ...turn.tool_calls.filter((x) => !started.has(x.id))];
       nudges = 0;
       touch(e);
-      for (const call of turn.tool_calls) {
-        if (ac.signal.aborted) throw new DOMException("stopped", "AbortError");
-        const r: Entry & { role: "tool" } = { role: "tool", id: call.id, name: call.function.name, args: call.function.arguments, result: "", line: "", ok: true, at: Date.now() };
-        push(c, r);
-        const out = call.function.name === BATCH.name && offered.includes(BATCH) ? await runBatch(c, call, ctx, offered) : await runTool(call.function.name, call.function.arguments, ctx, offered);
-        Object.assign(r, { result: out.text, line: out.line, ok: out.ok, image: out.image });
-        touch(r);
-        log(out.ok ? "info" : "warn", "assistant", `${call.function.name}: ${out.line}${out.ok ? "" : ` (${out.text.slice(0, 200)})`}`);
-      }
+      for (const call of turn.tool_calls) if (!started.has(call.id)) await runCall(call);
       void store(c);
     }
     push(c, { role: "assistant", text: "", error: auto ? "autosteps" : "steps", at: Date.now() });
@@ -723,6 +838,10 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
     if (!c.messages.includes(last)) push(c, last);
     else touch(last);
   } finally {
+    if (sky) {
+      unEsc();
+      void invoke("assistant_hands", { on: false }).catch(() => {});
+    }
     busy = null;
     busyChat = null;
     pending?.answer(false);

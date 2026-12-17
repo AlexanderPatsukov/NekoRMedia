@@ -383,9 +383,25 @@ pub fn calls_in_text(text: &str) -> (String, Vec<Value>) {
 }
 
 
-/// A chat call whose answer comes in pieces: `llm://delta` {id, text, think} as it is written, then `llm://done`
-/// {id, error, cancelled, tool_calls, content} (`content` only when tool calls were taken out of the text). Answers
-/// at once; `llm_cancel` stops it.
+/// The calls that are whole while the answer still comes: each one before the last (the next has begun), from `from`
+/// on, with a name and arguments that read as JSON. Their number, to start from next time.
+pub fn whole_calls(calls: &[Value], from: usize) -> (Vec<(usize, Value)>, usize) {
+    let mut out = Vec::new();
+    let upto = calls.len().saturating_sub(1);
+    for (i, c) in calls.iter().enumerate().take(upto).skip(from) {
+        let named = c["function"]["name"].as_str().is_some_and(|n| !n.is_empty());
+        let args = c["function"]["arguments"].as_str().unwrap_or("");
+        if named && (args.trim().is_empty() || serde_json::from_str::<Value>(args).is_ok()) {
+            out.push((i, c.clone()));
+        }
+    }
+    (out, upto.max(from))
+}
+
+/// A chat call whose answer comes in pieces: `llm://delta` {id, text, think} as it is written, `llm://call` {id,
+/// index, call} for each tool call as soon as the next one begins (so it can run while the model writes on), then
+/// `llm://done` {id, error, cancelled, tool_calls, content} (`content` only when tool calls were taken out of the
+/// text). Answers at once; `llm_cancel` stops it.
 #[tauri::command]
 pub async fn llm_stream(app: AppHandle, rid: u32, base: String, key: String, mut body: Value) -> Result<()> {
     let base = base_of(&base)?;
@@ -409,6 +425,7 @@ pub async fn llm_stream(app: AppHandle, rid: u32, base: String, key: String, mut
         let _keep = h;
         let mut error: Option<String> = None;
         let mut calls: Vec<Value> = Vec::new();
+        let mut sent = 0usize;
         let mut text = String::new();
         for line in BufReader::new(out).lines() {
             let Ok(line) = line else { break };
@@ -421,6 +438,13 @@ pub async fn llm_stream(app: AppHandle, rid: u32, base: String, key: String, mut
                 break;
             }
             merge_calls(&mut calls, &p.calls);
+            if !p.calls.is_empty() {
+                let (whole, next) = whole_calls(&calls, sent);
+                sent = next;
+                for (i, c) in whole {
+                    let _ = app.emit("llm://call", json!({ "id": rid, "index": i, "call": c }));
+                }
+            }
             text.push_str(&p.text);
             if !p.text.is_empty() || !p.think.is_empty() {
                 let _ = app.emit("llm://delta", json!({ "id": rid, "text": p.text, "think": p.think }));
@@ -669,6 +693,20 @@ mod tests {
         assert!(piece_of("data: [DONE]").unwrap().done);
         assert_eq!(piece_of(r#"{"error":{"message":"no such model"}}"#).unwrap().error.as_deref(), Some("no such model"));
         assert_eq!(piece_of(r#"data: {"error":{"message":"busy"}}"#).unwrap().error.as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn a_call_is_whole_once_the_next_begins() {
+        let c = |name: &str, args: &str| json!({ "id": "x", "type": "function", "function": { "name": name, "arguments": args } });
+        // one call still being written: none yet
+        assert_eq!(whole_calls(&[c("click", "{\"ref\":")], 0).0.len(), 0);
+        let two = [c("click", "{\"ref\":3}"), c("screen", "")];
+        let (w, next) = whole_calls(&two, 0);
+        assert_eq!((w.len(), w[0].0, next), (1, 0, 1));
+        // not again
+        assert_eq!(whole_calls(&two, next).0.len(), 0);
+        // broken arguments are left for the end
+        assert_eq!(whole_calls(&[c("click", "{\"ref"), c("a", "")], 0).0.len(), 0);
     }
 
     #[test]

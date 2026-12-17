@@ -628,7 +628,49 @@ fn hit_is(u: &Uia, e: &IUIAutomationElement) -> bool {
     }
 }
 
-pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: bool) -> Result<Value> {
+/// Where the mouse pointer is.
+pub fn cursor() -> (i32, i32) {
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+/// The program an instant command goes to: the window in front, or, when that is this app (the person typed or spoke
+/// here), the next one down that is not minimized.
+pub fn front_facts() -> Result<Value> {
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.0.is_null() && pid_of(fg) != std::process::id() {
+        return Ok(facts_of(fg));
+    }
+    crate::capture::open_windows()
+        .into_iter()
+        .map(|(w, h)| (w, HWND(h as *mut _)))
+        .find(|(w, h)| !w.minimized && pid_of(*h) != std::process::id())
+        .map(|(_, h)| facts_of(h))
+        .ok_or_else(|| "no other program's window is open".into())
+}
+
+/// Keys or text sent to a window, brought to the front first.
+pub fn press_in(id: i64, keys: &str, text: &str) -> Result<()> {
+    let h = hwnd(id);
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        return Err("that window is gone".into());
+    }
+    if unsafe { GetForegroundWindow() } != h {
+        bring_front(h);
+    }
+    if !keys.is_empty() {
+        send(&key_strokes(keys)?);
+    }
+    if !text.is_empty() {
+        send(&text_strokes(text));
+    }
+    Ok(())
+}
+
+/// `bg` (Skydive): the element's own action first (a button's Invoke, a box's value), with the window left where it
+/// is and the mouse untouched; the mouse and keys (and the window brought up) only when it has none.
+pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: bool, bg: bool) -> Result<Value> {
     let (action, text, keys) = (action.to_string(), text.to_string(), keys.to_string());
     let (act2, text2) = (action.clone(), text.clone());
     // the element is found and checked on the UI Automation thread; the mouse and keys are sent from here, so a
@@ -641,11 +683,16 @@ pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: 
             if e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
                 return Err("that is a password box: the Assistant never types there".into());
             }
+            let r = el_rect(&e);
+            if bg {
+                if let Some(how) = quiet_act(&e, &act2, &text2, replace) {
+                    return Ok((how, Some(r), win));
+                }
+            }
             // in front first, so the check of what the mouse would hit sees this window
             if !u.window.0.is_null() && GetForegroundWindow() != u.window {
                 bring_front(u.window);
             }
-            let r = el_rect(&e);
             match act2.as_str() {
                 "click" => {
                     if hit_is(u, &e) {
@@ -704,10 +751,12 @@ pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: 
     let (how, rect, win) = plan;
     let win = HWND(win as *mut _);
     let own = pid_of(win) == std::process::id();
-    if !win.0.is_null() && unsafe { GetForegroundWindow() } != win {
+    // done by the element itself in Skydive: the window stays where it is
+    let quiet = bg && how.starts_with("bg-");
+    if !quiet && !win.0.is_null() && unsafe { GetForegroundWindow() } != win {
         bring_front(win);
     }
-    if let Some(r) = rect.filter(|_| !own && matches!(how.as_str(), "mouse" | "invoked" | "toggled" | "selected" | "expanded")) {
+    if let Some(r) = rect.filter(|_| !own && matches!(how.as_str(), "mouse" | "invoked" | "toggled" | "selected" | "expanded" | "bg-invoked" | "bg-toggled" | "bg-selected" | "bg-expanded")) {
         if r.right > r.left {
             flash(r.left, r.top, r.right, r.bottom);
         }
@@ -721,7 +770,7 @@ pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: 
             let (x, y) = center(&r);
             mouse("click", x, y, None, 0)?;
         }
-        ("type", _) if how != "set" => {
+        ("type", _) if how != "set" && how != "bg-set" => {
             if how == "focus-replace" {
                 send(&key_strokes("Ctrl+A")?);
             }
@@ -731,6 +780,52 @@ pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: 
         _ => {}
     }
     Ok(json!({ "done": action, "how": how }))
+}
+
+/// Skydive: an element pressed or filled by its own action, as a screen reader does, with no mouse and no window
+/// brought up ("bg-…"); None when it has no such action (or it failed): then the usual way.
+fn quiet_act(e: &IUIAutomationElement, action: &str, text: &str, replace: bool) -> Option<String> {
+    unsafe {
+        match action {
+            "click" => {
+                if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                    if p.Invoke().is_ok() {
+                        return Some("bg-invoked".into());
+                    }
+                }
+                if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                    if p.Toggle().is_ok() {
+                        return Some("bg-toggled".into());
+                    }
+                }
+                if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                    if p.Select().is_ok() {
+                        return Some("bg-selected".into());
+                    }
+                }
+                if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
+                    if p.Expand().is_ok() {
+                        return Some("bg-expanded".into());
+                    }
+                }
+                if let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId) {
+                    if !bstr(p.CurrentDefaultAction()).trim().is_empty() && p.DoDefaultAction().is_ok() {
+                        return Some("bg-invoked".into());
+                    }
+                }
+                None
+            }
+            // only in place of what is there, and only without Enter: Enter has to reach the program as a key
+            "type" if replace && !text.contains('\n') => {
+                let v = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+                if v.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
+                    return None;
+                }
+                v.SetValue(&windows::core::BSTR::from(text)).ok().map(|_| "bg-set".into())
+            }
+            _ => None,
+        }
+    }
 }
 
 pub fn point_facts(x: i32, y: i32) -> Result<Value> {
