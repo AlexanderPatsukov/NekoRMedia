@@ -99,7 +99,6 @@ export interface Settings {
   dayAt: number;
   quiet: { on: boolean; from: string; to: string };
   keepInTray: boolean;
-  trayHintShown: boolean;
   /** tasks not done on their day move to today by themselves */
   carry: boolean;
   /** the key that opens the quick-add box from anywhere ("Ctrl+Alt+KeyN"); "": none */
@@ -323,7 +322,6 @@ const TEXTS: Record<string, I18nKey> = {
   "cal.n.rem1": "cal.n.rem1",
   "cal.n.rem2": "cal.n.rem2",
   "cal.n.rem5": "cal.n.rem5",
-  "cal.n.hint": "cal.n.hint",
   "cal.n.turns": "cal.n.turns",
   "cal.t.open": "cal.t.open",
   "cal.t.add": "cal.t.add",

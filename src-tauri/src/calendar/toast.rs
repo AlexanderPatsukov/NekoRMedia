@@ -88,10 +88,6 @@ pub fn focus_xml(title: &str, msg: &str, item: &str) -> String {
     )
 }
 
-fn plain_xml(msg: &str) -> String {
-    format!("<toast><visual><binding template=\"ToastGeneric\"><text>{}</text></binding></visual></toast>", esc(msg))
-}
-
 /// A short tag naming the record's repeat, so a snoozed reminder replaces its earlier notification.
 fn tag(item: &str, occ: &str) -> String {
     use std::hash::{Hash, Hasher};
@@ -114,12 +110,6 @@ pub fn morning(app: &AppHandle, texts: &HashMap<String, String>, msg: &str) {
 
 pub fn focus(app: &AppHandle, title: &str, msg: &str, item: &str) {
     show(app, focus_xml(title, msg, item), Some("focus".into()), msg);
-}
-
-/// The first time the window goes to the tray: where to turn that off.
-pub fn hint(app: &AppHandle, texts: &HashMap<String, String>) {
-    let msg = tx(texts, "cal.n.hint", "NekoRMedia stays in the tray to remind you. You can turn this off in the Calendar's settings.");
-    show(app, plain_xml(&msg), None, &msg);
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
