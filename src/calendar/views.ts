@@ -6,8 +6,24 @@ import { h, icon } from "../ui";
 import { dayStr, isDay, shownTitle, stamp, timeStr, toDate, type Item, type Occ } from "./api";
 
 export type View = "day" | "week" | "month" | "agenda";
-/** pixels an hour takes in the grid */
-export const HOUR = 44;
+/** pixels an hour takes in the grid: Ctrl and the wheel change it, and it is kept */
+const HOUR_KEY = "nv.cal.hour";
+// at the lowest a quarter is 14px: a line-high block covers at most a few pixels of the next one
+export const HOUR_MIN = 56;
+export const HOUR_MAX = 160;
+export let HOUR = Math.min(HOUR_MAX, Math.max(HOUR_MIN, Number(localStorage.getItem(HOUR_KEY)) || 80));
+export function setHour(px: number) {
+  HOUR = Math.round(Math.min(HOUR_MAX, Math.max(HOUR_MIN, px)));
+  localStorage.setItem(HOUR_KEY, String(HOUR));
+}
+/** a block is never lower than one line of text, however short its time (at the usual 80px an hour, a quarter is just that) */
+const BLOCK_MIN = 18;
+/** below this a block is one line: its title and when it starts */
+const BLOCK_LINE = 38;
+/** a block starting this far (px) into another steps in over it; closer, they stand side by side */
+const NEST_GAP = 28;
+/** how far (px) each step in goes */
+const NEST_STEP = 14;
 
 /** what is dragged: a record, and which of its repeats with its times */
 export interface Src {
@@ -288,15 +304,28 @@ interface Seg {
   it: Item;
   s: number;
   e: number;
+  /** steps in: it starts well inside a longer block and is drawn over it, its title clear of that block's */
+  nest: number;
   col: number;
   cols: number;
   /** the block ends here (not cut at midnight), so its edge can be dragged */
   ends: boolean;
 }
 
-/** Blocks that overlap stand side by side: each group of overlapping blocks shares the column's width. */
-function layout(segs: Seg[]) {
-  segs.sort((a, b) => a.s - b.s || b.e - a.e);
+/** A block starting well inside a longer one is drawn over it, a step in (a stand-up in a three-hour edit keeps the
+ *  edit's width); blocks starting about together stand side by side, sharing the width of their step. */
+function layout(all: Seg[]) {
+  const near = (NEST_GAP / HOUR) * 60;
+  all.sort((a, b) => a.s - b.s || b.e - a.e);
+  for (let i = 0; i < all.length; i++) {
+    const sg = all[i];
+    const under = all.slice(0, i).filter((a) => a.e > sg.s && sg.s - a.s >= near);
+    sg.nest = under.length ? Math.max(...under.map((a) => a.nest)) + 1 : 0;
+  }
+  for (const n of new Set(all.map((s) => s.nest))) columns(all.filter((s) => s.nest === n));
+}
+
+function columns(segs: Seg[]) {
   let group: Seg[] = [];
   let ends: number[] = [];
   let groupEnd = -1;
@@ -360,7 +389,7 @@ export function timeGrid(ctx: Ctx, days: Date[], occs: Occ[], now: Date): HTMLEl
       }
       const ss = Math.max(s.getTime(), d0);
       const ee = Math.min(e.getTime(), d1);
-      segs[i].push({ o, it, s: (ss - d0) / 60000, e: (ee - d0) / 60000, col: 0, cols: 1, ends: e.getTime() <= d1 });
+      segs[i].push({ o, it, s: (ss - d0) / 60000, e: (ee - d0) / 60000, nest: 0, col: 0, cols: 1, ends: e.getTime() <= d1 });
     });
   }
   segs.forEach((list, i) => {
@@ -373,7 +402,7 @@ export function timeGrid(ctx: Ctx, days: Date[], occs: Occ[], now: Date): HTMLEl
   const gutter = h("div", { class: "cal-gut", style: `height:${24 * HOUR}px` }, ...Array.from({ length: 24 }, (_, i) => h("span", { style: `top:${i * HOUR}px` }, i ? `${p2(i)}:00` : "")));
   return h(
     "div",
-    { class: `cal-tg${n === 1 ? " one" : ""}` },
+    { class: `cal-tg${n === 1 ? " one" : ""}`, style: `--hour:${HOUR}px` },
     h("div", { class: "cal-tg-top" }, head, h("div", { class: "cal-tg-row", style: `grid-template-columns:${cols}` }, h("div", { class: "cal-adl" }, t("cal.allDay")), ...strip)),
     h("div", { class: "cal-tg-row cal-tg-body", style: `grid-template-columns:${cols}` }, gutter, ...columns),
   );
@@ -381,17 +410,19 @@ export function timeGrid(ctx: Ctx, days: Date[], occs: Occ[], now: Date): HTMLEl
 
 function block(ctx: Ctx, sg: Seg, col: HTMLElement): HTMLElement {
   const { o, it } = sg;
-  const height = Math.max(16, ((sg.e - sg.s) / 60) * HOUR - 2);
+  const height = Math.max(BLOCK_MIN, ((sg.e - sg.s) / 60) * HOUR - 2);
+  const line = height < BLOCK_LINE;
   const el = h(
     "div",
     {
-      class: `cal-blk${ctx.isSel(it.id, o.occ) ? " on" : ""}${o.done ? " done" : ""}${height < 30 ? " short" : ""}${it.priority >= 2 ? " urgent" : it.priority === 1 ? " important" : ""}`,
-      style: `--c:${ctx.color(it)};top:${(sg.s / 60) * HOUR}px;height:${height}px;left:calc(${(sg.col / sg.cols) * 100}% + 1px);width:calc(${100 / sg.cols}% - 3px)`,
+      class: `cal-blk${ctx.isSel(it.id, o.occ) ? " on" : ""}${o.done ? " done" : ""}${line ? " short" : ""}${sg.nest ? " nested" : ""}${it.priority >= 2 ? " urgent" : it.priority === 1 ? " important" : ""}`,
+      style: `--c:${ctx.color(it)};z-index:${1 + sg.nest};top:${(sg.s / 60) * HOUR}px;height:${height}px;left:calc((100% - ${sg.nest * NEST_STEP}px) * ${sg.col / sg.cols} + ${sg.nest * NEST_STEP + 1}px);width:calc((100% - ${sg.nest * NEST_STEP}px) / ${sg.cols} - 3px)`,
       "data-key": `${it.id}|${o.occ}`,
       tabindex: -1,
     },
     h("div", { class: "cal-blk-t" }, it.kind === "task" ? tick(ctx, it, o) : "", h("b", {}, shownTitle(it, o.occ)), it.rrule || it.afterDone ? icon("repeat", 11) : ""),
-    h("small", {}, timeText(o)),
+    // one line: only when it starts (the length shows as the block's height)
+    h("small", { title: timeText(o) }, line ? timeStr(toDate(o.start)) : timeText(o)),
   );
   const src: Src = { id: it.id, occ: o.occ, start: o.start, end: o.end };
   // taken lower down, a block stays where it was under the pointer
