@@ -189,3 +189,4 @@ $env:NV_TEST_MEDIA = "D:\test-media"; cargo test --manifest-path src-tauri/Cargo
 | `src/capture.ts`, `src/capconfig.ts`, `src/capscene.ts`, `src/recstate.ts` | The Record tab (OBS-like docks and settings window); its sources and scenes turned into one capture run that every scene fits; drawing the HUD layers and moving them with the mouse; the recording shown on the timeline |
 | `src-tauri/src/capture.rs`, `src-tauri/src/capaudio.rs` | Screen/camera capture and the layer stack with HUD pictures, encoding to a file and RTMP streams in one ffmpeg run; the sound mixer (cpal) and its clock; stream keys (DPAPI) |
 | `src-tauri/nv-raw` | The camera raw decoder (rawler, LGPL-2.1) as a separate program; `src-tauri/src/raw.rs` runs it |
+| `src/calendar/`, `src-tauri/src/calendar/` | The Calendar app: events, tasks and birthdays with repeats (own RRULE subset), the reminder schedule, Windows toasts with Done and Snooze, the tray icon |

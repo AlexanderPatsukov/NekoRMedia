@@ -20,6 +20,7 @@ mod convert;
 mod browser;
 mod llm;
 mod assistant;
+mod calendar;
 mod voice_live;
 mod voicefx;
 mod files;
@@ -952,6 +953,8 @@ pub fn run() {
     if let Some(code) = micfx::elevated() {
         std::process::exit(code);
     }
+    // the Calendar's notifications come as "NekoRMedia": the process takes the installer shortcuts' id before any window
+    calendar::toast::process_id();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -965,6 +968,7 @@ pub fn run() {
                 page_clear(&w);
                 applog::watch_page(&w);
             }
+            calendar::init(app.handle());
             let _ = app;
             Ok(())
         })
@@ -1185,7 +1189,19 @@ pub fn run() {
             applog::log_write,
             applog::log_read,
             applog::log_info,
-            applog::log_clear
+            applog::log_clear,
+            calendar::calendar_state,
+            calendar::calendar_list,
+            calendar::calendar_add,
+            calendar::calendar_update,
+            calendar::calendar_done,
+            calendar::calendar_delete,
+            calendar::calendar_restore,
+            calendar::calendar_settings,
+            calendar::calendar_calendars,
+            calendar::calendar_texts,
+            calendar::calendar_missed_clear,
+            calendar::calendar_to_tray
         ])
         .build(tauri::generate_context!())
         .expect("error while running NekoVideo")
