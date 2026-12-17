@@ -6,8 +6,9 @@ import { getLang, t, type I18nKey } from "../i18n";
 import { comboLabel, comboOf } from "../capconfig";
 import { matchCalendar } from "../keymap";
 import { askName, dialog, field, h, icon, iconButton, showMenu, toast } from "../ui";
-import { cal, calName, clockLeft, dayStr, isDay, minText, remText, shownTitle, stamp, timeStr, toDate, type Attach, type Cal, type CalState, type Focus, type Item, type Occ, type OpenReq, type Settings, type Which } from "./api";
+import { cal, calName, clockLeft, dayStr, errText, isDay, minText, readOnly, remText, shownTitle, stamp, timeStr, toDate, type Attach, type Cal, type CalState, type Focus, type Item, type Occ, type OpenReq, type Settings, type Which } from "./api";
 import { attachIcon, attachMenu, fromPath, openAttach } from "./attach";
+import { dataSection, exportIcs, importIcs, subscribeDialog, subStatus } from "./data";
 import { quickBox } from "./quick";
 import { addDays, chip, dayStart, miniMonth, monthGrid, rangeTitle, timeGrid, viewDays, viewRange, HOUR, type Ctx, type Src, type Target, type View } from "./views";
 
@@ -91,7 +92,7 @@ async function reload() {
     const d0 = dayStart(now);
     todayOccs = await cal.list(stamp(d0), stamp(new Date(addDays(d0, 1).getTime() - 60000)));
   } catch (e) {
-    toast(String(e), "error");
+    toast(errText(e), "error");
     return;
   }
   drawAll();
@@ -170,7 +171,7 @@ async function drop(src: Src, tg: Target, copy: boolean) {
     const r = await cal.update(it.id, patch, which, src.occ || undefined);
     sel = { id: r.id, occ: r.rrule ? (patch.start ?? undefined) : undefined };
   } catch (x) {
-    toast(String(x), "error");
+    toast(errText(x), "error");
   }
 }
 
@@ -187,7 +188,7 @@ async function resize(src: Src, end: string) {
     const r = await cal.update(it.id, { start: src.start, end }, which, src.occ || undefined);
     sel = { id: r.id, occ: r.rrule ? src.start : undefined };
   } catch (x) {
-    toast(String(x), "error");
+    toast(errText(x), "error");
     drawCenter();
   }
 }
@@ -198,11 +199,11 @@ async function newEvent(start: string, end: string, title: string) {
     sel = { id: r.id };
     if (!title) setTimeout(() => (card.querySelector(".cal-ttl") as HTMLInputElement | null)?.focus(), 80);
   } catch (x) {
-    toast(String(x), "error");
+    toast(errText(x), "error");
   }
 }
 
-const doTick = (it: Item, o: Occ, done: boolean) => void cal.done(it.id, done, it.rrule ? o.occ : undefined).catch((x) => toast(String(x), "error"));
+const doTick = (it: Item, o: Occ, done: boolean) => void cal.done(it.id, done, it.rrule ? o.occ : undefined).catch((x) => toast(errText(x), "error"));
 
 const ctx: Ctx = {
   item,
@@ -243,7 +244,7 @@ async function undo(redo: boolean) {
   try {
     if (!(await cal.undo(redo))) toast(t(redo ? "cal.nothingRedo" : "cal.nothingUndo"));
   } catch (x) {
-    toast(String(x), "error");
+    toast(errText(x), "error");
   }
 }
 
@@ -260,13 +261,14 @@ function drawSide() {
   const cals = h(
     "div",
     { class: "cal-cals" },
-    h("h3", {}, t("cal.calendars"), iconButton("plus", t("cal.c.add"), () => void addCalendar(), "ibtn-sm")),
+    h("h3", {}, t("cal.calendars"), addCalBtn()),
     ...s.calendars.map((c) => {
       const color = h("input", { type: "color", class: "cal-color", value: c.color, title: t("cal.c.color") }) as HTMLInputElement;
       color.addEventListener("change", () => void saveCals(s.calendars.map((x) => (x.id === c.id ? { ...x, color: color.value } : x))));
+      const sub = !!c.url;
       return h(
         "div",
-        { class: "cal-cal" },
+        { class: `cal-cal${sub ? " sub" : ""}${c.error ? " failed" : ""}`, title: sub ? `${c.url}\n${subStatus(c)}` : "" },
         h("input", {
           type: "checkbox",
           checked: !c.hidden,
@@ -274,8 +276,10 @@ function drawSide() {
           onchange: (e: Event) => void saveCals(s.calendars.map((x) => (x.id === c.id ? { ...x, hidden: !(e.target as HTMLInputElement).checked } : x))),
         }),
         color,
-        h("span", { class: "cal-cal-n", title: t("cal.c.rename"), ondblclick: () => void renameCalendar(c) }, calName(c.id, c.name)),
-        iconButton("pencil", t("cal.c.rename"), () => void renameCalendar(c), "ibtn-sm cal-hov"),
+        h("span", { class: "cal-cal-n", title: sub ? "" : t("cal.c.rename"), ondblclick: () => void renameCalendar(c) }, calName(c.id, c.name)),
+        sub ? icon(c.error ? "warn" : "link", 12) : "",
+        sub ? iconButton("refresh", t("cal.sub.refresh"), () => void cal.subRefresh(c.id).then(() => toast(t("cal.sub.refreshing"))).catch((e) => toast(errText(e), "error")), "ibtn-sm cal-hov") : "",
+        iconButton("pencil", sub ? t("cal.sub.edit") : t("cal.c.rename"), () => void renameCalendar(c), "ibtn-sm cal-hov"),
         s.calendars.length > 1 ? iconButton("trash", t("cal.c.delete"), () => void deleteCalendar(c), "ibtn-sm cal-hov") : "",
       );
     }),
@@ -350,21 +354,40 @@ async function saveCals(list: Cal[]) {
   try {
     await cal.calendars(list);
   } catch (e) {
-    toast(String(e), "error");
+    toast(errText(e), "error");
   }
+}
+
+/** a colour no calendar has yet */
+function freeColor(cals: Cal[]): string {
+  const used = new Set(cals.map((c) => c.color));
+  return COLORS.find((c) => !used.has(c)) ?? COLORS[cals.length % COLORS.length];
+}
+
+/** "+": a calendar of one's own, or a subscription by address */
+function addCalBtn(): HTMLElement {
+  const b = iconButton("plus", t("cal.c.addMenu"), () => {
+    if (!st) return;
+    const s = st;
+    const r = b.getBoundingClientRect();
+    showMenu(r.left, r.bottom + 2, [
+      { label: t("cal.c.addOwn"), run: () => void addCalendar() },
+      { label: t("cal.sub.add"), run: () => subscribeDialog(s, freeColor(s.calendars)) },
+    ]);
+  }, "ibtn-sm");
+  return b;
 }
 
 async function addCalendar() {
   if (!st) return;
   const name = await askName(t("cal.c.add"), "", t("cal.c.addOk"), t("cal.cancel"));
   if (!name) return;
-  const used = new Set(st.calendars.map((c) => c.color));
-  const color = COLORS.find((c) => !used.has(c)) ?? COLORS[st.calendars.length % COLORS.length];
-  await saveCals([...st.calendars, { id: `c${Date.now().toString(36)}`, name, color, hidden: false }]);
+  await saveCals([...st.calendars, { id: `c${Date.now().toString(36)}`, name, color: freeColor(st.calendars), hidden: false, url: null, every: 6, fetched: null, error: null }]);
 }
 
 async function renameCalendar(c: Cal) {
   if (!st) return;
+  if (c.url) return subscribeDialog(st, c.color, c);
   const name = await askName(t("cal.c.rename"), calName(c.id, c.name), t("cal.c.renameOk"), t("cal.cancel"));
   if (!name) return;
   await saveCals(st.calendars.map((x) => (x.id === c.id ? { ...x, name } : x)));
@@ -374,7 +397,7 @@ function deleteCalendar(c: Cal) {
   if (!st) return;
   const s = st;
   const n = s.items.filter((i) => i.calendar === c.id).length;
-  const d = dialog(t("cal.c.delete"), h("p", {}, t("cal.c.deleteQ", { name: calName(c.id, c.name), n })), [
+  const d = dialog(t("cal.c.delete"), h("p", {}, t(c.url ? "cal.sub.deleteQ" : "cal.c.deleteQ", { name: calName(c.id, c.name), n })), [
     h("button", { class: "btn", onclick: () => d.close() }, t("cal.cancel")),
     h("button", { class: "btn primary", onclick: () => (d.close(), void saveCals(s.calendars.filter((x) => x.id !== c.id))) }, t("cal.c.deleteOk")),
   ]);
@@ -493,7 +516,7 @@ async function openBin() {
   try {
     items = await cal.bin();
   } catch (e) {
-    return toast(String(e), "error");
+    return toast(errText(e), "error");
   }
   const list = h("div", { class: "cal-bin" });
   const fill = () =>
@@ -506,8 +529,8 @@ async function openBin() {
               h("span", { class: "cal-dot", style: `background:${calOf(it)?.color ?? "var(--blue)"}` }),
               h("span", { class: "cal-title" }, it.title || t("cal.untitled")),
               h("small", {}, it.deleted ? toDate(it.deleted).toLocaleString(locale(), { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : ""),
-              h("button", { class: "btn", onclick: () => void cal.restore(it.id).then(() => ((items = items.filter((x) => x.id !== it.id)), fill()), (e) => toast(String(e), "error")) }, t("cal.restore")),
-              iconButton("trash", t("cal.purgeOne"), () => void cal.purge([it.id]).then(() => ((items = items.filter((x) => x.id !== it.id)), fill()), (e) => toast(String(e), "error")), "ibtn-sm"),
+              h("button", { class: "btn", onclick: () => void cal.restore(it.id).then(() => ((items = items.filter((x) => x.id !== it.id)), fill()), (e) => toast(errText(e), "error")) }, t("cal.restore")),
+              iconButton("trash", t("cal.purgeOne"), () => void cal.purge([it.id]).then(() => ((items = items.filter((x) => x.id !== it.id)), fill()), (e) => toast(errText(e), "error")), "ibtn-sm"),
             ),
           )
         : [h("p", { class: "cal-hint" }, t("cal.binEmpty"))]),
@@ -518,7 +541,7 @@ async function openBin() {
     if (!items.length) return;
     const q = dialog(t("cal.binClear"), h("p", {}, t("cal.binClearQ", { n: items.length })), [
       h("button", { class: "btn", onclick: () => q.close() }, t("cal.cancel")),
-      h("button", { class: "btn primary", onclick: () => (q.close(), void cal.purge().then(() => ((items = []), fill()), (e) => toast(String(e), "error"))) }, t("cal.binClearOk")),
+      h("button", { class: "btn primary", onclick: () => (q.close(), void cal.purge().then(() => ((items = []), fill()), (e) => toast(errText(e), "error"))) }, t("cal.binClearOk")),
     ]);
   };
   const d = dialog(t("cal.bin"), h("div", {}, h("p", { class: "as-note" }, t("cal.binNote")), list), [empty, h("button", { class: "btn primary", onclick: () => d.close() }, t("cal.close"))]);
@@ -563,7 +586,7 @@ export function calendarKey(e: KeyboardEvent): boolean {
     case "calDone":
       if (it?.kind === "task") {
         const done = it.rrule && sel?.occ ? it.doneOcc.includes(sel.occ) : it.done;
-        void cal.done(it.id, !done, it.rrule ? sel?.occ : undefined).catch((x) => toast(String(x), "error"));
+        void cal.done(it.id, !done, it.rrule ? sel?.occ : undefined).catch((x) => toast(errText(x), "error"));
       }
       break;
     case "calDelete":
@@ -644,7 +667,7 @@ async function change(patch: Partial<Item>, times = false) {
     else if (it.rrule && !r.rrule) sel = { id: r.id };
     else if (!it.rrule && r.rrule && r.start) sel = { id: r.id, occ: r.start };
   } catch (e) {
-    toast(String(e), "error");
+    toast(errText(e), "error");
   }
   // the card shows the change at once (a new tag, a new point of the list), keeping the place being typed in
   forceCard = true;
@@ -665,7 +688,7 @@ async function removeSel() {
     sel = null;
     if (!which || which === "all") toast(t("cal.deleted", { title: it.title || t("cal.untitled") }), "info", { label: t("cal.restore"), run: () => void cal.restore(it.id) });
   } catch (e) {
-    toast(String(e), "error");
+    toast(errText(e), "error");
   }
 }
 
@@ -711,6 +734,9 @@ function fillCard() {
   const s = st.settings;
   const { start, end } = shownTimes(it);
   const whole = !!start && isDay(start);
+  // a subscription's record: read-only, but reminders of one's own can be set
+  const ro = readOnly(it, st.calendars);
+  const state = st;
 
   const title = h("input", { class: "inp cal-ttl", value: it.title, placeholder: t("cal.titlePh"), spellcheck: true }) as HTMLInputElement;
   title.addEventListener("change", () => void change({ title: title.value.trim() }));
@@ -789,7 +815,7 @@ function fillCard() {
 
   const prio = h("select", { class: "sel", onchange: () => void change({ priority: Number(prio.value) }) }, ...[0, 1, 2].map((n) => h("option", { value: String(n) }, t(`cal.prio.${n}` as I18nKey)))) as HTMLSelectElement;
   prio.value = String(it.priority);
-  const calSel = h("select", { class: "sel", onchange: () => void change({ calendar: calSel.value }) }, ...st.calendars.map((c) => h("option", { value: c.id }, calName(c.id, c.name)))) as HTMLSelectElement;
+  const calSel = h("select", { class: "sel", onchange: () => void change({ calendar: calSel.value }) }, ...st.calendars.filter((c) => !c.url || c.id === it.calendar).map((c) => h("option", { value: c.id }, calName(c.id, c.name)))) as HTMLSelectElement;
   calSel.value = it.calendar;
   const wake = h("label", { class: "cal-check" }, h("input", { type: "checkbox", checked: it.wake, onchange: (e: Event) => void change({ wake: (e.target as HTMLInputElement).checked }) }), t("cal.wake"));
   const note = h("textarea", { class: "inp cal-note", placeholder: t("cal.notePh"), spellcheck: true }, it.note) as HTMLTextAreaElement;
@@ -802,7 +828,7 @@ function fillCard() {
       ? h(
           "label",
           { class: "cal-check" },
-          h("input", { type: "checkbox", checked: it.rrule && sel?.occ ? it.doneOcc.includes(sel.occ) : it.done, onchange: (e: Event) => void cal.done(it.id, (e.target as HTMLInputElement).checked, it.rrule ? sel?.occ : undefined).catch((x) => toast(String(x), "error")) }),
+          h("input", { type: "checkbox", checked: it.rrule && sel?.occ ? it.doneOcc.includes(sel.occ) : it.done, onchange: (e: Event) => void cal.done(it.id, (e.target as HTMLInputElement).checked, it.rrule ? sel?.occ : undefined).catch((x) => toast(errText(x), "error")) }),
           t("cal.markDone"),
         )
       : "";
@@ -880,12 +906,12 @@ function fillCard() {
     : mine
       ? h(
           "button",
-          { class: `btn cal-fbtn on${mine.rest ? " rest" : ""}`, title: t("cal.f.stop"), onclick: () => void cal.focus(null).catch((x) => toast(String(x), "error")) },
+          { class: `btn cal-fbtn on${mine.rest ? " rest" : ""}`, title: t("cal.f.stop"), onclick: () => void cal.focus(null).catch((x) => toast(errText(x), "error")) },
           icon("square", 12),
           h("span", { class: "cal-fclock", "data-ends": String(mine.ends) }, clockLeft(mine.ends)),
           h("small", {}, t(mine.rest ? "cal.f.resting" : "cal.f.working")),
         )
-      : h("button", { class: "btn cal-fbtn", title: t("cal.f.startNote", { n: s.focusWork }), onclick: () => void cal.focus(it.id).catch((x) => toast(String(x), "error")) }, icon("play", 12), t("cal.f.start"));
+      : h("button", { class: "btn cal-fbtn", title: t("cal.f.startNote", { n: s.focusWork }), onclick: () => void cal.focus(it.id).catch((x) => toast(errText(x), "error")) }, icon("play", 12), t("cal.f.start"));
   // time spent on it (the focus timer adds to it), against the estimate
   const spent = it.kind === "task" && it.spent > 0 ? h("p", { class: "as-note cal-spent" }, it.estimate ? t("cal.spentOf", { a: minText(it.spent), b: minText(it.estimate) }) : t("cal.spent", { a: minText(it.spent) })) : "";
   const nag = h(
@@ -921,7 +947,15 @@ function fillCard() {
     h(
       "div",
       { class: "cal-card-in" },
-      h("div", { class: "cal-card-h" }, title, focusBtn, iconButton("trash", t("cal.delete"), () => void removeSel())),
+      h(
+        "div",
+        { class: "cal-card-h" },
+        title,
+        ro ? "" : focusBtn,
+        iconButton("upload", t("cal.ics.exportOne"), () => void exportIcs(state, { ids: [it.parent ?? it.id], name: it.title || t("cal.untitled") }), "cal-keep"),
+        ro ? "" : iconButton("trash", t("cal.delete"), () => void removeSel()),
+      ),
+      ro ? h("p", { class: "cal-ro" }, icon("link", 13), h("span", {}, t("cal.sub.readOnly"))) : "",
       turns,
       done,
       carriedEl,
@@ -941,6 +975,9 @@ function fillCard() {
       field(t("cal.at.title"), atts),
     ),
   );
+  if (ro)
+    for (const el of card.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>("input, select, textarea, button"))
+      if (!rems.contains(el) && !el.classList.contains("cal-att-open") && !el.classList.contains("cal-keep")) el.disabled = true;
 }
 
 /** the coming date of a yearly day ("2027-03-14" for a "1997-03-14" birthday seen in December 2026) */
@@ -956,18 +993,21 @@ function addAttach(it: Item, a: Attach) {
   if (fresh.attachments.some((x) => x.kind === a.kind && x.target === a.target)) return;
   const patch = { attachments: [...fresh.attachments, a] };
   forceCard = true;
-  void cal.update(it.id, patch).catch((x) => toast(String(x), "error"));
+  void cal.update(it.id, patch).catch((x) => toast(errText(x), "error"));
 }
 
 /** Files dropped on the Calendar: on a record's card they are attached to it. */
 export function calendarDrop(paths: string[], x: number, y: number) {
+  // an .ics file dropped anywhere is read in
+  const ics = paths.find((p) => /\.(ics|ical|icalendar)$/i.test(p));
+  if (ics && st) return void importIcs(st, ics);
   const it = sel && item(sel.id);
   const r = card?.getBoundingClientRect();
   if (!it || !r || x < r.left || x > r.right || y < r.top || y > r.bottom) return void toast(t("cal.at.dropHere"));
   const fresh = [...it.attachments];
   for (const p of paths) if (!fresh.some((a) => a.target === p)) fresh.push(fromPath(p));
   forceCard = true;
-  void cal.update(it.id, { attachments: fresh }).catch((e) => toast(String(e), "error"));
+  void cal.update(it.id, { attachments: fresh }).catch((e) => toast(errText(e), "error"));
 }
 
 // ------------------------------------------------------------ new records
@@ -988,7 +1028,7 @@ async function create(kind: "event" | "task", titleText = "") {
     forceCard = true;
     await reload();
   } catch (e) {
-    toast(String(e), "error");
+    toast(errText(e), "error");
   }
 }
 
@@ -1025,7 +1065,7 @@ function findTime() {
     try {
       gaps = await cal.free(minutes, stamp(a), stamp(b));
     } catch (e) {
-      return void toast(String(e), "error");
+      return void toast(errText(e), "error");
     }
     if (!gaps.length) return void list.replaceChildren(h("p", { class: "as-note" }, t("cal.find.none")));
     list.replaceChildren(
@@ -1051,7 +1091,7 @@ function findTime() {
       if (!name.value.trim()) focusAfter = ".cal-ttl";
       go(view, toDate(start));
     } catch (e) {
-      toast(String(e), "error");
+      toast(errText(e), "error");
     }
   };
   len.addEventListener("change", () => void draw());
@@ -1073,7 +1113,7 @@ function findTime() {
 function openSettings() {
   if (!st) return;
   const s = st.settings;
-  const set = (p: Partial<Settings>) => void cal.settings(p).catch((e) => toast(String(e), "error"));
+  const set = (p: Partial<Settings>) => void cal.settings(p).catch((e) => toast(errText(e), "error"));
   const remind = h(
     "select",
     { class: "sel", onchange: () => set({ remind: remind.value === "" ? [] : [Number(remind.value)] }) },
@@ -1142,7 +1182,7 @@ function openSettings() {
   const sumSpeak = h("input", { type: "checkbox", checked: sum.speak, onchange: () => ((sum.speak = sumSpeak.checked), set({ summary: { ...sum } })) }) as HTMLInputElement;
   const fWork = num(s.focusWork, 1, 240, (n) => set({ focusWork: n }));
   const fRest = num(s.focusRest, 1, 120, (n) => set({ focusRest: n }));
-  const widget = h("input", { type: "checkbox", checked: s.widget.on, onchange: () => void cal.widget(widget.checked).catch((e) => toast(String(e), "error")) }) as HTMLInputElement;
+  const widget = h("input", { type: "checkbox", checked: s.widget.on, onchange: () => void cal.widget(widget.checked).catch((e) => toast(errText(e), "error")) }) as HTMLInputElement;
   const body = h(
     "div",
     { class: "as-set cal-set" },
@@ -1189,6 +1229,7 @@ function openSettings() {
     ),
     h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.widget")), h("label", { class: "cal-check" }, widget, t("cal.set.widgetOn")), h("p", { class: "as-note" }, t("cal.set.widgetNote"))),
     h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.tray")), h("label", { class: "cal-check" }, tray, t("cal.set.keepInTray")), h("p", { class: "as-note" }, t("cal.set.trayNote"))),
+    dataSection(st),
   );
   const d = dialog(t("cal.settings"), body, [h("button", { class: "btn primary", onclick: () => d.close() }, t("cal.close"))]);
 }
@@ -1208,7 +1249,7 @@ export function buildCalendar(): HTMLElement {
       forceCard = true;
       void reload();
     },
-    ask: (text) => void cal.quickAsk(text).catch((e) => toast(String(e), "error")),
+    ask: (text) => void cal.quickAsk(text).catch((e) => toast(errText(e), "error")),
     escape: () => addBox.blur(),
     error: (m) => toast(m, "error"),
     placeholder: t("cal.addPh"),
@@ -1261,7 +1302,7 @@ export function buildCalendar(): HTMLElement {
         viewBtns,
         searchBox,
         h("button", { class: "btn", title: t("cal.find.note"), onclick: () => findTime() }, icon("clock", 13), t("cal.find")),
-        (widgetBtn = iconButton("widget", t("cal.w.toggle"), () => void cal.widget(!st?.settings.widget.on).catch((e) => toast(String(e), "error")))),
+        (widgetBtn = iconButton("widget", t("cal.w.toggle"), () => void cal.widget(!st?.settings.widget.on).catch((e) => toast(errText(e), "error")))),
         iconButton("undo", t("cal.undo"), () => void undo(false)),
         iconButton("settings", t("cal.settings"), openSettings),
       ),

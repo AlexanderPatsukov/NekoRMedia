@@ -4,6 +4,7 @@
 //! with `calendar-changed`. Times are stored as wall-clock times ("2026-12-17T19:00"), a date alone for a whole day.
 
 pub mod focus;
+pub mod ics;
 pub mod parse;
 pub mod quick;
 pub mod recur;
@@ -84,6 +85,8 @@ pub struct Item {
     pub nag: bool,
     /// files, folders, links, Browser tabs, office documents and editing projects it opens
     pub attachments: Vec<Attach>,
+    /// the UID it came with from an .ics file or a subscription (one made here is "{id}@nekormedia")
+    pub uid: Option<String>,
 }
 
 /// Something a record opens with a click.
@@ -104,11 +107,27 @@ pub struct Cal {
     pub name: String,
     pub color: String,
     pub hidden: bool,
+    /// a subscription: the .ics address it is read from (its records cannot be changed here, only reminded of)
+    pub url: Option<String>,
+    /// hours between two reads of a subscription (1 to 24)
+    pub every: u32,
+    /// when a subscription was last read well
+    pub fetched: Option<String>,
+    /// why the last read failed
+    pub error: Option<String>,
 }
 impl Default for Cal {
     fn default() -> Self {
-        Cal { id: "personal".into(), name: String::new(), color: "#4ea1ff".into(), hidden: false }
+        Cal { id: "personal".into(), name: String::new(), color: "#4ea1ff".into(), hidden: false, url: None, every: 6, fetched: None, error: None }
     }
+}
+
+/// Whether a calendar is a subscription (its records are read-only).
+pub fn is_sub(data: &Data, cal: &str) -> bool {
+    data.calendars.iter().any(|c| c.id == cal && c.url.is_some())
+}
+fn read_only(data: &Data, id: &str) -> bool {
+    data.items.iter().find(|x| x.id == id).is_some_and(|x| is_sub(data, &x.calendar))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -452,6 +471,15 @@ fn shift(s: &Option<String>, by: Duration) -> Option<String> {
 /// A change to a record; for a repeat, `which` says "this" one, "following" (it and the ones after) or "all".
 pub fn update(data: &mut Data, id: &str, patch: &Value, which: Option<&str>, occ: Option<&str>, now: NaiveDateTime) -> Result<Item> {
     let i = data.items.iter().position(|x| x.id == id).ok_or("no such record")?;
+    // a subscription's record: only its reminders, for the whole series
+    let (which, occ) = if read_only(data, id) {
+        if patch.as_object().is_none_or(|o| o.keys().any(|k| k != "reminders")) {
+            return Err("read-only".into());
+        }
+        (Some("all"), None)
+    } else {
+        (which, occ)
+    };
     let old = data.items[i].clone();
     let stamp = fmt(now);
     let repeats = old.rrule.is_some();
@@ -560,6 +588,9 @@ fn with_moved_start(it: &Item, patch: &Value, occ: Option<&str>) -> Result<Item>
 
 /// A tick on a record (for a series: on one repeat; "after it was done": its next date counts from today).
 pub fn set_done(data: &mut Data, id: &str, done: bool, occ: Option<&str>, now: NaiveDateTime) -> Result<Item> {
+    if read_only(data, id) {
+        return Err("read-only".into());
+    }
     let it = data.items.iter_mut().find(|x| x.id == id).ok_or("no such record")?;
     let stamp = fmt(now);
     if let (Some(n), true) = (it.after_done, done) {
@@ -603,6 +634,9 @@ impl Item {
 
 /// Into the bin (`all`), or one repeat left out (`this`), or the series ended before it (`following`).
 pub fn delete(data: &mut Data, id: &str, which: Option<&str>, occ: Option<&str>, now: NaiveDateTime) -> Result<()> {
+    if read_only(data, id) {
+        return Err("read-only".into());
+    }
     let i = data.items.iter().position(|x| x.id == id).ok_or("no such record")?;
     let stamp = fmt(now);
     let it = &mut data.items[i];
@@ -643,8 +677,9 @@ pub fn carry(data: &mut Data, now: NaiveDateTime) -> bool {
     let day = today.format("%Y-%m-%d").to_string();
     let stamp = fmt(now);
     let mut moved = false;
+    let subs: Vec<String> = data.calendars.iter().filter(|c| c.url.is_some()).map(|c| c.id.clone()).collect();
     for it in data.items.iter_mut() {
-        if !it.is_task() || it.done || it.deleted.is_some() || it.rrule.is_some() || it.after_done.is_some() {
+        if subs.contains(&it.calendar) || !it.is_task() || it.done || it.deleted.is_some() || it.rrule.is_some() || it.after_done.is_some() {
             continue;
         }
         let Some(start) = it.start.as_deref().and_then(parse_time) else { continue };
@@ -825,7 +860,12 @@ pub fn calendar_parse(text: String) -> Result<parse::Parsed> {
 
 #[tauri::command]
 pub fn calendar_add(app: AppHandle, item: Item) -> Result<Item> {
-    let it = undoable(|d| Ok(add(d, item, local_now())))?;
+    let it = undoable(|d| {
+        if is_sub(d, &item.calendar) {
+            return Err("read-only".into());
+        }
+        Ok(add(d, item, local_now()))
+    })?;
     changed(&app);
     Ok(it)
 }
@@ -937,8 +977,21 @@ pub fn calendar_calendars(app: AppHandle, calendars: Vec<Cal>) -> Result<()> {
             return Err("at least one calendar".into());
         }
         let stamp = fmt(local_now());
+        // a subscription taken away takes its records with it for good: they are only a copy of the address's
+        let gone: Vec<String> = d.calendars.iter().filter(|c| c.url.is_some() && !calendars.iter().any(|n| n.id == c.id)).map(|c| c.id.clone()).collect();
+        d.items.retain(|i| !gone.contains(&i.calendar));
         for it in d.items.iter_mut().filter(|i| i.deleted.is_none() && !calendars.iter().any(|c| c.id == i.calendar)) {
             it.deleted = Some(stamp.clone());
+        }
+        // what a read of a subscription found stays as the reads left it, whatever the page had
+        let mut calendars = calendars;
+        for c in calendars.iter_mut() {
+            if let Some(old) = d.calendars.iter().find(|o| o.id == c.id && o.url.is_some()) {
+                c.url = old.url.clone();
+                c.fetched = old.fetched.clone();
+                c.error = old.error.clone();
+                c.every = c.every.clamp(1, 24);
+            }
         }
         d.calendars = calendars;
         Ok(())
@@ -1021,6 +1074,7 @@ pub fn init(app: &AppHandle) {
     toast::init(app, &dir);
     tray::init(app);
     sched::start(app.clone());
+    ics::start(app.clone());
     let key = with(|d| Ok(d.settings.quick_key.clone())).unwrap_or_default();
     if let Err(e) = quick::bind(app, &key) {
         crate::elog!("calendar: the quick-add key {key} cannot be had: {e}");

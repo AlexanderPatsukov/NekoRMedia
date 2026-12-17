@@ -969,6 +969,12 @@ pub fn run() {
                 applog::watch_page(&w);
             }
             calendar::init(app.handle());
+            // the window starts hidden: started with Windows (--tray) it stays in the tray
+            if !calendar::tray::started_to_tray() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                }
+            }
             let _ = app;
             Ok(())
         })
@@ -1214,7 +1220,14 @@ pub fn run() {
             calendar::focus::calendar_focus_state,
             calendar::widget::calendar_widget,
             calendar::widget::calendar_widget_place,
-            calendar::widget::calendar_show
+            calendar::widget::calendar_show,
+            calendar::ics::calendar_export,
+            calendar::ics::calendar_import,
+            calendar::ics::calendar_subscribe,
+            calendar::ics::calendar_sub_refresh,
+            calendar::store::calendar_backups,
+            calendar::store::calendar_backup_restore,
+            calendar::tray::calendar_autostart
         ])
         .build(tauri::generate_context!())
         .expect("error while running NekoVideo")
