@@ -12,6 +12,8 @@ import { buildConvert, convertActive, convertConfirmClose, convertDrop, convertP
 import { buildVoice, showVoice, voiceActive } from "./voice/panel";
 import { assistantActive, buildAssistant, showAssistant } from "./assistant/panel";
 import { startAssistantWidget } from "./assistant/widget";
+import { cal, startCalendar } from "./calendar/api";
+import { buildCalendar, calendarActive, calendarOpen, showCalendar } from "./calendar/panel";
 import { voiceHasHotkey } from "./voice/live";
 import { buildDocs, docsActive, docsConfirmClose, docsDirty, docsDrop, showDocs } from "./office/docs";
 import { buildSheets, sheetsActive, sheetsConfirmClose, sheetsDirty, sheetsDrop, showSheets } from "./office/sheets";
@@ -143,9 +145,9 @@ const sizes = (() => {
   }
 })();
 // workspaces: panel-size presets, like Premiere's Editing / Effects / Audio
-type WsId = "home" | "edit" | "effects" | "audio" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab" | "convert" | "voice" | "docs" | "sheets" | "slides" | "browser" | "assistant";
+type WsId = "home" | "edit" | "effects" | "audio" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab" | "convert" | "voice" | "docs" | "sheets" | "slides" | "browser" | "assistant" | "calendar";
 /** tabs that take the whole window in place of the editing panels */
-const fullTab = (id: WsId) => id === "home" || id === "paint" || id === "model3d" || id === "motion" || id === "capture" || id === "vtuber" || id === "music" || id === "grab" || id === "convert" || id === "voice" || id === "docs" || id === "sheets" || id === "slides" || id === "browser" || id === "assistant";
+const fullTab = (id: WsId) => id === "home" || id === "paint" || id === "model3d" || id === "motion" || id === "capture" || id === "vtuber" || id === "music" || id === "grab" || id === "convert" || id === "voice" || id === "docs" || id === "sheets" || id === "slides" || id === "browser" || id === "assistant" || id === "calendar";
 const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: number }> = {
   // the programs, opened from here (each gets its tabs at the top)
   home: { key: "ws.home", bin: 290, fx: 460, row: 0.56 },
@@ -178,11 +180,13 @@ const WORKSPACES: Record<WsId, { key: I18nKey; bin: number; fx: number; row: num
   browser: { key: "ws.browser", bin: 290, fx: 460, row: 0.56 },
   // one AI with tools for the whole app and the browser (assistant/)
   assistant: { key: "ws.assistant", bin: 290, fx: 460, row: 0.56 },
+  // events, tasks and reminders as Windows notifications (calendar/)
+  calendar: { key: "ws.calendar", bin: 290, fx: 460, row: 0.56 },
 };
 // ------------------------------------------------------------ programs
 // The home screen lists the programs; an opened one gets its tabs at the top and is remembered. A program is built
 // the first time it is shown (or another one needs it), so the ones not used never load.
-type AppId = "video" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab" | "convert" | "voice" | "docs" | "sheets" | "slides" | "browser" | "assistant";
+type AppId = "video" | "paint" | "model3d" | "motion" | "capture" | "vtuber" | "music" | "grab" | "convert" | "voice" | "docs" | "sheets" | "slides" | "browser" | "assistant" | "calendar";
 const APPS: { id: AppId; key: I18nKey; desc: I18nKey; icon: IconName; tint: string; ws: WsId[] }[] = [
   { id: "video", key: "ws.edit", desc: "app.video.d", icon: "clapper", tint: "#4d8df7", ws: ["edit", "effects", "audio"] },
   { id: "paint", key: "ws.paint", desc: "app.paint.d", icon: "paint", tint: "#e5534b", ws: ["paint"] },
@@ -199,10 +203,11 @@ const APPS: { id: AppId; key: I18nKey; desc: I18nKey; icon: IconName; tint: stri
   { id: "slides", key: "ws.slides", desc: "app.slides.d", icon: "presentation", tint: "#f08c00", ws: ["slides"] },
   { id: "browser", key: "ws.browser", desc: "app.browser.d", icon: "globe", tint: "#4ea1ff", ws: ["browser"] },
   { id: "assistant", key: "ws.assistant", desc: "app.assistant.d", icon: "sparkles", tint: "#b07cff", ws: ["assistant"] },
+  { id: "calendar", key: "ws.calendar", desc: "app.calendar.d", icon: "calendar", tint: "#f2a93b", ws: ["calendar"] },
 ];
 const appOf = (id: WsId): AppId | null => (id === "home" ? null : fullTab(id) ? (id as AppId) : "video");
-const BUILD: Partial<Record<AppId, () => HTMLElement>> = { paint: buildPaint, model3d: build3D, motion: buildMotion, capture: buildCapture, vtuber: buildVtuber, music: buildMusic, grab: buildGrab, convert: buildConvert, voice: buildVoice, docs: buildDocs, sheets: buildSheets, slides: buildSlides, browser: buildBrowser, assistant: buildAssistant };
-const SHOW: Partial<Record<AppId, (v: boolean) => void>> = { paint: showPaint, model3d: show3D, motion: showMotion, capture: showCapture, vtuber: showVtuber, music: showMusic, grab: showGrab, convert: showConvert, voice: showVoice, docs: showDocs, sheets: showSheets, slides: showSlides, browser: showBrowser, assistant: showAssistant };
+const BUILD: Partial<Record<AppId, () => HTMLElement>> = { paint: buildPaint, model3d: build3D, motion: buildMotion, capture: buildCapture, vtuber: buildVtuber, music: buildMusic, grab: buildGrab, convert: buildConvert, voice: buildVoice, docs: buildDocs, sheets: buildSheets, slides: buildSlides, browser: buildBrowser, assistant: buildAssistant, calendar: buildCalendar };
+const SHOW: Partial<Record<AppId, (v: boolean) => void>> = { paint: showPaint, model3d: show3D, motion: showMotion, capture: showCapture, vtuber: showVtuber, music: showMusic, grab: showGrab, convert: showConvert, voice: showVoice, docs: showDocs, sheets: showSheets, slides: showSlides, browser: showBrowser, assistant: showAssistant, calendar: showCalendar };
 /** the video editor's panels are the app's core (the project, its autosave): always made */
 const built = new Set<AppId>(["video"]);
 /** set once the launch has restored the project: Paint's unsaved pictures are reopened when Paint is made */
@@ -264,7 +269,7 @@ function wsTab(id: WsId, closable: AppId | null) {
         if (e.button === 1 && closable) closeApp(closable);
       },
     },
-    id === "home" ? icon("layoutGrid", 14) : id === "paint" ? icon("paint", 13) : id === "model3d" ? icon("box", 13) : id === "motion" ? icon("layers", 13) : id === "capture" ? icon("circle", 13) : id === "vtuber" ? icon("subject", 13) : id === "music" ? icon("headphones", 13) : id === "grab" ? icon("cloudDown", 13) : id === "convert" ? icon("convert", 13) : id === "voice" ? icon("voice", 13) : id === "browser" ? icon("globe", 13) : id === "assistant" ? icon("sparkles", 13) : null,
+    id === "home" ? icon("layoutGrid", 14) : id === "paint" ? icon("paint", 13) : id === "model3d" ? icon("box", 13) : id === "motion" ? icon("layers", 13) : id === "capture" ? icon("circle", 13) : id === "vtuber" ? icon("subject", 13) : id === "music" ? icon("headphones", 13) : id === "grab" ? icon("cloudDown", 13) : id === "convert" ? icon("convert", 13) : id === "voice" ? icon("voice", 13) : id === "browser" ? icon("globe", 13) : id === "assistant" ? icon("sparkles", 13) : id === "calendar" ? icon("calendar", 13) : null,
     id === "home" ? null : t(WORKSPACES[id].key),
   );
   if (closable) {
@@ -816,7 +821,7 @@ document.addEventListener("keydown", (e) => {
   }
   // the Player and Downloader tabs: their own keys (the timeline's would edit the hidden video project); of the Ctrl
   // shortcuts only the file ones work there, and Ctrl+V in the Downloader takes the copied addresses
-  if (musicActive() || grabActive() || convertActive() || voiceActive() || assistantActive() || activeWs === "home") {
+  if (musicActive() || grabActive() || convertActive() || voiceActive() || assistantActive() || calendarActive() || activeWs === "home") {
     if (document.querySelector("dialog[open]") || isTyping(e)) return;
     if (musicActive() && (!(e.ctrlKey || e.metaKey) || e.key === "ArrowLeft" || e.key === "ArrowRight")) return void musicKey(e);
     if (grabActive() && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
@@ -928,7 +933,7 @@ async function setupDragDrop() {
     const x = p.position.x / dpr,
       y = p.position.y / dpr;
     if (p.type === "enter" || p.type === "over") {
-      if (activeWs !== "home" && !paintActive() && !active3D() && !motionActive() && !captureActive() && !vtuberActive() && !musicActive() && !grabActive() && !convertActive() && !voiceActive() && !docsActive() && !sheetsActive() && !slidesActive() && !browserActive() && !assistantActive()) showDropZone(zoneAt(x, y));
+      if (activeWs !== "home" && !paintActive() && !active3D() && !motionActive() && !captureActive() && !vtuberActive() && !musicActive() && !grabActive() && !convertActive() && !voiceActive() && !docsActive() && !sheetsActive() && !slidesActive() && !browserActive() && !assistantActive() && !calendarActive()) showDropZone(zoneAt(x, y));
       return;
     }
     // the home screen takes no files
@@ -1024,6 +1029,20 @@ emit("project", "selection", "time", "status", "media", "tool");
   if (voiceHasHotkey()) ensureBuilt("voice");
   // the Assistant's face over other programs and its system-wide keys
   void startAssistantWidget();
+  // the Calendar's reminders come from Rust; a notification or the tray opens the Calendar here, "Quit" closes as usual
+  let quitting = false;
+  void startCalendar(
+    (r) => {
+      openApp("calendar");
+      ensureBuilt("calendar");
+      setWorkspace("calendar");
+      calendarOpen(r);
+    },
+    () => {
+      quitting = true;
+      void getCurrentWindow().close();
+    },
+  );
   // pictures follow the project's autosave rhythm (a Paint never made has none, and must not clear the saved ones)
   setInterval(() => {
     if (autosaveOpts().every > 0 && built.has("paint")) void paintAutosave();
@@ -1034,6 +1053,14 @@ emit("project", "selection", "time", "status", "media", "tool");
   await getCurrentWindow().onCloseRequested(async (e) => {
     if (closing) return;
     e.preventDefault();
+    // with reminders ahead the window only hides in the tray (the Calendar's setting); the work is saved all the same
+    if (!quitting && (await cal.toTray().catch(() => false))) {
+      void (S.dirty ? autosaveNow() : true);
+      if (built.has("paint")) void paintAutosave();
+      void autosave3D();
+      return;
+    }
+    quitting = false;
     // an office document with changes: saved, left or the closing called off
     if (built.has("docs") && !(await docsConfirmClose())) return;
     if (built.has("sheets") && !(await sheetsConfirmClose())) return;
