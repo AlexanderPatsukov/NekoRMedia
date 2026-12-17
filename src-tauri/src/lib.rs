@@ -1144,6 +1144,8 @@ pub fn run() {
             assistant::win::assistant_here,
             assistant::hands::assistant_hands,
             assistant::hands::assistant_hands_idle,
+            assistant::overlay::assistant_overlay,
+            assistant::overlay::assistant_overlay_ready,
             assistant::win::assistant_mouse,
             assistant::win::assistant_clipboard,
             assistant::win::assistant_processes,
@@ -1240,6 +1242,12 @@ pub fn run() {
             tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == "main" => {
                 for l in ["music-widget", "assistant-widget", calendar::quick::LABEL, calendar::widget::LABEL] {
                     if let Some(w) = app.get_webview_window(l) {
+                        let _ = w.destroy();
+                    }
+                }
+                // the Assistant's layer over the screen, one window for each monitor
+                for (l, w) in app.webview_windows() {
+                    if l.starts_with(assistant::overlay::PREFIX) {
                         let _ = w.destroy();
                     }
                 }

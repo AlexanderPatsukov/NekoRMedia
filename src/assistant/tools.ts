@@ -29,6 +29,8 @@ export interface ATool {
   group: ToolGroup;
   /** the program shown before it runs */
   app?: string;
+  /** offered only in Skydive mode with the screen notes on */
+  skyNotes?: boolean;
   run(a: Json, ctx: ToolCtx): Promise<unknown> | unknown;
   /** the line the person sees in the talk once it ran ("Closed 4 tabs") */
   line?(a: Json, out: unknown): string;
@@ -480,8 +482,10 @@ export const ALL: ATool[] = [...fromMcp, ...BROWSER, ...PAGE, ...COMPUTER, BATCH
 /** the tools the model is offered: the groups switched on, and in Look-only mode only the ones that change nothing */
 export function toolsFor(mode: Mode, groups: Record<ToolGroup, boolean>): ATool[] {
   // PowerShell only when the person switched it on
-  const shell = asstPrefs().shell;
-  return ALL.filter((x) => (x === BATCH || groups[x.group] !== false) && (mode !== "read" || x.read) && (x.name !== "shell_run" || shell));
+  const p = asstPrefs();
+  // the notes on the screen only in Skydive, when the person left them on
+  const notes = p.skydive && p.skyNotes;
+  return ALL.filter((x) => (x === BATCH || groups[x.group] !== false) && (mode !== "read" || x.read) && (x.name !== "shell_run" || p.shell) && (!x.skyNotes || notes));
 }
 /** the OpenAI form of the list */
 export const schemaOf = (list: ATool[]) => list.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.parameters } }));

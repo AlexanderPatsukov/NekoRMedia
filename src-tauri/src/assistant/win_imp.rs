@@ -650,6 +650,32 @@ pub fn front_facts() -> Result<Value> {
         .ok_or_else(|| "no other program's window is open".into())
 }
 
+/// The box that has the keyboard (its rectangle) in the window read last with ui_tree (`front`, or none read: the
+/// window in front), else that window's own rectangle; None when there is no such window.
+pub fn focus_rect(front: bool) -> Option<(i32, i32, i32, i32)> {
+    let fw = front_facts().ok().and_then(|f| f["id"].as_i64()).unwrap_or(0) as isize;
+    let r = on_uia(move |u| {
+        let target = if front || u.window.0.is_null() { fw } else { u.window.0 as isize };
+        if target == 0 {
+            return Ok(None);
+        }
+        let w = HWND(target as *mut _);
+        let own = std::process::id();
+        unsafe {
+            if let Ok(e) = u.auto.GetFocusedElement() {
+                let pid = e.CurrentProcessId().unwrap_or(0) as u32;
+                let r = el_rect(&e);
+                if pid != own && pid == pid_of(w) && r.right > r.left && r.bottom > r.top {
+                    return Ok(Some(r));
+                }
+            }
+            let mut r = RECT::default();
+            Ok(GetWindowRect(w, &mut r).ok().map(|_| r))
+        }
+    });
+    r.ok().flatten().map(|r| (r.left, r.top, r.right, r.bottom))
+}
+
 /// Keys or text sent to a window, brought to the front first.
 pub fn press_in(id: i64, keys: &str, text: &str) -> Result<()> {
     let h = hwnd(id);
@@ -756,9 +782,11 @@ pub fn ui_act(id: Option<usize>, action: &str, text: &str, keys: &str, replace: 
     if !quiet && !win.0.is_null() && unsafe { GetForegroundWindow() } != win {
         bring_front(win);
     }
-    if let Some(r) = rect.filter(|_| !own && matches!(how.as_str(), "mouse" | "invoked" | "toggled" | "selected" | "expanded" | "bg-invoked" | "bg-toggled" | "bg-selected" | "bg-expanded")) {
-        if r.right > r.left {
-            flash(r.left, r.top, r.right, r.bottom);
+    if let Some(r) = rect.filter(|r| !own && r.right > r.left) {
+        if matches!(how.as_str(), "mouse" | "invoked" | "toggled" | "selected" | "expanded" | "bg-invoked" | "bg-toggled" | "bg-selected" | "bg-expanded") {
+            super::spot(r.left, r.top, r.right, r.bottom, "click");
+        } else if action == "type" {
+            super::spot(r.left, r.top, r.right, r.bottom, "type");
         }
     }
     match (action.as_str(), how.as_str()) {

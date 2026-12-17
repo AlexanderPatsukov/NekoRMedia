@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "assistant-overlay",
+  "description": "The Assistant's layer over the screen: one see-through window for each monitor, clicks pass through",
+  "windows": ["assistant-overlay-*"],
+  "permissions": ["core:default"]
+}

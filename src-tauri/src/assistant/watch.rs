@@ -195,7 +195,7 @@ pub async fn assistant_watch_events(since: Option<u64>) -> Result<Value> {
 #[tauri::command]
 pub async fn assistant_screen_change(window: Option<i64>, key: String) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (bgra, w, h, _, _) = imp::grab(window)?;
+        let (bgra, w, h, _, _) = super::overlay::unseen(window.is_none(), || imp::grab(window))?;
         let small = shrink_bgra(&bgra, w, h, 64, 36);
         let grey: Vec<u8> = small.chunks_exact(4).map(|p| ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10) as u8).collect();
         let k = format!("{key}:{}", window.unwrap_or(0));
