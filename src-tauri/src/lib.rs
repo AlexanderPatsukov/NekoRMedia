@@ -1201,6 +1201,9 @@ pub fn run() {
             calendar::calendar_calendars,
             calendar::calendar_texts,
             calendar::calendar_missed_clear,
+            calendar::calendar_bin,
+            calendar::calendar_purge,
+            calendar::calendar_undo,
             calendar::calendar_to_tray
         ])
         .build(tauri::generate_context!())

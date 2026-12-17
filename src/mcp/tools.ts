@@ -3,7 +3,7 @@
 // so nothing is out of reach; the data ones read and write a program's document directly, which is faster and exact.
 import { api, isTauri } from "../backend";
 import { getLang, t } from "../i18n";
-import { CMD_INFO, type Cmd } from "../keymap";
+import { CMD_INFO, isCalCmd, type Cmd, type EditCmd } from "../keymap";
 import { importPaths } from "../media";
 import { clipEnd, sequenceDuration } from "../model";
 import { S, edit, emit, linkedOf, setTime } from "../store";
@@ -127,7 +127,7 @@ function project(clipsToo: boolean, limit = 400) {
     moreClips: clipsToo && p.clips.length > limit ? p.clips.length - limit : undefined,
   };
 }
-const CMDS = Object.keys(CMD_INFO) as Cmd[];
+const CMDS = (Object.keys(CMD_INFO) as Cmd[]).filter((c): c is EditCmd => !isCalCmd(c));
 const cmdList = CMDS.map((c) => `${c} (${CMD_INFO[c][1]})`).join("; ");
 
 /** the longest a clip can be: what is left of its video or sound after its start in the file */
@@ -311,7 +311,7 @@ export const TOOLS: Tool[] = [
     inputSchema: obj({ command: str("the command", { enum: CMDS }) }, ["command"]),
     app: "video",
     async run(a, ctx) {
-      const c = need(optStr(a, "command"), "command") as Cmd;
+      const c = need(optStr(a, "command"), "command") as EditCmd;
       if (!CMDS.includes(c)) throw new Error(`commands: ${CMDS.join(", ")}`);
       if (ctx.mode !== "free" && (c === "new" || c === "open") && S.dirty && !(await ctx.ask(t("mcp.q.dirty", { cmd: CMD_INFO[c][getLang() === "ru" ? 2 : 1] })))) throw new Error("the person said no");
       mcpHost().commands[c]();

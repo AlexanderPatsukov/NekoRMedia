@@ -175,7 +175,7 @@ export function settingsDialog() {
 
 export function shortcutsDialog() {
   const ru = getLang() === "ru";
-  const groups: CmdGroup[] = ["playback", "tools", "edit", "file", "view"];
+  const groups: CmdGroup[] = ["playback", "tools", "edit", "file", "view", "calendar"];
   const mouse: [string, string, string][] = [
     ["Alt+drag", "Duplicate clip; Alt+click selects one side of a linked pair", "Дублировать клип; Alt+щелчок выделяет одну половину связанной пары"],
     ["Shift (monitor)", "Free scale on corners, constrain move, snap rotation to 15°", "Свободный масштаб за углы, движение по оси, поворот с шагом 15°"],
