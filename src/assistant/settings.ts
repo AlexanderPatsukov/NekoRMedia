@@ -116,6 +116,14 @@ function skydiveSection(): HTMLElement {
   grid.replaceChildren(...(["auto", "1000", "pixels"] as const).map((v) => h("option", { value: v, selected: p.grid === v }, tt(`as.sky.grid.${v}`))));
   const gridRow = field(t("as.sky.grid"), grid);
   gridRow.classList.toggle("off", !p.skydive);
+  // the pointer and the notes over the screen: greyed while Skydive is off
+  const sub = (key: "skyCursor" | "skyNotes", label: I18nKey, note: I18nKey) => {
+    const b = h("input", { type: "checkbox", class: "chk", checked: p[key], disabled: !p.skydive, onchange: (e: Event) => setAsstPrefs({ [key]: (e.target as HTMLInputElement).checked }) }) as HTMLInputElement;
+    const row = h("label", { class: "as-radio" }, b, h("span", {}, h("b", {}, t(label)), h("small", {}, t(note))));
+    row.classList.toggle("off", !p.skydive);
+    return { row, set: (on: boolean) => ((b.disabled = !on), row.classList.toggle("off", !on)) };
+  };
+  const subs = [sub("skyCursor", "as.sky.cursor", "as.sky.cursorD"), sub("skyNotes", "as.sky.notes", "as.sky.notesD")];
   const box = h("input", {
     type: "checkbox",
     class: "chk",
@@ -125,6 +133,7 @@ function skydiveSection(): HTMLElement {
       setAsstPrefs({ skydive: on });
       grid.disabled = !on;
       gridRow.classList.toggle("off", !on);
+      subs.forEach((x) => x.set(on));
     },
   });
   return h(
@@ -132,6 +141,7 @@ function skydiveSection(): HTMLElement {
     { class: "as-set-sec" },
     h("h3", {}, t("as.sky.title")),
     h("label", { class: "as-radio" }, box, h("span", {}, h("b", {}, t("as.sky.on")), h("small", {}, t("as.sky.onD")))),
+    ...subs.map((x) => x.row),
     gridRow,
     h("p", { class: "as-note" }, t("as.sky.gridD")),
   );

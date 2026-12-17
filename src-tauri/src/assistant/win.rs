@@ -47,6 +47,43 @@ fn last_shot() -> Result<Shot> {
     LAST_SHOT.lock().map_err(|e| e.to_string())?.ok_or_else(|| "take a screen_shot first: points are given on the last picture".to_string())
 }
 
+// ---- for the layer on the screen (overlay.rs) ------------------------------------------------------------------
+
+/// A point of the last picture on the screen.
+pub(crate) fn pic_to_screen(x: f64, y: f64) -> Result<(i32, i32)> {
+    Ok(to_screen(last_shot()?, x, y))
+}
+
+/// Where an element of the last ui_tree is on the screen (left, top, right, bottom).
+pub(crate) fn element_rect(n: usize) -> Result<(i32, i32, i32, i32)> {
+    let f = imp::ui_facts(n)?;
+    let r: Vec<i32> = f["rect"].as_array().map(|a| a.iter().map(|v| v.as_i64().unwrap_or(0) as i32).collect()).unwrap_or_default();
+    match r.as_slice() {
+        [l, t, r, b] if r > l && b > t => Ok((*l, *t, *r, *b)),
+        _ => Err(format!("element {n} is not on the screen now (hidden or scrolled away): read the window again with ui_tree")),
+    }
+}
+
+/// The box that has the keyboard in the window read last (`front`: in the window in front), else that window.
+pub(crate) fn focus_rect(front: bool) -> Option<(i32, i32, i32, i32)> {
+    imp::focus_rect(front)
+}
+
+/// Where the mouse pointer is.
+pub(crate) fn pointer() -> (i32, i32) {
+    imp::cursor()
+}
+
+/// Where the Assistant pressed (click, double, right, drag), typed (type) or scrolled (up, down): a ring on the
+/// layer in Skydive with its pointer shown, else the purple frame (not for typing).
+pub(crate) fn spot(l: i32, t: i32, r: i32, b: i32, kind: &str) {
+    if super::overlay::rings_on() {
+        super::overlay::mark(kind, l, t, r, b);
+    } else if kind != "type" {
+        imp::flash(l, t, r, b);
+    }
+}
+
 /// The size a picture is made to fit `max` on its longer side, and how much smaller that is.
 pub fn fit(w: u32, h: u32, max: u32) -> (u32, u32, f64) {
     let long = w.max(h).max(1);
@@ -336,7 +373,7 @@ pub async fn assistant_app_open(name: String) -> Result<Value> {
 #[tauri::command]
 pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>, save: Option<String>) -> Result<Value> {
     off(move || {
-        let (bgra, w, h, left, top) = imp::grab(window)?;
+        let (bgra, w, h, left, top) = super::overlay::unseen(window.is_none(), || imp::grab(window))?;
         let (w2, h2, scale) = fit(w, h, max.unwrap_or(1600).clamp(400, 2400));
         let rgba = if scale < 1.0 {
             shrink_bgra(&bgra, w, h, w2, h2)
@@ -450,8 +487,12 @@ pub async fn assistant_here(action: String, keys: Option<String>, text: Option<S
                 return Err("the mouse pointer is on NekoRMedia itself: point at the place in the other program".into());
             }
             guard(&PcAct { kind: "mouse".into(), program: s(&f["program"]), title: s(&f["title"]), label: s(&f["label"]), role: s(&f["role"]), ..Default::default() })?;
-            if action != "scroll" {
-                imp::flash(x - 14, y - 14, x + 14, y + 14);
+            if action == "scroll" {
+                if super::overlay::rings_on() {
+                    super::overlay::mark(if dy.unwrap_or(3) < 0 { "up" } else { "down" }, x - 14, y - 14, x + 14, y + 14);
+                }
+            } else {
+                spot(x - 14, y - 14, x + 14, y + 14, &action);
             }
             imp::mouse(&action, x, y, None, dy.unwrap_or(3))?;
             super::did(&format!("instant {action} at {x},{y} in {} ({})", s(&f["title"]), s(&f["program"])));
@@ -495,8 +536,16 @@ pub async fn assistant_mouse(action: String, x: f64, y: f64, x2: Option<f64>, y2
             (Some(a), Some(b)) => Some(to_screen(shot, a, b)),
             _ => None,
         };
-        imp::flash(sx - 14, sy - 14, sx + 14, sy + 14);
+        let kind = match action.as_str() {
+            "scroll" if dy.unwrap_or(3) < 0 => "up",
+            "scroll" => "down",
+            a => a,
+        };
+        spot(sx - 14, sy - 14, sx + 14, sy + 14, kind);
         imp::mouse(&action, sx, sy, to, dy.unwrap_or(3))?;
+        if let Some((x2, y2)) = to.filter(|_| super::overlay::rings_on()) {
+            super::overlay::mark("drop", x2 - 14, y2 - 14, x2 + 14, y2 + 14);
+        }
         super::did(&format!("mouse {action} at {sx},{sy} in {} ({})", s(&f["title"]), s(&f["program"])));
         Ok(json!({ "done": action, "screen": [sx, sy], "on": f }))
     })
@@ -641,6 +690,9 @@ pub(super) mod imp {
     }
     pub fn point_facts(_: i32, _: i32) -> Result<Value> {
         Err(NO.into())
+    }
+    pub fn focus_rect(_: bool) -> Option<(i32, i32, i32, i32)> {
+        None
     }
     pub fn flash(_: i32, _: i32, _: i32, _: i32) {}
     pub fn mouse(_: &str, _: i32, _: i32, _: Option<(i32, i32)>, _: i32) -> Result<()> {

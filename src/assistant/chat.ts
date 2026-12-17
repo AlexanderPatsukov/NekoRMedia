@@ -12,7 +12,8 @@ import { asstPrefs, gridFor, setAsstPrefs } from "./prefs";
 import { deleteChat, listChats, loadChat, newId, picUrl, saveChat, type Chat, type ChatInfo, type Entry } from "./store";
 import { hush, readAnswer } from "./speech";
 import { appName, BATCH, runTool, schemaOf, toolsFor, type ATool, type ToolCtx } from "./tools";
-import { eventsSince, gridSchema, newRequest, runInstant, setSkydive } from "./computer";
+import { eventsSince, gridSchema, newRequest, runInstant, setSkydive, stepShow } from "./computer";
+import { fly, layerDone, layerEnd, layerStart, layerStop, say as pointerSays } from "./overlay";
 import { instantOf, type Instant } from "./instant";
 import { resetGuards } from "./guards";
 
@@ -264,6 +265,11 @@ function systemPrompt(auto = false): ApiMsg {
     "- The last message ends with a note in [brackets] on the time and on what the app shows now: it is not a request from the person.",
   ];
   if (p.groups.app) lines.push(`About the app and its tools:\n${appName(INSTRUCTIONS)}`);
+  // Skydive's notes on the screen: last, so the start of the request stays the same for the server's cache
+  if (p.skydive && p.skyNotes && p.groups.computer)
+    lines.push(
+      "Notes on the screen (screen_note): when the person asks to show, find, label, mark or explain what is on the screen (\"покажи\", \"где\", \"подпиши\", \"отметь\", \"объясни, что тут\"), answer with notes on the screen over the place itself, and keep the answer in the talk to a line. After you find what they looked for (an error in a line, a setting), put a box around it. Do not clutter the screen: about 12 notes at most, and take the old ones away (screen_note_clear) before a new set.",
+    );
   return { role: "system", content: lines.join("\n") };
 }
 
@@ -578,14 +584,16 @@ async function request(q: string, o: { images?: string[]; origin?: Origin; spoke
   hush();
   // Skydive: a short command is done at once, without the model
   const p = asstPrefs();
-  const ins = p.skydive && p.mode !== "read" && p.groups.computer && !o.images?.length && !o.auto && origin.from === "app" ? instantOf(q) : null;
+  const cmd = p.skydive && p.groups.computer && !o.images?.length && !o.auto && origin.from === "app" ? instantOf(q) : null;
+  // taking the notes off the screen changes nothing, so it works when the Assistant may only look too
+  const ins = cmd && (p.mode !== "read" || cmd.kind === "clear") ? cmd : null;
   if (ins && (await quick(c, ins))) return;
   await work(c, origin, !!o.spoken, !!o.auto);
   void nameChat(c);
 }
 
 /** an instant command as the tool step it stands for, so the model knows later what was done */
-const INSTANT_TOOL: Record<Instant["kind"], string> = { scroll: "scroll", click: "mouse_click", double: "mouse_click", right: "mouse_click", key: "ui_key", type: "ui_type", volume: "volume_set", open: "app_open" };
+const INSTANT_TOOL: Record<Instant["kind"], string> = { scroll: "scroll", click: "mouse_click", double: "mouse_click", right: "mouse_click", key: "ui_key", type: "ui_type", volume: "volume_set", open: "app_open", clear: "screen_note_clear" };
 function instantArgs(i: Instant) {
   switch (i.kind) {
     case "scroll":
@@ -602,6 +610,8 @@ function instantArgs(i: Instant) {
       return { level: i.level, change: i.delta, mute: i.mute };
     case "open":
       return { name: i.name };
+    case "clear":
+      return { all: true };
   }
 }
 
@@ -613,9 +623,12 @@ async function quick(c: Chat, ins: Instant): Promise<boolean> {
   busyChat = c.id;
   emit("busy");
   const p = asstPrefs();
-  const ctx: ToolCtx = { mode: p.mode, ask: (what) => askPerson(what, ac.signal), priv: false, signal: ac.signal };
+  // the Assistant's pointer shows where the command acts (not for the sound, a program or taking the layer away)
+  const pointer = p.skyCursor && ["scroll", "click", "double", "right", "key", "type"].includes(ins.kind);
+  const ctx: ToolCtx = { mode: p.mode, ask: pointer ? waitingAsk(ac.signal) : (what) => askPerson(what, ac.signal), priv: false, signal: ac.signal };
+  if (pointer) layerStart(true);
   try {
-    const out = await runInstant(ins, ctx);
+    const out = await runInstant(ins, ctx, pointer);
     if (!out.ok && ins.kind === "open") {
       log("info", "assistant", `instant: no program "${ins.name}", the model goes on (${out.text})`);
       return false;
@@ -626,11 +639,39 @@ async function quick(c: Chat, ins: Instant): Promise<boolean> {
     log(out.ok ? "info" : "warn", "assistant", `instant ${ins.kind}: ${out.line}${out.ok ? "" : ` (${out.text.slice(0, 200)})`}`);
     return true;
   } finally {
+    if (pointer) {
+      layerDone();
+      layerEnd();
+    }
     busy = null;
     busyChat = null;
     pending?.answer(false);
     emit("busy");
     await store(c);
+  }
+}
+
+/** Skydive's "Allow?": the pointer's bubble says the Assistant waits for the answer, then has its words back */
+function waitingAsk(signal: AbortSignal) {
+  return async (what: string) => {
+    pointerSays(t("as.ov.ask"), "wait");
+    try {
+      return await askPerson(what, signal);
+    } finally {
+      if (pointerWords) pointerSays(pointerWords);
+    }
+  };
+}
+/** the pointer's words for the step under way, to give back after a question */
+let pointerWords = "";
+
+/** a step's arguments as the model wrote them ({} when they are not JSON: the step itself says so) */
+function parseArgs(raw: string): Record<string, unknown> {
+  try {
+    const a = JSON.parse(raw || "{}") as unknown;
+    return a && typeof a === "object" ? (a as Record<string, unknown>) : {};
+  } catch {
+    return {};
   }
 }
 
@@ -695,7 +736,17 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
   const p = asstPrefs();
   const offered = toolsFor(p.mode, p.groups);
   let schema = schemaOf(offered);
-  const ctx: ToolCtx = { mode: p.mode, ask: (what) => askPerson(what, ac.signal), priv: origin.from === "browser" && !!origin.tab?.private, signal: ac.signal };
+  // Skydive: the Assistant's own pointer flies to each step with a few words, and rings mark where it pressed
+  const pointer = p.skydive && p.skyCursor;
+  /** the pointer is on the screen in this request (it comes with the first step on the screen) */
+  let pointerOut = false;
+  pointerWords = "";
+  const ctx: ToolCtx = { mode: p.mode, ask: pointer ? waitingAsk(ac.signal) : (what) => askPerson(what, ac.signal), priv: origin.from === "browser" && !!origin.tab?.private, signal: ac.signal };
+  const thinking = () => {
+    if (!pointerOut) return;
+    pointerWords = t("as.ov.think");
+    pointerSays(pointerWords, "think");
+  };
   let last: Entry & { role: "assistant" } = { role: "assistant", text: "", at: Date.now() };
   // Skydive: steps run as the model writes them, buttons pressed in the background, points on Qwen's grid, Esc twice
   // (anywhere) stops, and the mouse and keys wait while the person uses theirs
@@ -710,7 +761,10 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
       log("info", "assistant", "Esc twice: stopped");
       ac.abort();
       hush();
+      // the pointer goes at once, and the notes with a time with it
+      layerStop();
     }).catch(() => () => {});
+    layerStart(pointer);
   } else setSkydive({ grid: false, quiet: false });
   /** one step the model called: shown, run (waiting for the person's hands in Skydive), its answer kept */
   const runCall = async (call: ToolCall) => {
@@ -721,11 +775,24 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
       await handsOff(ac.signal, () => {
         r.line = t("as.line.waitHands");
         touch(r);
+        if (pointerOut) pointerSays(t("as.line.waitHands"), "wait");
       });
+    // the pointer to the place first, with the step's words: the step comes once it is there
+    if (pointer && HANDS.has(call.function.name)) {
+      const show = await stepShow(call.function.name, parseArgs(call.function.arguments));
+      if (show) {
+        pointerOut = true;
+        pointerWords = show.say;
+        await fly(show.at, show.say);
+      }
+      if (ac.signal.aborted) throw new DOMException("stopped", "AbortError");
+    }
     const out = call.function.name === BATCH.name && offered.includes(BATCH) ? await runBatch(c, call, ctx, offered) : await runTool(call.function.name, call.function.arguments, ctx, offered);
     Object.assign(r, { result: out.text, line: out.line, ok: out.ok, image: out.image });
     touch(r);
     log(out.ok ? "info" : "warn", "assistant", `${call.function.name}: ${out.line}${out.ok ? "" : ` (${out.text.slice(0, 200)})`}`);
+    // the model goes on writing meanwhile, or is asked again
+    if (pointer) thinking();
   };
   try {
     const sees = await modelSees();
@@ -744,6 +811,7 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
       const e: Entry & { role: "assistant" } = { role: "assistant", text: "", at: Date.now() };
       last = e;
       push(c, e);
+      if (pointer) thinking();
       let turn;
       // Skydive: the calls started while the answer still came (in order, one after another)
       const started = new Set<string>();
@@ -841,6 +909,16 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
     if (sky) {
       unEsc();
       void invoke("assistant_hands", { on: false }).catch(() => {});
+      // the pointer fades in 2 s; stopped (Stop, Esc twice), it goes at once
+      if (pointer && pointerOut) {
+        if (ac.signal.aborted) layerStop();
+        else {
+          pointerSays(last.error ? "" : t("as.ov.done"));
+          layerDone();
+        }
+      }
+      pointerWords = "";
+      layerEnd();
     }
     busy = null;
     busyChat = null;

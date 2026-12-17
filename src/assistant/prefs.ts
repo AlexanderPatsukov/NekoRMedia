@@ -90,6 +90,11 @@ export interface AsstPrefs {
   skydive: boolean;
   /** Skydive: how the model gives points on a picture ("auto": 0–1000 for Qwen3 models, else pixels) */
   grid: GridMode;
+  /** Skydive: the Assistant's own pointer over the screen, with a few words of what it does, and rings where it
+   *  presses (off: the purple frame as before) */
+  skyCursor: boolean;
+  /** Skydive: the Assistant may put notes on the screen (screen_note) */
+  skyNotes: boolean;
 }
 export type GridMode = "auto" | "pixels" | "1000";
 /** Qwen3 (and 3.5, 3.6…) vision models point on a 0–1000 grid of the picture */
@@ -100,7 +105,7 @@ export type SpeakMode = "off" | "voice" | "always";
 /** banks and payment sites the Assistant keeps its hands off; the person edits the list in the settings */
 export const DEFAULT_BANKS = ["sberbank.ru", "online.sberbank.ru", "tinkoff.ru", "tbank.ru", "vtb.ru", "alfabank.ru", "gazprombank.ru", "raiffeisen.ru", "sovcombank.ru", "privatbank.ua", "privat24.ua", "monobank.ua", "oschadbank.ua", "pumb.ua", "kaspi.kz", "halykbank.kz", "paypal.com", "wise.com", "revolut.com", "qiwi.com", "yoomoney.ru", "payoneer.com", "stripe.com", "chase.com", "bankofamerica.com", "wellsfargo.com", "citi.com", "hsbc.com", "barclays.co.uk", "santander.com", "ing.com", "n26.com", "binance.com", "coinbase.com", "bybit.com", "kraken.com"];
 const KEY = "nv.assistant";
-const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true, computer: true }, chat: "", banks: DEFAULT_BANKS, shell: false, widget: true, hotkey: "Ctrl+Alt+Space", talkKey: "", voiceModel: "", voiceLang: "auto", voiceMic: "", voiceMode: "hold", voiceSend: true, voiceWake: false, voiceCall: "", speak: "voice", speakVoice: "", speakRate: 1, sendFree: false, shellFree: false, compactAt: 32000, skydive: false, grid: "auto" };
+const DEFAULTS: AsstPrefs = { mode: "ask", groups: { app: true, browser: true, computer: true }, chat: "", banks: DEFAULT_BANKS, shell: false, widget: true, hotkey: "Ctrl+Alt+Space", talkKey: "", voiceModel: "", voiceLang: "auto", voiceMic: "", voiceMode: "hold", voiceSend: true, voiceWake: false, voiceCall: "", speak: "voice", speakVoice: "", speakRate: 1, sendFree: false, shellFree: false, compactAt: 32000, skydive: false, grid: "auto", skyCursor: true, skyNotes: true };
 export function asstPrefs(): AsstPrefs {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<AsstPrefs>;
@@ -127,6 +132,8 @@ export function asstPrefs(): AsstPrefs {
       shellFree: v.shellFree === true,
       skydive: v.skydive === true,
       grid: v.grid === "pixels" || v.grid === "1000" ? v.grid : "auto",
+      skyCursor: v.skyCursor !== false,
+      skyNotes: v.skyNotes !== false,
       compactAt: typeof v.compactAt === "number" && (v.compactAt === 0 || (v.compactAt >= 2000 && v.compactAt <= 2_000_000)) ? Math.round(v.compactAt) : DEFAULTS.compactAt,
     };
   } catch {

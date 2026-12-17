@@ -1,6 +1,7 @@
 // Skydive mode's instant commands: short requests done at once, without the model ("листай вниз", "ещё", "следующая
 // вкладка", "нажми enter", "кликни", "громче", "открой Telegram"). A request that is the whole command and nothing
 // more; anything else goes to the model as before. They go through the same rules as the model's steps.
+// "убери заметки", "очисти экран", "спрячь" take the Assistant's pointer and notes off the screen.
 
 export type Instant =
   | { kind: "scroll"; dy: number }
@@ -8,7 +9,8 @@ export type Instant =
   | { kind: "key"; keys: string }
   | { kind: "type"; text: string }
   | { kind: "open"; name: string }
-  | { kind: "volume"; level?: number; delta?: number; mute?: boolean };
+  | { kind: "volume"; level?: number; delta?: number; mute?: boolean }
+  | { kind: "clear" };
 
 /** a scroll is "again" for this long */
 const AGAIN_MS = 15_000;
@@ -67,6 +69,7 @@ export function instantOf(raw: string): Instant | null {
     .replace(/ё/g, "е")
     .replace(/[.!?,…]+$/g, "")
     .replace(/^(пожалуйста|плиз|please)\s+|\s+(пожалуйста|плиз|please)$/g, "")
+    .replace(/[\s.!?,…]+$/g, "")
     .trim();
   if (!s || s.length > 80) return null;
   let m: RegExpExecArray | null;
@@ -87,6 +90,11 @@ export function instantOf(raw: string): Instant | null {
     const dy = half ? Math.sign(lastScroll.dy) * Math.max(1, Math.round(Math.abs(lastScroll.dy) / 2)) : lastScroll.dy;
     return { kind: "scroll", dy };
   }
+
+  // the Assistant's notes and pointer off the screen (it changes nothing on the computer)
+  const NOTES = "(?:заметки|подсказки|пометки|метки|отметки|надписи|подписи)";
+  const clearRu = new RegExp(`^(?:(?:убери|сотри|удали|скрой|спрячь|очисти)(?:\\s+все)?\\s+(?:${NOTES}(?:\\s+со?\\s+экрана)?|со?\\s+экрана)|(?:очисти|почисти)\\s+экран|(?:спрячь|скрой)(?:\\s+все)?)$`);
+  if (clearRu.test(s) || /^(?:clear|hide)(?:\s+(?:the|all|my))?\s+(?:notes|labels|screen)$/.test(s)) return { kind: "clear" };
 
   // the mouse where the pointer is
   if (/^(?:кликни|клик|кликай|тыкни|тапни|click)(?:\s+(?:сюда|тут|здесь|here))?$|^нажми\s+(?:сюда|тут|здесь)$/.test(s)) return { kind: "click" };

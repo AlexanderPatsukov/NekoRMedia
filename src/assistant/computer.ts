@@ -8,6 +8,7 @@ import type { ImageResult } from "../mcp/tools";
 import type { ATool, ToolCtx, ToolOut } from "./tools";
 import { asstPrefs, sendsFreely } from "./prefs";
 import { scrolled, type Instant } from "./instant";
+import { clearLayer, clearNotes, fly, putNotes, type Spot } from "./overlay";
 
 type Json = Record<string, unknown>;
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -134,25 +135,51 @@ function picPoint(a: Json, kx: string, ky: string): [number, number] {
   const c = (v: number, size: number) => Math.round((Math.min(1000, Math.max(0, v)) / 1000) * (size - 1));
   return [c(x, lastPic.w), c(y, lastPic.h)];
 }
+/** a note's points on the grid, as pixels of the last picture (Rust takes them as pixels); the rest as it is */
+function notePixels(n: Json): Json {
+  if (!grid) return n;
+  const out: Json = { ...n };
+  for (const [kx, ky] of [["x", "y"], ["x2", "y2"]] as const) {
+    const x = Number(n[kx]);
+    const y = Number(n[ky]);
+    if (n[kx] === undefined || n[ky] === undefined || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+    [out[kx], out[ky]] = picPoint({ [kx]: x, [ky]: y }, kx, ky);
+  }
+  return out;
+}
 const GRID_POINT = { x: "x on the last screen_shot picture, from 0 (its left edge) to 1000 (its right edge)", y: "y on that picture, from 0 (its top) to 1000 (its bottom)", x2: "where to, x, 0 to 1000 of the picture's width", y2: "where to, y, 0 to 1000 of the picture's height" };
 /** the tools as the model sees them, with points on the 0–1000 grid */
 export function gridSchema<T extends { function: { name: string; parameters: unknown } }>(schema: T[]): T[] {
   return schema.map((s) => {
-    if (!["mouse_click", "mouse_drag", "scroll"].includes(s.function.name)) return s;
-    const p = structuredClone(s.function.parameters) as { properties: Record<string, { description: string }> };
-    for (const [k, d] of Object.entries(GRID_POINT)) if (p.properties[k]) p.properties[k].description = d;
+    if (!["mouse_click", "mouse_drag", "scroll", "screen_note"].includes(s.function.name)) return s;
+    type Props = Record<string, { description: string; items?: { properties: Props } }>;
+    const p = structuredClone(s.function.parameters) as { properties: Props };
+    const onGrid = (props: Props) => {
+      for (const [k, d] of Object.entries(GRID_POINT)) if (props[k]) props[k].description = d;
+    };
+    onGrid(p.properties);
+    // screen_note's list of notes has the same points
+    const list = p.properties.notes?.items?.properties;
+    if (list) onGrid(list);
     return { ...s, function: { ...s.function, parameters: p } };
   });
 }
 
 /** Skydive's instant commands (instant.ts), under the same rules as the model's steps: what it says in the talk. */
-export async function runInstant(c: Instant, ctx: ToolCtx): Promise<ToolOut> {
+export async function runInstant(c: Instant, ctx: ToolCtx, pointer = false): Promise<ToolOut> {
+  // the Assistant's pointer goes where the command acts, with its words, before it acts
+  const show = (at: Spot, words: string) => (pointer ? fly(at, words) : Promise.resolve());
   try {
     switch (c.kind) {
+      case "clear": {
+        await clearLayer();
+        return { text: "took the notes and the pointer off the screen", line: tt("as.line.noteClear"), ok: true };
+      }
       case "scroll":
       case "click":
       case "double":
       case "right": {
+        await show({ pointer: true }, c.kind === "scroll" ? tt(c.dy < 0 ? "as.ov.up" : "as.ov.down") : tt(`as.ov.${c.kind}Here`));
         const f = await invoke<Facts & { x: number; y: number }>("assistant_here_facts", { front: false });
         await allowed(ctx, { kind: "mouse", ...f, label: c.kind === "scroll" ? "" : f.label }, f.label || `${f.x}, ${f.y}`, f.program);
         await invoke("assistant_here", { action: c.kind, dy: c.kind === "scroll" ? c.dy : null });
@@ -164,8 +191,9 @@ export async function runInstant(c: Instant, ctx: ToolCtx): Promise<ToolOut> {
       }
       case "key":
       case "type": {
-        const f = await invoke<Facts>("assistant_here_facts", { front: true });
         const what = c.kind === "key" ? c.keys : c.text;
+        await show({ front: true }, tt(c.kind === "key" ? "as.ov.key" : "as.ov.type", { what: cut(what, 30) }));
+        const f = await invoke<Facts>("assistant_here_facts", { front: true });
         await allowed(ctx, { kind: c.kind === "key" ? "ui_key" : "ui_type", ...f, keys: c.kind === "key" ? c.keys : undefined, text: c.kind === "type" ? c.text : undefined }, what, f.program);
         await invoke("assistant_here", { action: c.kind, keys: c.kind === "key" ? c.keys : null, text: c.kind === "type" ? c.text : null });
         return { text: `pressed ${what}`, line: tt(c.kind === "key" ? "as.line.uiKey" : "as.line.uiType", { what: cut(what, 40), site: f.program ?? "" }), ok: true };
@@ -188,6 +216,61 @@ export async function runInstant(c: Instant, ctx: ToolCtx): Promise<ToolOut> {
   } catch (e) {
     return { text: e instanceof Error ? e.message : String(e), line: tt("as.line.pcNo", { what: c.kind }), ok: false };
   }
+}
+
+/** one note's fields (screen_note) */
+function noteProps(): Json {
+  return {
+    kind: str("what it is", { enum: ["label", "box", "highlight", "marker", "arrow", "text"] }),
+    x: num("x on the last screen_shot picture (pixels from its left)"),
+    y: num("y on that picture (pixels from its top)"),
+    x2: num("box, highlight: the other corner's x; arrow: where it points, x"),
+    y2: num("box, highlight: the other corner's y; arrow: where it points, y"),
+    element: int("an element's number from the last ui_tree, in place of the points"),
+    text: str("the words (up to 200 characters; a marker's number or letter)"),
+    tone: str("info (default), ok (found, done) or warn (careful)", { enum: ["info", "ok", "warn"] }),
+    ttl: int("seconds on the screen (default 20; 0: until taken away)"),
+    id: str("a name of your own for it, to change or take it away later"),
+  };
+}
+
+/** Skydive: where the Assistant's pointer goes before a step with the screen, and its words; null for steps that do
+ *  not act on the screen. A failure to find the place only leaves the pointer where it is. */
+export async function stepShow(name: string, a: Json): Promise<{ at: Spot | null; say: string } | null> {
+  const label = async (cmd: string, args: Json) => {
+    const f = await invoke<Facts>(cmd, args).catch(() => null);
+    return cut(f?.label || f?.role || "", 40);
+  };
+  const ref = typeof a.ref === "number" ? a.ref : undefined;
+  try {
+    switch (name) {
+      case "ui_click": {
+        const what = ref !== undefined ? await label("assistant_ui_facts", { id: ref }) : "";
+        return { at: ref !== undefined ? { element: ref } : null, say: what ? tt("as.ov.click", { what }) : tt("as.ov.clickHere") };
+      }
+      case "ui_type":
+        return { at: ref !== undefined ? { element: ref } : { focus: true }, say: tt("as.ov.type", { what: cut(a.text, 30) }) };
+      case "ui_key":
+        return { at: ref !== undefined ? { element: ref } : { focus: true }, say: tt("as.ov.key", { what: cut(a.keys, 30) }) };
+      case "mouse_click": {
+        const [x, y] = picPoint(a, "x", "y");
+        const what = await label("assistant_point_facts", { x, y });
+        const how = a.button === "right" ? "right" : a.double === true ? "double" : "click";
+        return { at: { pic: [x, y] }, say: what ? tt(`as.ov.${how}`, { what }) : tt(`as.ov.${how}Here`) };
+      }
+      case "mouse_drag": {
+        const [x, y] = picPoint(a, "x", "y");
+        return { at: { pic: [x, y] }, say: tt("as.ov.drag") };
+      }
+      case "scroll": {
+        const [x, y] = picPoint(a, "x", "y");
+        return { at: { pic: [x, y] }, say: tt((optNum(a, "amount") ?? 3) < 0 ? "as.ov.up" : "as.ov.down") };
+      }
+    }
+  } catch {
+    // a point with no picture yet: the step itself says so
+  }
+  return null;
 }
 
 export const COMPUTER: ATool[] = [
@@ -666,6 +749,43 @@ export const COMPUTER: ATool[] = [
       return { scrolled: optNum(a, "amount") ?? 3, program: f.program };
     },
     line: (_a, out) => tt("as.line.scrollPc", { site: (out as { program?: string })?.program ?? "" }),
+  },
+  // ---------------------------------------------------------------- notes on the screen (Skydive)
+  {
+    name: "screen_note",
+    group: "computer",
+    skyNotes: true,
+    description:
+      "Puts a note on the person's screen, over every program: to show them where something is or what a part of a window is for. They see it; it takes no clicks, and your screen_shot pictures do not show it. kind: label (words with an arrow to a point or an element), box (a frame around a rectangle x,y to x2,y2 or an element, words over it), highlight (that place stays bright, the rest of the screen dims a little), marker (a dot with a number or letter, up to 3 characters in text), arrow (from x,y to x2,y2, or from x,y to an element), text (words near x,y, or in the corner). The place is on the last screen_shot picture, as the mouse tools take points, or element: a number from the last ui_tree (the frame then lies exactly on it). Notes go after ttl seconds (default 20; 0: until screen_note_clear); a note with the id of one on the screen replaces it. Several at once: notes, a list of notes (\"label every button\" is one call). Keep to about 12 on the screen at once.",
+    parameters: obj({
+      ...noteProps(),
+      notes: { type: "array", description: "several notes at once, each with the same fields as one note", items: obj(noteProps(), ["kind"]) },
+    }),
+    read: true,
+    async run(a) {
+      const one = Array.isArray(a.notes) ? { notes: (a.notes as Json[]).map((n) => notePixels(n && typeof n === "object" ? n : {})) } : notePixels(a);
+      const r = await putNotes(one);
+      return { text: `On the screen now: ${r.on_screen} note(s); these are ${r.ids.join(", ")}. The person sees them; your screen_shot pictures do not show them. Keep the answer in the talk short.`, ids: r.ids };
+    },
+    line: (a) => {
+      const list = Array.isArray(a.notes) ? (a.notes as Json[]) : [a];
+      const words = list.map((n) => String(n?.text ?? "").trim()).filter(Boolean);
+      return list.length === 1 && words.length ? tt("as.line.note", { what: cut(words[0], 40) }) : tt("as.line.notes", { n: list.length });
+    },
+  },
+  {
+    name: "screen_note_clear",
+    group: "computer",
+    skyNotes: true,
+    description: "Takes your notes off the person's screen: one by its id, or all of them with no id.",
+    parameters: obj({ id: str("the note's id (leave out for all of them)") }),
+    read: true,
+    async run(a) {
+      const id = optStr(a, "id");
+      const r = await clearNotes(id);
+      return `${id ? `The note ${id} is gone` : "The notes are gone"}; ${r.on_screen} left on the screen.`;
+    },
+    line: (a) => tt(optStr(a, "id") ? "as.line.noteClearOne" : "as.line.noteClear"),
   },
   // ---------------------------------------------------------------- the rest
   {
