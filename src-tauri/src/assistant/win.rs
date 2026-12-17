@@ -391,7 +391,7 @@ pub async fn assistant_ui_facts(id: usize) -> Result<Value> {
 /// click, focus, type (text; replace: put it in place of what is there), key (keys) on a numbered element; key with
 /// no element goes to the window that was read last.
 #[tauri::command]
-pub async fn assistant_ui_act(id: Option<usize>, action: String, text: Option<String>, keys: Option<String>, replace: Option<bool>) -> Result<Value> {
+pub async fn assistant_ui_act(id: Option<usize>, action: String, text: Option<String>, keys: Option<String>, replace: Option<bool>, bg: Option<bool>) -> Result<Value> {
     off(move || {
         let f = match id {
             Some(i) => imp::ui_facts(i)?,
@@ -414,9 +414,58 @@ pub async fn assistant_ui_act(id: Option<usize>, action: String, text: Option<St
             text: text.clone().unwrap_or_default(),
             ..Default::default()
         })?;
-        let r = imp::ui_act(id, &action, text.as_deref().unwrap_or(""), keys.as_deref().unwrap_or(""), replace.unwrap_or(false))?;
+        let r = imp::ui_act(id, &action, text.as_deref().unwrap_or(""), keys.as_deref().unwrap_or(""), replace.unwrap_or(false), bg.unwrap_or(false))?;
         super::did(&format!("{action} in {} ({}): {}", s(&f["title"]), s(&f["program"]), s(&f["label"])));
         Ok(r)
+    })
+    .await
+}
+
+/// Skydive's instant commands, said without the model: what is under the mouse pointer (front false), or the program
+/// they go to (front true): the window in front, or the one under this app's own window when the person spoke here.
+#[tauri::command]
+pub async fn assistant_here_facts(front: bool) -> Result<Value> {
+    off(move || {
+        if front {
+            return imp::front_facts();
+        }
+        let (x, y) = imp::cursor();
+        let mut f = imp::point_facts(x, y)?;
+        f["x"] = json!(x);
+        f["y"] = json!(y);
+        Ok(f)
+    })
+    .await
+}
+
+/// An instant command: click, double, right or scroll (dy notches, down is positive) where the mouse pointer is;
+/// key (keys) or type (text) in the program `assistant_here_facts(true)` names, brought to the front.
+#[tauri::command]
+pub async fn assistant_here(action: String, keys: Option<String>, text: Option<String>, dy: Option<i32>) -> Result<Value> {
+    off(move || match action.as_str() {
+        "click" | "double" | "right" | "scroll" => {
+            let (x, y) = imp::cursor();
+            let f = imp::point_facts(x, y)?;
+            if f["own"].as_bool().unwrap_or(false) {
+                return Err("the mouse pointer is on NekoRMedia itself: point at the place in the other program".into());
+            }
+            guard(&PcAct { kind: "mouse".into(), program: s(&f["program"]), title: s(&f["title"]), label: s(&f["label"]), role: s(&f["role"]), ..Default::default() })?;
+            if action != "scroll" {
+                imp::flash(x - 14, y - 14, x + 14, y + 14);
+            }
+            imp::mouse(&action, x, y, None, dy.unwrap_or(3))?;
+            super::did(&format!("instant {action} at {x},{y} in {} ({})", s(&f["title"]), s(&f["program"])));
+            Ok(json!({ "done": action, "on": f }))
+        }
+        "key" | "type" => {
+            let f = imp::front_facts()?;
+            let (keys, text) = (keys.unwrap_or_default(), text.unwrap_or_default());
+            guard(&PcAct { kind: if action == "key" { "ui_key" } else { "ui_type" }.into(), program: s(&f["program"]), title: s(&f["title"]), keys: keys.clone(), text: text.clone(), ..Default::default() })?;
+            imp::press_in(f["id"].as_i64().unwrap_or(0), &keys, &text)?;
+            super::did(&format!("instant {action} in {} ({}): {}{}", s(&f["title"]), s(&f["program"]), keys, text));
+            Ok(json!({ "done": action, "on": f }))
+        }
+        other => Err(format!("unknown instant action {other}")),
     })
     .await
 }
@@ -578,7 +627,16 @@ pub(super) mod imp {
     pub fn ui_facts(_: usize) -> Result<Value> {
         Err(NO.into())
     }
-    pub fn ui_act(_: Option<usize>, _: &str, _: &str, _: &str, _: bool) -> Result<Value> {
+    pub fn ui_act(_: Option<usize>, _: &str, _: &str, _: &str, _: bool, _: bool) -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn cursor() -> (i32, i32) {
+        (0, 0)
+    }
+    pub fn front_facts() -> Result<Value> {
+        Err(NO.into())
+    }
+    pub fn press_in(_: i64, _: &str, _: &str) -> Result<()> {
         Err(NO.into())
     }
     pub fn point_facts(_: i32, _: i32) -> Result<Value> {

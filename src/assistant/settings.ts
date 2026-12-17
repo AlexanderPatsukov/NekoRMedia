@@ -5,7 +5,7 @@ import { t, type I18nKey } from "../i18n";
 import { comboLabel, comboOf } from "../capconfig";
 import { h, iconButton, toast } from "../ui";
 import { fixedTokens } from "./chat";
-import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type SpeakMode, type ToolGroup } from "./prefs";
+import { asstPrefs, DEFAULT_BANKS, setAsstPrefs, type GridMode, type SpeakMode, type ToolGroup } from "./prefs";
 import { api } from "../backend";
 import { applyWake, callWords, cancelModel, fetchModel, modelName, modelToUse, pauseModel, removeModel, restartWake, sizeText, suggestedModel, voiceErr, voiceInfo, type ModelState, type VoiceInfo } from "./voice";
 import { applyAssistantKeys, closeAssistantWidget, openAssistantWidget } from "./widget";
@@ -109,6 +109,34 @@ function memorySection(): HTMLElement {
   );
 }
 
+/** Skydive mode: the Assistant works on the computer on its own and fast; off, it works as before */
+function skydiveSection(): HTMLElement {
+  const p = asstPrefs();
+  const grid = h("select", { class: "sel grow", disabled: !p.skydive, onchange: (e: Event) => setAsstPrefs({ grid: (e.target as HTMLSelectElement).value as GridMode }) }) as HTMLSelectElement;
+  grid.replaceChildren(...(["auto", "1000", "pixels"] as const).map((v) => h("option", { value: v, selected: p.grid === v }, tt(`as.sky.grid.${v}`))));
+  const gridRow = field(t("as.sky.grid"), grid);
+  gridRow.classList.toggle("off", !p.skydive);
+  const box = h("input", {
+    type: "checkbox",
+    class: "chk",
+    checked: p.skydive,
+    onchange: (e: Event) => {
+      const on = (e.target as HTMLInputElement).checked;
+      setAsstPrefs({ skydive: on });
+      grid.disabled = !on;
+      gridRow.classList.toggle("off", !on);
+    },
+  });
+  return h(
+    "div",
+    { class: "as-set-sec" },
+    h("h3", {}, t("as.sky.title")),
+    h("label", { class: "as-radio" }, box, h("span", {}, h("b", {}, t("as.sky.on")), h("small", {}, t("as.sky.onD")))),
+    gridRow,
+    h("p", { class: "as-note" }, t("as.sky.gridD")),
+  );
+}
+
 /** the whole column: model, access, tools */
 export function settingsColumn(): HTMLElement {
   const p = asstPrefs();
@@ -162,6 +190,7 @@ export function settingsColumn(): HTMLElement {
         h("span", {}, h("b", {}, t("as.set.shell")), h("small", {}, t("as.set.shellD"))),
       ),
     ),
+    skydiveSection(),
     memorySection(),
     widgetSection(),
     voiceSection(),

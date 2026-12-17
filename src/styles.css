@@ -3336,6 +3336,7 @@ span.brp-ext-ic { background: var(--line); }
 .as-radio.as-sendfree { margin-left: 24px; }
 .as-radio.as-sendfree.off { opacity: 0.45; cursor: default; }
 .as-radio.as-sendfree.off:hover { background: none; }
+.as-set .field.off { opacity: 0.45; }
 /* an engine's row: no choice to make, only room where a model's radio is */
 .as-radio .as-vo-dot { flex: none; width: 21px; }
 /* the voice's models */
