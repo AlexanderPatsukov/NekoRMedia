@@ -3,6 +3,7 @@
 //! notifications change records only through the `calendar_*` commands, and every change is announced to all windows
 //! with `calendar-changed`. Times are stored as wall-clock times ("2026-12-17T19:00"), a date alone for a whole day.
 
+pub mod focus;
 pub mod parse;
 pub mod quick;
 pub mod recur;
@@ -10,6 +11,7 @@ pub mod sched;
 pub mod store;
 pub mod toast;
 pub mod tray;
+pub mod widget;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
@@ -78,6 +80,21 @@ pub struct Item {
     pub deleted: Option<String>,
     /// a task not done on its day moves to today by itself: the day it was first planned for
     pub carried_from: Option<String>,
+    /// "keep at me": the reminder comes again every few minutes until Done or Snooze is pressed
+    pub nag: bool,
+    /// files, folders, links, Browser tabs, office documents and editing projects it opens
+    pub attachments: Vec<Attach>,
+}
+
+/// Something a record opens with a click.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Attach {
+    /// "file", "folder", "link", "tab", "doc", "sheet", "slides" or "project"
+    pub kind: String,
+    pub title: String,
+    /// a path or an address
+    pub target: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -125,11 +142,59 @@ pub struct Settings {
     /// the hours free time is looked for in ("09:00", "22:00")
     pub work_from: String,
     pub work_to: String,
+    /// "keep at me": minutes between the repeats of a reminder
+    pub nag_every: u32,
+    pub summary: Summary,
+    /// the focus timer: minutes of work, then of rest
+    pub focus_work: u32,
+    pub focus_rest: u32,
+    pub widget: WidgetPlace,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { remind: vec![15], day_at: 9 * 60, quiet: Quiet::default(), keep_in_tray: true, tray_hint_shown: false, carry: true, quick_key: "Ctrl+Alt+KeyN".into(), work_from: "09:00".into(), work_to: "22:00".into() }
+        Settings {
+            remind: vec![15],
+            day_at: 9 * 60,
+            quiet: Quiet::default(),
+            keep_in_tray: true,
+            tray_hint_shown: false,
+            carry: true,
+            quick_key: "Ctrl+Alt+KeyN".into(),
+            work_from: "09:00".into(),
+            work_to: "22:00".into(),
+            nag_every: 5,
+            summary: Summary::default(),
+            focus_work: 25,
+            focus_rest: 5,
+            widget: WidgetPlace::default(),
+        }
     }
+}
+
+/// The morning summary: one notification with the day's events and tasks.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Summary {
+    pub on: bool,
+    pub at: String,
+    /// the Assistant reads it out with its voice
+    pub speak: bool,
+}
+impl Default for Summary {
+    fn default() -> Self {
+        Summary { on: true, at: "09:00".into(), speak: false }
+    }
+}
+
+/// The widget over other windows: shown or not, and where (physical pixels; none: placed by itself).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WidgetPlace {
+    pub on: bool,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub w: Option<u32>,
+    pub h: Option<u32>,
 }
 
 /// One reminder due: which record, which repeat and which of its reminders.
@@ -154,6 +219,17 @@ pub struct SchedState {
     pub held: Vec<Fire>,
     /// missed while the computer was off or asleep
     pub missed: Vec<Fire>,
+    /// "keep at me": reminders that come again (`at` is the next time) and how many times they have
+    pub nags: Vec<Nag>,
+    /// the day the morning summary was last shown
+    pub summary_day: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Nag {
+    pub fire: Fire,
+    pub count: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -848,6 +924,8 @@ pub fn calendar_settings(app: AppHandle, patch: Value) -> Result<Settings> {
         }
     }
     changed(&app);
+    widget::sync(&app);
+    tray::refresh(&app);
     Ok(s)
 }
 
@@ -899,7 +977,8 @@ pub fn calendar_missed_clear(app: AppHandle) -> Result<()> {
 pub fn calendar_to_tray(app: AppHandle) -> Result<bool> {
     let now = local_now();
     let (keep, first, texts) = with(|d| {
-        let keep = d.settings.keep_in_tray && next_reminder(d, now).is_some();
+        // the widget and a running focus timer live on with the window closed too
+        let keep = d.settings.keep_in_tray && (next_reminder(d, now).is_some() || d.settings.widget.on || focus::running());
         let first = keep && !d.settings.tray_hint_shown;
         if first {
             d.settings.tray_hint_shown = true;
@@ -946,6 +1025,7 @@ pub fn init(app: &AppHandle) {
     if let Err(e) = quick::bind(app, &key) {
         crate::elog!("calendar: the quick-add key {key} cannot be had: {e}");
     }
+    widget::sync(app);
 }
 
 /// The text the page or a notification shows for a word, with `{n}` and the like filled in.

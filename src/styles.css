@@ -3642,3 +3642,26 @@ button.cal-q-chip:hover { background: var(--hover); }
 .cal-q-date { height: 22px; font-size: 12px; }
 .cal-q-unsure { display: inline-flex; align-items: center; gap: 5px; color: var(--still); font-size: 12px; }
 .cal-q-ask .ic { color: var(--violet, #b07cff); }
+
+/* Calendar, part 4: the focus timer on a card, time spent, attachments, "Find time" */
+.cal-fbtn { display: inline-flex; align-items: center; gap: 5px; flex: none; height: 28px; padding: 0 10px; font-size: 12px; }
+.cal-fbtn.on { color: var(--blue-hi); background: var(--blue-dim); border-color: transparent; }
+.cal-fbtn.on.rest { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.cal-fclock { font-weight: 600; font-variant-numeric: tabular-nums; }
+.cal-fbtn small { color: var(--text-2); font-size: 11px; }
+.cal-spent { margin: -4px 0 0; }
+.cal-turns { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--text-2); font-size: 12px; }
+.cal-wrap { gap: 4px 14px; }
+.cal-atts { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.cal-att { display: flex; align-items: center; gap: 2px; max-width: 100%; }
+.cal-att-open { display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: 26px; padding: 0 6px; color: var(--text); font: inherit; font-size: 12px; background: none; border: 0; border-radius: var(--r); cursor: pointer; }
+.cal-att-open:hover { background: var(--hover); }
+.cal-att-open span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cal-att-open .ic { flex: none; color: var(--text-2); }
+.cal-attbtn { display: inline-flex; align-items: center; gap: 5px; height: 26px; font-size: 12px; }
+.cal-find { display: flex; flex-direction: column; gap: 10px; width: 380px; max-width: 100%; }
+.cal-gaps { display: flex; flex-direction: column; gap: 2px; max-height: 300px; overflow-y: auto; }
+.cal-gap { display: grid; grid-template-columns: 110px 1fr auto; align-items: center; gap: 8px; height: 30px; padding: 0 10px; color: var(--text); font: inherit; font-size: 12px; text-align: left; background: var(--panel-2); border: 1px solid transparent; border-radius: var(--r); cursor: pointer; }
+.cal-gap:hover, .cal-gap:focus-visible { border-color: var(--blue); }
+.cal-gap span { font-variant-numeric: tabular-nums; }
+.cal-gap small { color: var(--text-3); }

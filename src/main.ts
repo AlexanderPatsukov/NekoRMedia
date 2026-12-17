@@ -13,8 +13,9 @@ import { buildVoice, showVoice, voiceActive } from "./voice/panel";
 import { assistantActive, buildAssistant, showAssistant } from "./assistant/panel";
 import { startAssistantWidget } from "./assistant/widget";
 import { asst, send as sendToAssistant } from "./assistant/chat";
+import { speak as speakAloud } from "./assistant/speech";
 import { cal, startCalendar } from "./calendar/api";
-import { buildCalendar, calendarActive, calendarKey, calendarOpen, showCalendar } from "./calendar/panel";
+import { buildCalendar, calendarActive, calendarDrop, calendarKey, calendarOpen, showCalendar } from "./calendar/panel";
 import { voiceHasHotkey } from "./voice/live";
 import { buildDocs, docsActive, docsConfirmClose, docsDirty, docsDrop, showDocs } from "./office/docs";
 import { buildSheets, sheetsActive, sheetsConfirmClose, sheetsDirty, sheetsDrop, showSheets } from "./office/sheets";
@@ -951,6 +952,7 @@ async function setupDragDrop() {
     if (p.type === "drop" && slidesActive()) return void slidesDrop(p.paths);
     if (p.type === "drop" && browserActive()) return void browserDrop(p.paths);
     if (p.type === "drop" && assistantActive()) return;
+    if (p.type === "drop" && calendarActive()) return void calendarDrop(p.paths, x, y);
     if (p.type === "drop") {
       showDropZone(null);
       const zone = zoneAt(x, y);
@@ -1052,6 +1054,8 @@ emit("project", "selection", "time", "status", "media", "tool");
       if (asst.busy()) return void toast(t("cal.q.busy"));
       void sendToAssistant(t("cal.q.askText", { text }));
     },
+    // the morning summary read aloud, in the voice the Assistant answers in
+    (text, aloud) => aloud && void speakAloud(text),
   );
   // pictures follow the project's autosave rhythm (a Paint never made has none, and must not clear the saved ones)
   setInterval(() => {

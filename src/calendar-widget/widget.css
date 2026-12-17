@@ -1,0 +1,43 @@
+/* The Calendar's widget: a see-through window holding one panel: a head to drag it by, the focus timer, the next
+   event and today's tasks, with a corner to resize it by. The app's colours (styles.css), compact. */
+html, body { background: transparent !important; overflow: hidden; height: 100%; }
+#cw { height: 100%; padding: 6px; box-sizing: border-box; }
+.cw { position: relative; display: flex; flex-direction: column; gap: 10px; height: 100%; box-sizing: border-box; padding: 0 12px 12px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4); overflow: hidden; color: var(--text); font-size: 12px; }
+.cw-head { display: flex; align-items: center; gap: 6px; height: 34px; margin: 0 -6px 0 0; color: var(--text-2); cursor: default; user-select: none; flex: none; }
+.cw-title { flex: 1; color: var(--text); font-size: 12px; }
+.cw-ib { display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--text-2); cursor: pointer; }
+.cw-ib:hover { background: var(--hover); color: var(--text); }
+.cw-ib:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.cw-label { display: block; margin-bottom: 4px; color: var(--text-3); font-size: 11px; }
+.cw-none { margin: 0; color: var(--text-3); }
+
+.cw-focus { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; background: var(--blue-dim); flex: none; }
+.cw-focus.rest { background: color-mix(in srgb, var(--ok) 16%, transparent); }
+.cw-fclock { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.cw-ftext { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.cw-ftext b, .cw-ftext small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cw-ftext small { color: var(--text-2); }
+
+.cw-next { flex: none; }
+.cw-ev { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; width: 100%; padding: 8px 10px; border: 0; border-left: 3px solid var(--blue); border-radius: 6px; background: var(--panel-2); color: var(--text); text-align: left; cursor: pointer; font: inherit; }
+.cw-ev:hover { background: var(--hover); }
+.cw-ev b { grid-column: 1 / -1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
+.cw-when { color: var(--text-2); }
+.cw-count { color: var(--blue-hi); font-variant-numeric: tabular-nums; }
+
+.cw-tasks { display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow-y: auto; }
+.cw-task { display: flex; align-items: center; gap: 6px; min-height: 26px; padding: 0 2px; border-radius: 6px; }
+.cw-task:hover { background: var(--hover); }
+.cw-task input { margin: 0; flex: none; }
+.cw-tt { flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: var(--text); text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; font: inherit; }
+.cw-task small { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.cw-task.done .cw-tt { color: var(--text-3); text-decoration: line-through; }
+.cw-task.urgent .cw-tt { color: var(--danger); }
+.cw-play { width: 22px; height: 22px; opacity: 0; }
+.cw-task:hover .cw-play, .cw-play:focus-visible, .cw-play.on { opacity: 1; }
+.cw-play.on { color: var(--blue-hi); }
+
+.cw-grip { position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; background: linear-gradient(135deg, transparent 50%, var(--line-2) 50%, var(--line-2) 60%, transparent 60%, transparent 72%, var(--line-2) 72%, var(--line-2) 82%, transparent 82%); }
+@media (prefers-reduced-motion: no-preference) {
+  .cw-play { transition: opacity 0.12s; }
+}

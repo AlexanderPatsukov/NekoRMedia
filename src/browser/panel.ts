@@ -1911,6 +1911,13 @@ setOpenUrlHook((url) => {
   return true;
 });
 
+/** A page opened in a new tab here whatever that setting says (a link kept on a Calendar record). */
+export function openInBrowser(url: string) {
+  if (!isTauri()) return void api.openUrl(url);
+  window.dispatchEvent(new CustomEvent("nv-workspace", { detail: "browser" }));
+  void ready.then(() => newTab(url));
+}
+
 // ------------------------------------------------------------------ for AI apps (MCP)
 
 /** what an AI app sees of a tab: never a private one */

@@ -42,6 +42,27 @@ export interface Item {
   deleted: string | null;
   /** a task not done on its day moves to today by itself: the day it was first planned for */
   carriedFrom: string | null;
+  /** the reminder comes back every few minutes until it is answered */
+  nag: boolean;
+  attachments: Attach[];
+}
+export type AttachKind = "file" | "folder" | "link" | "tab" | "doc" | "sheet" | "slides" | "project";
+/** something a record points to: a file or folder, a page, a document, an editing project */
+export interface Attach {
+  kind: AttachKind;
+  title: string;
+  /** a path, or an address for a link or a tab */
+  target: string;
+}
+/** the focus timer: so many minutes of work on a task, then of rest */
+export interface Focus {
+  item: string;
+  title: string;
+  rest: boolean;
+  /** when this turn ends, as Date.now() */
+  ends: number;
+  minutes: number;
+  round: number;
 }
 export interface Cal {
   id: string;
@@ -62,6 +83,15 @@ export interface Settings {
   /** free time is looked for between these ("09:00", "22:00") */
   workFrom: string;
   workTo: string;
+  /** minutes between the repeats of a reminder that keeps at you */
+  nagEvery: number;
+  /** the morning summary: on, at "09:00", read aloud */
+  summary: { on: boolean; at: string; speak: boolean };
+  /** the focus timer's minutes of work and of rest */
+  focusWork: number;
+  focusRest: number;
+  /** the widget over all windows: on, and where it stood */
+  widget: { on: boolean; x: number | null; y: number | null; w: number | null; h: number | null };
 }
 /** what a phrase was understood as */
 export interface Parsed {
@@ -126,7 +156,38 @@ export const cal = {
   quickClose: (back: boolean) => invoke<void>("calendar_quick_close", { back }),
   /** the quick box's phrase handed to the Assistant in the main window */
   quickAsk: (text: string) => invoke<void>("calendar_quick_ask", { text }),
+  /** the focus timer started on a task, or with null stopped */
+  focus: (id: string | null) => invoke<Focus | null>("calendar_focus", { id }),
+  focusState: () => invoke<Focus | null>("calendar_focus_state"),
+  /** the widget over all windows switched on or off */
+  widget: (on: boolean) => invoke<void>("calendar_widget", { on }),
+  /** where the widget stands, in screen pixels */
+  widgetPlace: (x: number, y: number, w: number, hgt: number) => invoke<void>("calendar_widget_place", { x, y, w, h: hgt }),
+  /** the main window with the Calendar, showing the record named */
+  show: (id?: string, occ?: string) => invoke<void>("calendar_show", { id: id ?? null, occ: occ ?? null }),
 };
+
+/** "1 h 40 min", "25 min" */
+export function minText(min: number): string {
+  const hh = Math.floor(min / 60),
+    mm = min % 60;
+  return hh && mm ? t("cal.hMin", { h: hh, m: mm }) : hh ? t("cal.hOnly", { h: hh }) : t("cal.mOnly", { m: mm });
+}
+
+/** a record's title as shown: a birthday with the year known says how old they turn ("Sasha turns 30") */
+export function shownTitle(it: Item, occ?: string | null): string {
+  const title = it.title || t("cal.untitled");
+  const day = occ || it.start;
+  if (it.kind !== "birthday" || !it.birthYear || !day) return title;
+  const n = Number(day.slice(0, 4)) - it.birthYear;
+  return n > 0 ? t("cal.n.turns", { title, n }) : title;
+}
+
+/** "12:05" left of a turn of the focus timer */
+export function clockLeft(ends: number): string {
+  const s = Math.max(0, Math.round((ends - Date.now()) / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
 
 export const calName = (id: string, name: string) => name || (id === "personal" ? t("cal.c.personal") : id === "work" ? t("cal.c.work") : id);
 
@@ -223,6 +284,22 @@ const TEXTS: Record<string, I18nKey> = {
   "cal.t.quit": "cal.t.quit",
   "cal.t.tip": "cal.t.tip",
   "cal.q.title": "cal.q.title",
+  "cal.t.widget": "cal.t.widget",
+  "cal.w.title": "cal.w.title",
+  "cal.f.rest": "cal.f.rest",
+  "cal.f.work": "cal.f.work",
+  "cal.n.ev1": "cal.n.ev1",
+  "cal.n.ev2": "cal.n.ev2",
+  "cal.n.ev5": "cal.n.ev5",
+  "cal.n.task1": "cal.n.task1",
+  "cal.n.task2": "cal.n.task2",
+  "cal.n.task5": "cal.n.task5",
+  "cal.n.moved1": "cal.n.moved1",
+  "cal.n.moved2": "cal.n.moved2",
+  "cal.n.moved5": "cal.n.moved5",
+  "cal.n.sum": "cal.n.sum",
+  "cal.n.sumNone": "cal.n.sumNone",
+  "cal.n.sumBirth": "cal.n.sumBirth",
 };
 function sendTexts() {
   // Rust fills {n}, {title} and the like itself: the placeholders stay as they are
@@ -239,12 +316,13 @@ export interface OpenReq {
 
 /**
  * At the app's start: the words sent to Rust; a notification's or the tray's "open" shows the Calendar (through
- * `show`), the tray's "Quit" closes the window the usual way (`quit`), and the quick box's "Ask the Assistant"
- * brings its phrase here (`ask`).
+ * `show`), the tray's "Quit" closes the window the usual way (`quit`), the quick box's "Ask the Assistant"
+ * brings its phrase here (`ask`) and the morning summary comes to be read aloud (`summary`).
  */
-export async function startCalendar(show: (r: OpenReq) => void, quit: () => void, ask: (text: string) => void) {
+export async function startCalendar(show: (r: OpenReq) => void, quit: () => void, ask: (text: string) => void, summary: (text: string, speak: boolean) => void) {
   sendTexts();
   on("lang", sendTexts);
+  await listen("calendar-summary", (e: { payload: { text: string; speak: boolean } }) => summary(e.payload.text, e.payload.speak));
   await listen("calendar-open", (e: { payload: OpenReq }) => show(e.payload));
   await listen("calendar-quit", () => quit());
   await listen("calendar-ask", (e: { payload: string }) => ask(e.payload));

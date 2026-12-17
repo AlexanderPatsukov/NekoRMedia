@@ -5,8 +5,9 @@ import { listen } from "@tauri-apps/api/event";
 import { getLang, t, type I18nKey } from "../i18n";
 import { comboLabel, comboOf } from "../capconfig";
 import { matchCalendar } from "../keymap";
-import { askName, dialog, field, h, icon, iconButton, toast } from "../ui";
-import { cal, calName, dayStr, isDay, remText, stamp, timeStr, toDate, type Cal, type CalState, type Item, type Occ, type OpenReq, type Settings, type Which } from "./api";
+import { askName, dialog, field, h, icon, iconButton, showMenu, toast } from "../ui";
+import { cal, calName, clockLeft, dayStr, isDay, minText, remText, shownTitle, stamp, timeStr, toDate, type Attach, type Cal, type CalState, type Focus, type Item, type Occ, type OpenReq, type Settings, type Which } from "./api";
+import { attachIcon, attachMenu, fromPath, openAttach } from "./attach";
 import { quickBox } from "./quick";
 import { addDays, chip, dayStart, miniMonth, monthGrid, rangeTitle, timeGrid, viewDays, viewRange, HOUR, type Ctx, type Src, type Target, type View } from "./views";
 
@@ -24,6 +25,7 @@ let addBox: HTMLInputElement;
 let searchBox: HTMLInputElement;
 let titleEl: HTMLElement;
 let viewBtns: HTMLElement;
+let widgetBtn: HTMLButtonElement | null = null;
 /** days "What's next" looks ahead */
 const AHEAD = 60;
 const VIEWS: View[] = ["day", "week", "month", "agenda"];
@@ -46,6 +48,8 @@ let forceCard = false;
 let focusAfter = "";
 
 export const calendarActive = () => shown;
+/** the focus timer as Rust has it (on any task) */
+let focusNow: Focus | null = null;
 
 const locale = () => (getLang() === "ru" ? "ru-RU" : "en-US");
 const p2 = (n: number) => String(n).padStart(2, "0");
@@ -94,6 +98,7 @@ async function reload() {
 }
 
 function drawAll() {
+  widgetBtn?.classList.toggle("on", !!st?.settings.widget.on);
   drawSide();
   drawCenter();
   // the card is left alone while something in it is being typed in
@@ -868,11 +873,56 @@ function fillCard() {
   );
   const ckDone = it.checklist.filter((c) => c.done).length;
 
+  // the focus timer on this task: start, or the clock and stop
+  const mine = focusNow?.item === it.id ? focusNow : null;
+  const focusBtn =
+    it.kind !== "task" ? ""
+    : mine
+      ? h(
+          "button",
+          { class: `btn cal-fbtn on${mine.rest ? " rest" : ""}`, title: t("cal.f.stop"), onclick: () => void cal.focus(null).catch((x) => toast(String(x), "error")) },
+          icon("square", 12),
+          h("span", { class: "cal-fclock", "data-ends": String(mine.ends) }, clockLeft(mine.ends)),
+          h("small", {}, t(mine.rest ? "cal.f.resting" : "cal.f.working")),
+        )
+      : h("button", { class: "btn cal-fbtn", title: t("cal.f.startNote", { n: s.focusWork }), onclick: () => void cal.focus(it.id).catch((x) => toast(String(x), "error")) }, icon("play", 12), t("cal.f.start"));
+  // time spent on it (the focus timer adds to it), against the estimate
+  const spent = it.kind === "task" && it.spent > 0 ? h("p", { class: "as-note cal-spent" }, it.estimate ? t("cal.spentOf", { a: minText(it.spent), b: minText(it.estimate) }) : t("cal.spent", { a: minText(it.spent) })) : "";
+  const nag = h(
+    "label",
+    { class: "cal-check", title: t("cal.nagNote", { n: s.nagEvery }) },
+    h("input", { type: "checkbox", checked: it.nag, onchange: (e: Event) => void change({ nag: (e.target as HTMLInputElement).checked }) }),
+    t("cal.nag"),
+  );
+  // a birthday with the year known: how old they turn next time
+  const turns = it.kind === "birthday" && it.birthYear && start ? h("p", { class: "cal-turns" }, icon("calendar", 13), shownTitle(it, sel?.occ || nextYearly(start))) : "";
+  // what the record points to: opened with a click, added from the menu or by dropping files on the card
+  const setAtt = (a: Attach[]) => void change({ attachments: a });
+  const attBtn = h("button", { class: "btn cal-attbtn" }, icon("paperclip", 13), t("cal.at.add")) as HTMLButtonElement;
+  attBtn.addEventListener("click", () => {
+    const r = attBtn.getBoundingClientRect();
+    showMenu(r.left, r.bottom + 2, attachMenu((a) => addAttach(it, a)));
+  });
+  const atts = h(
+    "div",
+    { class: "cal-atts" },
+    ...it.attachments.map((a, i) =>
+      h(
+        "div",
+        { class: "cal-att" },
+        h("button", { class: "cal-att-open", title: a.target, onclick: () => void openAttach(a) }, attachIcon(a), h("span", {}, a.title || a.target)),
+        iconButton("x", t("cal.at.remove"), () => setAtt(it.attachments.filter((_, j) => j !== i)), "ibtn-sm"),
+      ),
+    ),
+    attBtn,
+  );
+
   card.replaceChildren(
     h(
       "div",
       { class: "cal-card-in" },
-      h("div", { class: "cal-card-h" }, title, iconButton("trash", t("cal.delete"), () => void removeSel())),
+      h("div", { class: "cal-card-h" }, title, focusBtn, iconButton("trash", t("cal.delete"), () => void removeSel())),
+      turns,
       done,
       carriedEl,
       field(t("cal.kind"), kind),
@@ -883,12 +933,41 @@ function fillCard() {
       start ? field(t("cal.reminders"), rems) : h("p", { class: "as-note" }, t("cal.inboxNote")),
       it.kind === "birthday" ? field(t("cal.birthYear"), year) : "",
       h("div", { class: "cal-line" }, field(t("cal.priority"), prio), field(t("cal.calendar"), calSel), it.kind === "task" ? field(t("cal.estimate"), estimate) : ""),
+      spent,
       it.kind === "birthday" ? "" : field(it.checklist.length ? t("cal.checklistN", { d: ckDone, n: it.checklist.length }) : t("cal.checklist"), checks),
       field(t("cal.tags"), tags),
-      start ? wake : "",
+      start ? h("div", { class: "cal-line cal-wrap" }, wake, nag) : "",
       field(t("cal.note"), note),
+      field(t("cal.at.title"), atts),
     ),
   );
+}
+
+/** the coming date of a yearly day ("2027-03-14" for a "1997-03-14" birthday seen in December 2026) */
+function nextYearly(start: string): string {
+  const now = new Date();
+  const md = start.slice(5, 10);
+  const y = now.getFullYear() + (md < dayStr(now).slice(5) ? 1 : 0);
+  return `${y}-${md}`;
+}
+
+function addAttach(it: Item, a: Attach) {
+  const fresh = item(it.id) ?? it;
+  if (fresh.attachments.some((x) => x.kind === a.kind && x.target === a.target)) return;
+  const patch = { attachments: [...fresh.attachments, a] };
+  forceCard = true;
+  void cal.update(it.id, patch).catch((x) => toast(String(x), "error"));
+}
+
+/** Files dropped on the Calendar: on a record's card they are attached to it. */
+export function calendarDrop(paths: string[], x: number, y: number) {
+  const it = sel && item(sel.id);
+  const r = card?.getBoundingClientRect();
+  if (!it || !r || x < r.left || x > r.right || y < r.top || y > r.bottom) return void toast(t("cal.at.dropHere"));
+  const fresh = [...it.attachments];
+  for (const p of paths) if (!fresh.some((a) => a.target === p)) fresh.push(fromPath(p));
+  forceCard = true;
+  void cal.update(it.id, { attachments: fresh }).catch((e) => toast(String(e), "error"));
 }
 
 // ------------------------------------------------------------ new records
@@ -911,6 +990,82 @@ async function create(kind: "event" | "task", titleText = "") {
   } catch (e) {
     toast(String(e), "error");
   }
+}
+
+// ------------------------------------------------------------ free time
+
+/** "Find time": free stretches inside the working hours; a click puts an event in one. */
+function findTime() {
+  const name = h("input", { class: "inp", placeholder: t("cal.titlePh"), spellcheck: true }) as HTMLInputElement;
+  const len = h("select", { class: "sel" }, ...[15, 30, 45, 60, 90, 120, 180].map((m) => h("option", { value: String(m) }, minText(m)))) as HTMLSelectElement;
+  len.value = "60";
+  const RANGES = ["today", "tomorrow", "week", "days7"] as const;
+  const range = h("select", { class: "sel" }, ...RANGES.map((r) => h("option", { value: r }, t(`cal.find.${r}` as I18nKey)))) as HTMLSelectElement;
+  const list = h("div", { class: "cal-gaps" });
+  const span = (): [Date, Date] => {
+    const d0 = dayStart(new Date());
+    switch (range.value) {
+      case "tomorrow":
+        return [addDays(d0, 1), addDays(d0, 2)];
+      case "week": {
+        // to the end of Sunday
+        const left = (7 - d0.getDay()) % 7;
+        return [d0, addDays(d0, left + 1)];
+      }
+      case "days7":
+        return [d0, addDays(d0, 7)];
+      default:
+        return [d0, addDays(d0, 1)];
+    }
+  };
+  const draw = async () => {
+    const [a, b] = span();
+    const minutes = Number(len.value);
+    let gaps;
+    try {
+      gaps = await cal.free(minutes, stamp(a), stamp(b));
+    } catch (e) {
+      return void toast(String(e), "error");
+    }
+    if (!gaps.length) return void list.replaceChildren(h("p", { class: "as-note" }, t("cal.find.none")));
+    list.replaceChildren(
+      ...gaps.map((g) => {
+        const s0 = toDate(g.start);
+        const day = dayStr(s0) === dayStr(new Date()) ? t("cal.today") : s0.toLocaleDateString(locale(), { weekday: "short", day: "numeric", month: "short" });
+        return h(
+          "button",
+          { class: "cal-gap", onclick: () => void put(g.start, minutes) },
+          h("b", {}, day),
+          h("span", {}, `${timeStr(s0)}–${timeStr(toDate(g.end))}`),
+          h("small", {}, minText(g.minutes)),
+        );
+      }),
+    );
+  };
+  const put = async (start: string, minutes: number) => {
+    try {
+      const it = await cal.add({ kind: "event", title: name.value.trim(), start, end: stamp(new Date(toDate(start).getTime() + minutes * 60000)), reminders: null });
+      d.close();
+      sel = { id: it.id };
+      forceCard = true;
+      if (!name.value.trim()) focusAfter = ".cal-ttl";
+      go(view, toDate(start));
+    } catch (e) {
+      toast(String(e), "error");
+    }
+  };
+  len.addEventListener("change", () => void draw());
+  range.addEventListener("change", () => void draw());
+  const body = h(
+    "div",
+    { class: "cal-find" },
+    field(t("cal.find.what"), name),
+    h("div", { class: "cal-line" }, field(t("cal.find.len"), len), field(t("cal.find.when"), range)),
+    h("p", { class: "as-note" }, t("cal.find.hours", { a: st?.settings.workFrom ?? "09:00", b: st?.settings.workTo ?? "22:00" })),
+    list,
+  );
+  const d = dialog(t("cal.find"), body, [h("button", { class: "btn", onclick: () => d.close() }, t("cal.close"))]);
+  void draw();
 }
 
 // ------------------------------------------------------------ settings
@@ -971,10 +1126,43 @@ function openSettings() {
   }) as HTMLInputElement;
   const wFrom = h("input", { class: "inp", type: "time", value: s.workFrom, onchange: () => wFrom.value && set({ workFrom: wFrom.value }) }) as HTMLInputElement;
   const wTo = h("input", { class: "inp", type: "time", value: s.workTo, onchange: () => wTo.value && set({ workTo: wTo.value }) }) as HTMLInputElement;
+  const num = (v: number, min: number, max: number, put: (n: number) => void) => {
+    const el = h("input", { class: "inp cal-num", type: "number", min, max, value: String(v) }) as HTMLInputElement;
+    el.addEventListener("change", () => {
+      const n = Math.round(Number(el.value));
+      if (n >= min && n <= max) put(n);
+      else el.value = String(v);
+    });
+    return el;
+  };
+  const nagEvery = num(s.nagEvery, 1, 120, (n) => set({ nagEvery: n }));
+  const sum = { ...s.summary };
+  const sumOn = h("input", { type: "checkbox", checked: sum.on, onchange: () => ((sum.on = sumOn.checked), set({ summary: { ...sum } })) }) as HTMLInputElement;
+  const sumAt = h("input", { class: "inp", type: "time", value: sum.at, onchange: () => sumAt.value && ((sum.at = sumAt.value), set({ summary: { ...sum } })) }) as HTMLInputElement;
+  const sumSpeak = h("input", { type: "checkbox", checked: sum.speak, onchange: () => ((sum.speak = sumSpeak.checked), set({ summary: { ...sum } })) }) as HTMLInputElement;
+  const fWork = num(s.focusWork, 1, 240, (n) => set({ focusWork: n }));
+  const fRest = num(s.focusRest, 1, 120, (n) => set({ focusRest: n }));
+  const widget = h("input", { type: "checkbox", checked: s.widget.on, onchange: () => void cal.widget(widget.checked).catch((e) => toast(String(e), "error")) }) as HTMLInputElement;
   const body = h(
     "div",
     { class: "as-set cal-set" },
-    h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.reminders")), field(t("cal.set.remind"), remind), field(t("cal.set.dayAt"), dayAt)),
+    h(
+      "section",
+      { class: "as-set-sec" },
+      h("h3", {}, t("cal.set.reminders")),
+      field(t("cal.set.remind"), remind),
+      field(t("cal.set.dayAt"), dayAt),
+      field(t("cal.set.nagEvery"), h("div", { class: "cal-line" }, nagEvery, h("span", {}, t("cal.set.min")))),
+      h("p", { class: "as-note" }, t("cal.set.nagNote")),
+    ),
+    h(
+      "section",
+      { class: "as-set-sec" },
+      h("h3", {}, t("cal.set.summary")),
+      h("div", { class: "cal-line" }, h("label", { class: "cal-check" }, sumOn, t("cal.set.summaryOn")), sumAt),
+      h("label", { class: "cal-check" }, sumSpeak, t("cal.set.summarySpeak")),
+      h("p", { class: "as-note" }, t("cal.set.summaryNote")),
+    ),
     h(
       "section",
       { class: "as-set-sec" },
@@ -992,6 +1180,14 @@ function openSettings() {
     ),
     h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.work")), h("div", { class: "cal-line" }, wFrom, h("span", {}, "–"), wTo), h("p", { class: "as-note" }, t("cal.set.workNote"))),
     h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.tasks")), h("label", { class: "cal-check" }, carry, t("cal.set.carry")), h("p", { class: "as-note" }, t("cal.set.carryNote"))),
+    h(
+      "section",
+      { class: "as-set-sec" },
+      h("h3", {}, t("cal.set.focus")),
+      h("div", { class: "cal-line" }, field(t("cal.set.focusWork"), fWork), field(t("cal.set.focusRest"), fRest)),
+      h("p", { class: "as-note" }, t("cal.set.focusNote")),
+    ),
+    h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.widget")), h("label", { class: "cal-check" }, widget, t("cal.set.widgetOn")), h("p", { class: "as-note" }, t("cal.set.widgetNote"))),
     h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.tray")), h("label", { class: "cal-check" }, tray, t("cal.set.keepInTray")), h("p", { class: "as-note" }, t("cal.set.trayNote"))),
   );
   const d = dialog(t("cal.settings"), body, [h("button", { class: "btn primary", onclick: () => d.close() }, t("cal.close"))]);
@@ -1064,6 +1260,8 @@ export function buildCalendar(): HTMLElement {
         h("span", { class: "grow" }),
         viewBtns,
         searchBox,
+        h("button", { class: "btn", title: t("cal.find.note"), onclick: () => findTime() }, icon("clock", 13), t("cal.find")),
+        (widgetBtn = iconButton("widget", t("cal.w.toggle"), () => void cal.widget(!st?.settings.widget.on).catch((e) => toast(String(e), "error")))),
         iconButton("undo", t("cal.undo"), () => void undo(false)),
         iconButton("settings", t("cal.settings"), openSettings),
       ),
@@ -1073,6 +1271,20 @@ export function buildCalendar(): HTMLElement {
     card,
   );
   void listen("calendar-changed", () => void reload());
+  // the focus timer: started or stopped here, in the widget or by a turn ending; its clock ticks every second
+  const setFocus = (f: Focus | null) => {
+    focusNow = f;
+    if (card) drawCard();
+  };
+  void listen("calendar-focus", (e: { payload: Focus | null }) => setFocus(e.payload));
+  void cal
+    .focusState()
+    .then(setFocus)
+    .catch(() => {});
+  setInterval(() => {
+    if (!shown) return;
+    for (const el of root?.querySelectorAll<HTMLElement>(".cal-fclock[data-ends]") ?? []) el.textContent = clockLeft(Number(el.dataset.ends));
+  }, 1000);
   // the time moves on (the line in the grid, today becoming yesterday at midnight); not while a new event is named
   setInterval(() => shown && !document.activeElement?.closest(".cal-newblk") && void reload(), 60000);
   void reload();
