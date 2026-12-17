@@ -3449,7 +3449,9 @@ span.brp-ext-ic { background: var(--line); }
 /* the Calendar: calendars and missed ones | "What's next" | the chosen record's card */
 .cal { display: grid; grid-template-columns: 230px minmax(0, 1fr) 340px; min-height: 0; min-width: 0; overflow: hidden; background: var(--app); }
 .cal[hidden] { display: none; }
-.cal-side { display: flex; flex-direction: column; gap: 16px; min-height: 0; overflow-y: auto; padding: 12px 10px; background: var(--panel); border-right: 1px solid var(--line); }
+.cal.nocard { grid-template-columns: 230px minmax(0, 1fr) 0; }
+.cal.nocard .cal-card { visibility: hidden; border: 0; }
+.cal-side { display: flex; flex-direction: column; gap: 16px; min-height: 0; overflow-x: hidden; overflow-y: auto; padding: 12px 10px; background: var(--panel); border-right: 1px solid var(--line); }
 .cal-side h3 { display: flex; align-items: center; justify-content: space-between; margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--text-2); }
 .cal-new { display: flex; gap: 6px; }
 .cal-new .btn { display: inline-flex; flex: 1; align-items: center; justify-content: center; gap: 5px; }
@@ -3525,7 +3527,7 @@ span.brp-ext-ic { background: var(--line); }
 .cal-chipr.important .cal-title { font-weight: 600; }
 .cal-chipr.urgent .cal-title { font-weight: 600; color: var(--danger); }
 .cal-chipr .cal-tick { accent-color: var(--c); }
-.cal-row.cal-chipr { min-height: 32px; padding: 4px 10px; font-size: 13px; border-left: 3px solid var(--c); border-radius: 0 6px 6px 0; }
+.cal-row.cal-chipr { min-height: 32px; padding: 4px 10px; font-size: 13px; border-radius: 6px; }
 .cal-row .cal-time { min-width: 84px; font-size: 12px; }
 .cal-carry { flex: none; min-width: 18px; padding: 0 5px; color: var(--text-2); font-size: 11px; text-align: center; background: var(--panel-2); border-radius: 9px; }
 .cal-carry.long { color: #fff; background: var(--danger); }
@@ -3547,24 +3549,29 @@ body.cal-dragging, body.cal-dragging * { cursor: grabbing !important; }
 .cal-allday .cal-chipr { background: color-mix(in srgb, var(--c) 22%, transparent); }
 .cal-gut { position: relative; }
 .cal-gut span { position: absolute; right: 6px; color: var(--text-3); font-size: 10px; transform: translateY(-50%); font-variant-numeric: tabular-nums; }
-.cal-col { position: relative; min-width: 0; border-left: 1px solid var(--line); background-image: linear-gradient(var(--line) 1px, transparent 1px); background-size: 100% 44px; }
+/* hour lines, and fainter half-hour ones to read a quarter against */
+.cal-col { position: relative; min-width: 0; border-left: 1px solid var(--line); background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(color-mix(in srgb, var(--line) 45%, transparent) 1px, transparent 1px); background-position: 0 0, 0 calc(var(--hour, 80px) / 2); background-size: 100% var(--hour, 80px); }
 .cal-col.today { background-color: color-mix(in srgb, var(--blue) 4%, transparent); }
 .cal-now { position: absolute; left: 0; right: 0; z-index: 2; height: 2px; background: var(--danger); pointer-events: none; }
 .cal-now::before { content: ""; position: absolute; top: -4px; left: -5px; width: 10px; height: 10px; background: var(--danger); border-radius: 50%; }
-.cal-blk { position: absolute; z-index: 1; display: flex; flex-direction: column; overflow: hidden; padding: 2px 6px; color: var(--text); font-size: 11px; line-height: 1.3; background: color-mix(in srgb, var(--c) 28%, var(--app)); border-left: 3px solid var(--c); border-radius: 4px; cursor: grab; user-select: none; touch-action: none; }
-.cal-blk:hover { background: color-mix(in srgb, var(--c) 38%, var(--app)); }
+.cal-blk { position: absolute; z-index: 1; display: flex; flex-direction: column; gap: 1px; overflow: hidden; padding: 3px 6px; color: var(--text); font-size: 12px; line-height: 16px; background: color-mix(in srgb, var(--c) 26%, var(--app)); border: 1px solid color-mix(in srgb, var(--c) 55%, var(--app)); border-radius: 4px; cursor: grab; user-select: none; touch-action: none; }
+.cal-blk:hover { background: color-mix(in srgb, var(--c) 36%, var(--app)); }
+/* a block drawn over a longer one: an edge of the grid's own colour keeps the two apart */
+.cal-blk.nested { outline: 1px solid var(--app); }
 .cal-blk.on { z-index: 2; box-shadow: 0 0 0 2px var(--blue-hi); }
 .cal-blk.done { opacity: 0.55; }
 .cal-blk.done b { text-decoration: line-through; }
 .cal-blk.urgent b { color: var(--danger); }
 .cal-blk-t { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .cal-blk-t b { overflow: hidden; font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
-.cal-blk small { color: var(--text-2); font-size: 10px; }
-.cal-blk.short { flex-direction: row; align-items: center; gap: 6px; }
+.cal-blk small { color: color-mix(in srgb, var(--c) 35%, var(--text)); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cal-blk.short { flex-direction: row; align-items: center; gap: 6px; padding-block: 0; }
+.cal-blk.short .cal-blk-t { flex: 0 1 auto; }
+.cal-blk.short small { flex: none; }
 .cal-blk .cal-tick { width: 12px; height: 12px; }
 .cal-rs { position: absolute; left: 0; right: 0; bottom: 0; height: 6px; cursor: ns-resize; }
-.cal-newblk { left: 1px; right: 3px; padding: 3px 6px; background: var(--blue-dim); border: 1px dashed var(--blue); border-left-width: 3px; }
-.cal-newin { height: 22px; margin-top: 2px; font-size: 12px; }
+.cal-newblk { left: 1px; right: 3px; min-height: 30px; padding: 3px 6px; background: var(--blue-dim); border: 1px dashed var(--blue); }
+.cal-newin { height: 22px; margin-top: 0; font-size: 12px; }
 .cal-prev { position: absolute; left: 1px; right: 3px; z-index: 3; background: var(--blue-dim); border: 1px dashed var(--blue); border-radius: 4px; pointer-events: none; }
 
 /* a month */

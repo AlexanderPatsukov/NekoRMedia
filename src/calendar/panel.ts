@@ -10,7 +10,7 @@ import { cal, calName, clockLeft, dayStr, errText, isDay, minText, readOnly, rem
 import { attachIcon, attachMenu, fromPath, openAttach } from "./attach";
 import { dataSection, exportIcs, importIcs, subscribeDialog, subStatus } from "./data";
 import { quickBox } from "./quick";
-import { addDays, chip, dayStart, miniMonth, monthGrid, rangeTitle, timeGrid, viewDays, viewRange, HOUR, type Ctx, type Src, type Target, type View } from "./views";
+import { addDays, chip, dayStart, miniMonth, monthGrid, rangeTitle, setHour, timeGrid, viewDays, viewRange, HOUR, type Ctx, type Src, type Target, type View } from "./views";
 
 let root: HTMLElement | null = null;
 let shown = false;
@@ -727,8 +727,10 @@ function drawCard() {
 
 function fillCard() {
   const it = sel && item(sel.id);
+  // nothing picked: the card's column goes, and the days get its room
+  root?.classList.toggle("nocard", !it || !st);
   if (!it || !st) {
-    card.replaceChildren(h("div", { class: "cal-empty" }, h("p", {}, t("cal.pick"))));
+    card.replaceChildren();
     return;
   }
   const s = st.settings;
@@ -1276,6 +1278,20 @@ export function buildCalendar(): HTMLElement {
   center.addEventListener(
     "wheel",
     (e) => {
+      // Ctrl and the wheel make the hours taller or lower, the time under the pointer staying under it
+      const tg = center.querySelector<HTMLElement>(".cal-tg");
+      if (e.ctrlKey && tg) {
+        e.preventDefault();
+        const body = tg.querySelector<HTMLElement>(".cal-tg-body");
+        const y = e.clientY - (body?.getBoundingClientRect().top ?? 0);
+        const was = HOUR;
+        setHour(HOUR * (e.deltaY < 0 ? 1.15 : 1 / 1.15));
+        if (HOUR === was) return;
+        drawCenter();
+        const now = center.querySelector<HTMLElement>(".cal-tg");
+        if (now) now.scrollTop += (y * HOUR) / was - y;
+        return;
+      }
       // Shift and the wheel go back and forth by days, weeks or months
       if (!e.shiftKey || view === "agenda") return;
       e.preventDefault();
