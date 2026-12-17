@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "calendar-quick",
+  "description": "The Calendar's quick-add box: its own small see-through window, always on top",
+  "windows": ["calendar-quick"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-size",
+    "core:window:allow-set-focus"
+  ]
+}

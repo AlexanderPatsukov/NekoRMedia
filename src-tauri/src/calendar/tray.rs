@@ -30,7 +30,7 @@ pub fn init(app: &AppHandle) {
         }
         b.on_menu_event(|app, e| match e.id().as_ref() {
             "cal-open" => show_main(app, None),
-            "cal-add" => show_main(app, Some(serde_json::json!({ "add": true }))),
+            "cal-add" => super::quick::open(app),
             "cal-quit" => {
                 // the page saves its work and closes the window itself, as when the window is closed
                 show_main(app, None);

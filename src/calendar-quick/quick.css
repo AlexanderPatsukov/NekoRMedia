@@ -1,0 +1,8 @@
+/* The quick-add window: a see-through window holding one panel with the box, its chips and a line of hints. */
+html, body { background: transparent !important; overflow: hidden; }
+#cq { padding: 10px; }
+.cqw { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 10px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.45); }
+.cqw .cal-q-in { height: 38px; padding: 0 12px; font-size: 15px; border-radius: 8px; }
+.cq-foot { display: flex; align-items: center; gap: 8px; color: var(--text-3); font-size: 11px; }
+.cq-foot .grow { flex: 1; }
+.cq-err { color: var(--danger); }

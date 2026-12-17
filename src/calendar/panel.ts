@@ -3,9 +3,11 @@
 // On the right: the chosen record's card, where every change is saved at once. Records are dragged between all of them.
 import { listen } from "@tauri-apps/api/event";
 import { getLang, t, type I18nKey } from "../i18n";
+import { comboLabel, comboOf } from "../capconfig";
 import { matchCalendar } from "../keymap";
 import { askName, dialog, field, h, icon, iconButton, toast } from "../ui";
-import { cal, dayStr, isDay, stamp, timeStr, toDate, type Cal, type CalState, type Item, type Occ, type OpenReq, type Settings, type Which } from "./api";
+import { cal, calName, dayStr, isDay, remText, stamp, timeStr, toDate, type Cal, type CalState, type Item, type Occ, type OpenReq, type Settings, type Which } from "./api";
+import { quickBox } from "./quick";
 import { addDays, chip, dayStart, miniMonth, monthGrid, rangeTitle, timeGrid, viewDays, viewRange, HOUR, type Ctx, type Src, type Target, type View } from "./views";
 
 let root: HTMLElement | null = null;
@@ -47,7 +49,6 @@ export const calendarActive = () => shown;
 
 const locale = () => (getLang() === "ru" ? "ru-RU" : "en-US");
 const p2 = (n: number) => String(n).padStart(2, "0");
-const hmText = (min: number) => `${Math.floor(min / 60)}:${p2(min % 60)}`;
 
 function dayTitle(d: Date): string {
   const today = dayStart(new Date());
@@ -59,22 +60,9 @@ function dayTitle(d: Date): string {
 }
 
 /** "at the start", "15 min before", "1 day before at 9:00" */
-export function remText(off: number, wholeDay: boolean): string {
-  if (wholeDay) {
-    const days = Math.max(0, Math.ceil(off / 1440));
-    const at = hmText(days * 1440 - off);
-    return days === 0 ? t("cal.r.dayAt", { t: at }) : days === 1 ? t("cal.r.dayBefore", { t: at }) : t("cal.r.daysBefore", { n: days, t: at });
-  }
-  if (off === 0) return t("cal.r.atStart");
-  if (off < 0) return t("cal.r.after", { n: -off });
-  if (off % 1440 === 0) return t("cal.r.d", { n: off / 1440 });
-  if (off % 60 === 0) return t("cal.r.h", { n: off / 60 });
-  return t("cal.r.m", { n: off });
-}
 
 const item = (id: string) => st?.items.find((i) => i.id === id);
 const calOf = (it: Item) => st?.calendars.find((c) => c.id === it.calendar) ?? st?.calendars[0];
-const calName = (id: string, name: string) => name || (id === "personal" ? t("cal.c.personal") : id === "work" ? t("cal.c.work") : id);
 const hiddenCal = (it: Item) => !!st?.calendars.find((c) => c.id === it.calendar)?.hidden;
 const visible = (o: Occ) => {
   const it = item(o.id);
@@ -949,6 +937,40 @@ function openSettings() {
   const qTo = h("input", { class: "inp", type: "time", value: q.to, onchange: () => ((q.to = qTo.value || q.to), set({ quiet: { ...q } })) }) as HTMLInputElement;
   const tray = h("input", { type: "checkbox", checked: s.keepInTray, onchange: () => set({ keepInTray: tray.checked }) }) as HTMLInputElement;
   const carry = h("input", { type: "checkbox", checked: s.carry, onchange: () => set({ carry: carry.checked }) }) as HTMLInputElement;
+  // the quick-add key: pressed, not typed; Rust says when another program holds it
+  let key = s.quickKey;
+  const keyShown = () => (key ? comboLabel(key) : "");
+  const setKey = (c: string) => {
+    const was = key;
+    key = c;
+    keyIn.value = keyShown();
+    void cal.settings({ quickKey: c }).catch((e) => {
+      key = was;
+      keyIn.value = keyShown();
+      toast(String(e).includes("taken") ? t("cal.set.quickTaken", { k: comboLabel(c) }) : String(e), "error");
+    });
+  };
+  const keyIn = h("input", {
+    class: "inp grow as-key",
+    readonly: true,
+    value: keyShown(),
+    placeholder: t("cap.hk.none"),
+    onfocus: () => (keyIn.placeholder = t("cap.hk.press")),
+    onblur: () => ((keyIn.placeholder = t("cap.hk.none")), (keyIn.value = keyShown())),
+    onkeydown: (e: KeyboardEvent) => {
+      const bare = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+      if (e.key === "Tab" && bare) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape" && bare) return void keyIn.blur();
+      const c = comboOf(e);
+      if (c === null) return void (keyIn.value = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean).join("+") + "+…");
+      if (!c) return void toast(t("cap.hk.bad"));
+      if (c !== key) setKey(c);
+    },
+  }) as HTMLInputElement;
+  const wFrom = h("input", { class: "inp", type: "time", value: s.workFrom, onchange: () => wFrom.value && set({ workFrom: wFrom.value }) }) as HTMLInputElement;
+  const wTo = h("input", { class: "inp", type: "time", value: s.workTo, onchange: () => wTo.value && set({ workTo: wTo.value }) }) as HTMLInputElement;
   const body = h(
     "div",
     { class: "as-set cal-set" },
@@ -961,6 +983,14 @@ function openSettings() {
       h("div", { class: "cal-line" }, qFrom, h("span", {}, "–"), qTo),
       h("p", { class: "as-note" }, t("cal.set.quietNote")),
     ),
+    h(
+      "section",
+      { class: "as-set-sec" },
+      h("h3", {}, t("cal.set.quick")),
+      field(t("cal.set.quickKey"), h("div", { class: "form-row" }, keyIn, iconButton("x", t("cal.set.quickClear"), () => key && setKey("")))),
+      h("p", { class: "as-note" }, t("cal.set.quickNote")),
+    ),
+    h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.work")), h("div", { class: "cal-line" }, wFrom, h("span", {}, "–"), wTo), h("p", { class: "as-note" }, t("cal.set.workNote"))),
     h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.tasks")), h("label", { class: "cal-check" }, carry, t("cal.set.carry")), h("p", { class: "as-note" }, t("cal.set.carryNote"))),
     h("section", { class: "as-set-sec" }, h("h3", {}, t("cal.set.tray")), h("label", { class: "cal-check" }, tray, t("cal.set.keepInTray")), h("p", { class: "as-note" }, t("cal.set.trayNote"))),
   );
@@ -973,13 +1003,21 @@ export function buildCalendar(): HTMLElement {
   side = h("div", { class: "cal-side" });
   center = h("div", { class: "cal-center" });
   card = h("div", { class: "cal-card" });
-  addBox = h("input", { class: "inp cal-add", placeholder: t("cal.addPh"), spellcheck: true }) as HTMLInputElement;
-  addBox.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") return addBox.blur();
-    if (e.key !== "Enter" || !addBox.value.trim()) return;
-    void create("task", addBox.value.trim());
-    addBox.value = "";
+  const quick = quickBox({
+    calendars: () => st?.calendars ?? [],
+    // a task said without a day goes on today (or the day the view is on), as the box says
+    fill: (it) => (it.kind === "task" && !it.start ? { ...it, start: dayStr(view === "day" ? cursor : new Date()) } : it),
+    saved: (it) => {
+      sel = { id: it.id, occ: it.rrule ? (it.start ?? undefined) : undefined };
+      forceCard = true;
+      void reload();
+    },
+    ask: (text) => void cal.quickAsk(text).catch((e) => toast(String(e), "error")),
+    escape: () => addBox.blur(),
+    error: (m) => toast(m, "error"),
+    placeholder: t("cal.addPh"),
   });
+  addBox = quick.input;
   searchBox = h("input", { class: "inp cal-search", type: "search", placeholder: t("cal.searchPh"), spellcheck: false }) as HTMLInputElement;
   searchBox.addEventListener("input", () => drawCenter());
   searchBox.addEventListener("keydown", (e) => {
@@ -1029,7 +1067,7 @@ export function buildCalendar(): HTMLElement {
         iconButton("undo", t("cal.undo"), () => void undo(false)),
         iconButton("settings", t("cal.settings"), openSettings),
       ),
-      h("div", { class: "cal-head cal-head2" }, addBox),
+      h("div", { class: "cal-head cal-head2" }, quick.el),
       center,
     ),
     card,
