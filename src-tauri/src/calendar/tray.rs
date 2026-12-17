@@ -83,3 +83,85 @@ pub fn refresh(app: &AppHandle) {
         let _ = t.set_tooltip(Some(tip));
     }
 }
+
+// ------------------------------------------------------------ starting with Windows
+
+/// Started with Windows the app goes straight to the tray (`--tray`), so the reminders come without a window.
+#[tauri::command]
+pub fn calendar_autostart(on: Option<bool>) -> Result<bool, String> {
+    if let Some(on) = on {
+        autostart::set(on)?;
+    }
+    Ok(autostart::get())
+}
+
+/// Whether the app was started to stay in the tray.
+pub fn started_to_tray() -> bool {
+    std::env::args().skip(1).any(|a| a == "--tray")
+}
+
+#[cfg(windows)]
+mod autostart {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::*;
+
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    /// the test copy has a name of its own, so a check never touches the installed app's entry
+    const NAME: &str = if cfg!(debug_assertions) { "NekoRMedia (dev)" } else { "NekoRMedia" };
+
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn key(write: bool) -> Result<Key, String> {
+        let mut k = HKEY::default();
+        let sam = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
+        let r = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(RUN), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, sam, None, &mut k, None) };
+        if r == ERROR_SUCCESS {
+            Ok(Key(k))
+        } else {
+            Err(format!("registry: error {}", r.0))
+        }
+    }
+
+    pub fn get() -> bool {
+        let Ok(k) = key(false) else { return false };
+        let mut len = 0u32;
+        unsafe { RegQueryValueExW(k.0, &HSTRING::from(NAME), None, None, None, Some(&mut len)) == ERROR_SUCCESS }
+    }
+
+    pub fn set(on: bool) -> Result<(), String> {
+        let k = key(true)?;
+        if on {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd = format!("\"{}\" --tray", exe.display());
+            let bytes: Vec<u8> = cmd.encode_utf16().chain(std::iter::once(0)).flat_map(|c| c.to_le_bytes()).collect();
+            let r = unsafe { RegSetValueExW(k.0, &HSTRING::from(NAME), None, REG_SZ, Some(&bytes)) };
+            if r != ERROR_SUCCESS {
+                return Err(format!("registry: error {}", r.0));
+            }
+        } else {
+            let r = unsafe { RegDeleteValueW(k.0, &HSTRING::from(NAME)) };
+            if r != ERROR_SUCCESS && r != ERROR_FILE_NOT_FOUND {
+                return Err(format!("registry: error {}", r.0));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod autostart {
+    pub fn get() -> bool {
+        false
+    }
+    pub fn set(_on: bool) -> Result<(), String> {
+        Err("only on Windows".into())
+    }
+}

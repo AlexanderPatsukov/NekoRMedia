@@ -45,6 +45,8 @@ export interface Item {
   /** the reminder comes back every few minutes until it is answered */
   nag: boolean;
   attachments: Attach[];
+  /** the UID it came with from an .ics file or a subscription */
+  uid: string | null;
 }
 export type AttachKind = "file" | "folder" | "link" | "tab" | "doc" | "sheet" | "slides" | "project";
 /** something a record points to: a file or folder, a page, a document, an editing project */
@@ -69,6 +71,28 @@ export interface Cal {
   name: string;
   color: string;
   hidden: boolean;
+  /** a subscription: the .ics address it is read from; its records can only be given reminders */
+  url: string | null;
+  /** hours between two reads (1 to 24) */
+  every: number;
+  /** when it was last read well */
+  fetched: string | null;
+  /** why the last read failed */
+  error: string | null;
+}
+/** what reading an .ics file did */
+export interface Outcome {
+  added: number;
+  updated: number;
+  same: number;
+  removed: number;
+}
+/** a daily copy of the Calendar's file */
+export interface Backup {
+  name: string;
+  /** "2026-12-17"; null: the copy made before the last restore */
+  day: string | null;
+  records: number;
 }
 export interface Settings {
   remind: number[];
@@ -165,7 +189,31 @@ export const cal = {
   widgetPlace: (x: number, y: number, w: number, hgt: number) => invoke<void>("calendar_widget_place", { x, y, w, h: hgt }),
   /** the main window with the Calendar, showing the record named */
   show: (id?: string, occ?: string) => invoke<void>("calendar_show", { id: id ?? null, occ: occ ?? null }),
+  /** records written to an .ics file: those named, or one calendar's, or all; returns how many */
+  exportIcs: (path: string, calendar?: string, ids?: string[]) => invoke<number>("calendar_export", { path, calendar: calendar ?? null, ids: ids ?? null }),
+  importIcs: (path: string, calendar: string) => invoke<Outcome>("calendar_import", { path, calendar }),
+  subscribe: (url: string, name: string, color: string, every: number) => invoke<Cal>("calendar_subscribe", { url, name, color, every }),
+  /** a subscription read again now (the page hears of it through calendar-changed) */
+  subRefresh: (id: string) => invoke<void>("calendar_sub_refresh", { id }),
+  backups: () => invoke<Backup[]>("calendar_backups"),
+  /** a copy put back; returns how many records it holds */
+  restoreBackup: (name: string) => invoke<number>("calendar_backup_restore", { name }),
+  /** starting with Windows into the tray: set (or with null only read) */
+  autostart: (on: boolean | null) => invoke<boolean>("calendar_autostart", { on }),
 };
+
+/** an error from Rust as the page says it */
+export function errText(e: unknown): string {
+  const s = String(e);
+  if (s.includes("read-only")) return t("cal.sub.readOnly");
+  if (s.includes("not an .ics file")) return t("cal.ics.notIcs");
+  return s;
+}
+
+/** whether a record belongs to a subscription (read-only: only reminders of one's own) */
+export function readOnly(it: Item, cals: Cal[]): boolean {
+  return cals.some((c) => c.id === it.calendar && !!c.url);
+}
 
 /** "1 h 40 min", "25 min" */
 export function minText(min: number): string {

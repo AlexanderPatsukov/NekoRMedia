@@ -3665,3 +3665,16 @@ button.cal-q-chip:hover { background: var(--hover); }
 .cal-gap:hover, .cal-gap:focus-visible { border-color: var(--blue); }
 .cal-gap span { font-variant-numeric: tabular-nums; }
 .cal-gap small { color: var(--text-3); }
+/* Calendar, part 5: subscriptions, .ics in and out, the daily copies */
+.cal-cal.sub .ic { flex: none; color: var(--text-3); }
+.cal-cal.failed .ic { color: var(--warn, #e3b341); }
+.cal-ro { display: flex; align-items: center; gap: 6px; margin: 0; padding: 6px 8px; color: var(--text-2); font-size: 12px; background: var(--panel-2); border-radius: 6px; }
+.cal-ro .ic { flex: none; }
+.cal-form { display: flex; flex-direction: column; gap: 10px; width: 400px; max-width: 100%; }
+.cal-file { display: flex; align-items: center; gap: 6px; margin: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cal-err { margin: 0; color: var(--danger); }
+.cal-bks { display: flex; flex-direction: column; gap: 2px; width: 420px; max-width: 100%; max-height: 380px; overflow-y: auto; }
+.cal-bk { display: grid; grid-template-columns: auto 1fr auto auto; align-items: center; gap: 8px; min-height: 32px; padding: 0 4px 0 10px; font-size: 12px; background: var(--panel-2); border-radius: var(--r); }
+.cal-bk span { text-transform: capitalize; }
+.cal-bk small { color: var(--text-3); }
+.cal-bk .btn { height: 26px; font-size: 12px; }
