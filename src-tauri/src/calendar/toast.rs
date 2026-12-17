@@ -68,6 +68,26 @@ pub fn summary_xml(texts: &HashMap<String, String>, msg: &str) -> String {
     )
 }
 
+/// The morning summary: a click (or "Open") shows the Calendar.
+pub fn morning_xml(texts: &HashMap<String, String>, msg: &str) -> String {
+    format!(
+        "<toast launch=\"{a}\"><visual><binding template=\"ToastGeneric\"><text>{}</text></binding></visual><actions><action content=\"{}\" arguments=\"{a}\"/></actions></toast>",
+        esc(msg),
+        esc(&tx(texts, "cal.t.open", "Open")),
+        a = args("today", "", "")
+    )
+}
+
+/// The focus timer's turn (work, then rest): a click opens the task.
+pub fn focus_xml(title: &str, msg: &str, item: &str) -> String {
+    format!(
+        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        args("open", item, ""),
+        esc(msg),
+        esc(title)
+    )
+}
+
 fn plain_xml(msg: &str) -> String {
     format!("<toast><visual><binding template=\"ToastGeneric\"><text>{}</text></binding></visual></toast>", esc(msg))
 }
@@ -86,6 +106,14 @@ pub fn reminder(app: &AppHandle, texts: &HashMap<String, String>, n: &Note, late
 
 pub fn summary(app: &AppHandle, texts: &HashMap<String, String>, msg: &str) {
     show(app, summary_xml(texts, msg), Some("missed".into()), msg);
+}
+
+pub fn morning(app: &AppHandle, texts: &HashMap<String, String>, msg: &str) {
+    show(app, morning_xml(texts, msg), Some("morning".into()), msg);
+}
+
+pub fn focus(app: &AppHandle, title: &str, msg: &str, item: &str) {
+    show(app, focus_xml(title, msg, item), Some("focus".into()), msg);
 }
 
 /// The first time the window goes to the tray: where to turn that off.

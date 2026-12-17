@@ -1209,14 +1209,19 @@ pub fn run() {
             calendar::quick::calendar_quick_open,
             calendar::quick::calendar_quick_close,
             calendar::quick::calendar_quick_ask,
-            calendar::calendar_to_tray
+            calendar::calendar_to_tray,
+            calendar::focus::calendar_focus,
+            calendar::focus::calendar_focus_state,
+            calendar::widget::calendar_widget,
+            calendar::widget::calendar_widget_place,
+            calendar::widget::calendar_show
         ])
         .build(tauri::generate_context!())
         .expect("error while running NekoVideo")
         .run(|app, event| match event {
             // the Player's and the Assistant's widgets (windows of their own) do not outlive the main one
             tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == "main" => {
-                for l in ["music-widget", "assistant-widget", calendar::quick::LABEL] {
+                for l in ["music-widget", "assistant-widget", calendar::quick::LABEL, calendar::widget::LABEL] {
                     if let Some(w) = app.get_webview_window(l) {
                         let _ = w.destroy();
                     }

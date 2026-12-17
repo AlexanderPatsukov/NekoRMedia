@@ -3,7 +3,7 @@
 // new event. Lists elsewhere (the Inbox, Today) use the same dragging, so a task can be dropped on an hour.
 import { getLang, t } from "../i18n";
 import { h, icon } from "../ui";
-import { dayStr, isDay, stamp, timeStr, toDate, type Item, type Occ } from "./api";
+import { dayStr, isDay, shownTitle, stamp, timeStr, toDate, type Item, type Occ } from "./api";
 
 export type View = "day" | "week" | "month" | "agenda";
 /** pixels an hour takes in the grid */
@@ -85,11 +85,11 @@ export function chip(ctx: Ctx, it: Item, o: Occ, withTime = true): HTMLElement {
       style: `--c:${ctx.color(it)}`,
       "data-key": `${it.id}|${o.occ}`,
       tabindex: -1,
-      title: it.title || t("cal.untitled"),
+      title: shownTitle(it, o.occ),
     },
     it.kind === "task" ? tick(ctx, it, o) : h("span", { class: "cal-dot" }),
     withTime && timeText(o) ? h("span", { class: "cal-time" }, timeStr(toDate(o.start))) : "",
-    h("span", { class: "cal-title" }, it.title || t("cal.untitled")),
+    h("span", { class: "cal-title" }, shownTitle(it, o.occ)),
     it.rrule || it.afterDone ? h("span", { class: "cal-ic" }, icon("repeat", 11)) : "",
   );
   const len = o.start && !isDay(o.start) && o.end && !isDay(o.end) ? (toDate(o.end).getTime() - toDate(o.start).getTime()) / 60000 : (it.estimate ?? 60);
@@ -390,7 +390,7 @@ function block(ctx: Ctx, sg: Seg, col: HTMLElement): HTMLElement {
       "data-key": `${it.id}|${o.occ}`,
       tabindex: -1,
     },
-    h("div", { class: "cal-blk-t" }, it.kind === "task" ? tick(ctx, it, o) : "", h("b", {}, it.title || t("cal.untitled")), it.rrule || it.afterDone ? icon("repeat", 11) : ""),
+    h("div", { class: "cal-blk-t" }, it.kind === "task" ? tick(ctx, it, o) : "", h("b", {}, shownTitle(it, o.occ)), it.rrule || it.afterDone ? icon("repeat", 11) : ""),
     h("small", {}, timeText(o)),
   );
   const src: Src = { id: it.id, occ: o.occ, start: o.start, end: o.end };

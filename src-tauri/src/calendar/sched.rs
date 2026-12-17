@@ -2,8 +2,8 @@
 //! clocks or of the time zone is noticed within one), then deals with everything due since it last looked. What was
 //! due while the computer was off or asleep comes as one summary; what falls in the quiet hours waits for their end.
 
-use super::{due, fmt, hm, local_now, next_reminder, parse_time, store, text, toast, tray, Data, Fire, Kind};
-use chrono::{Duration, NaiveDateTime, Timelike};
+use super::{due, fmt, hm, local_now, next_reminder, parse_time, store, text, toast, tray, Data, Fire, Item, Kind, Nag};
+use chrono::{Duration, NaiveDateTime, NaiveTime, Timelike};
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
 use tauri::AppHandle;
@@ -12,6 +12,8 @@ use tauri::AppHandle;
 const LATE_MIN: i64 = 2;
 /// Missed longer ago than this: only in the list, not in the summary.
 const OLD_DAYS: i64 = 7;
+/// "Keep at me" comes back at most this many times.
+const NAG_MAX: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Show {
@@ -48,6 +50,53 @@ fn wakes(d: &Data, f: &Fire) -> bool {
     d.items.iter().any(|i| i.id == f.item && i.wake)
 }
 
+/// A reminder that keeps at the person: the record still wants it (not deleted, not done, still marked).
+fn still_nags(items: &[Item], f: &Fire) -> bool {
+    items.iter().any(|i| i.id == f.item && i.nag && i.deleted.is_none() && !(i.is_task() && i.occ_done(&f.occ)))
+}
+
+/// The "keep at me" reminders whose time has come again; in the quiet hours they wait for the end (unless "wake me").
+fn nags_due(d: &mut Data, now: NaiveDateTime) -> Vec<Fire> {
+    let every = Duration::minutes(i64::from(d.settings.nag_every.clamp(1, 240)));
+    let quiet = in_quiet(d, now);
+    let end = quiet_end(d, now);
+    let woken: Vec<String> = d.items.iter().filter(|i| i.wake).map(|i| i.id.clone()).collect();
+    let items = std::mem::take(&mut d.items);
+    d.sched.nags.retain(|n| still_nags(&items, &n.fire));
+    d.items = items;
+    let mut out = vec![];
+    for n in d.sched.nags.iter_mut().filter(|n| parse_time(&n.fire.at).is_some_and(|t| t <= now)) {
+        if quiet && !woken.contains(&n.fire.item) {
+            if let Some(e) = end {
+                n.fire.at = fmt(e);
+            }
+            continue;
+        }
+        n.count += 1;
+        n.fire.at = fmt(now + every);
+        out.push(Fire { at: fmt(now), ..n.fire.clone() });
+    }
+    d.sched.nags.retain(|n| n.count < NAG_MAX);
+    out
+}
+
+/// Every reminder shown now that is marked "keep at me" starts coming back (one shown again keeps its count).
+fn start_nags(d: &mut Data, out: &[Show], now: NaiveDateTime) {
+    let every = Duration::minutes(i64::from(d.settings.nag_every.clamp(1, 240)));
+    for s in out {
+        let Show::One(f, _) = s else { continue };
+        if d.sched.nags.iter().any(|n| n.fire.item == f.item && n.fire.occ == f.occ) || !still_nags(&d.items, f) {
+            continue;
+        }
+        d.sched.nags.push(Nag { fire: Fire { item: f.item.clone(), occ: f.occ.clone(), at: fmt(now + every) }, count: 0 });
+    }
+}
+
+/// Done, snoozed or opened: it stops coming back.
+pub fn stop_nag(d: &mut Data, item: &str, occ: &str) {
+    d.sched.nags.retain(|n| !(n.fire.item == item && (occ.is_empty() || n.fire.occ == occ)));
+}
+
 /// Everything due since the last look, sorted into what to show now; the state is moved on to `now`.
 pub fn scan(d: &mut Data, now: NaiveDateTime) -> Vec<Show> {
     let last = d.sched.last_scan.as_deref().and_then(parse_time).unwrap_or(now);
@@ -59,6 +108,7 @@ pub fn scan(d: &mut Data, now: NaiveDateTime) -> Vec<Show> {
     d.sched.snoozed = later;
     fires.extend(ready);
     fires.retain(|f| d.items.iter().any(|i| i.id == f.item && i.live()));
+    let again = nags_due(d, now);
 
     let late = now - Duration::minutes(LATE_MIN);
     let old = now - Duration::days(OLD_DAYS);
@@ -86,6 +136,8 @@ pub fn scan(d: &mut Data, now: NaiveDateTime) -> Vec<Show> {
                 d.sched.held.push(f);
             }
         }
+        start_nags(d, &out, now);
+        out.extend(again.into_iter().map(|f| Show::One(f, false)));
         return out;
     }
     let held = std::mem::take(&mut d.sched.held);
@@ -100,6 +152,8 @@ pub fn scan(d: &mut Data, now: NaiveDateTime) -> Vec<Show> {
         n => out.push(Show::Missed(n)),
     }
     out.extend(fresh.into_iter().map(|f| Show::One(f, false)));
+    start_nags(d, &out, now);
+    out.extend(again.into_iter().map(|f| Show::One(f, false)));
     out
 }
 
@@ -114,6 +168,8 @@ pub fn next_look(d: &Data, now: NaiveDateTime) -> Option<NaiveDateTime> {
         }
     };
     sooner(d.sched.snoozed.iter().filter_map(|f| parse_time(&f.at)).min());
+    sooner(d.sched.nags.iter().filter_map(|n| parse_time(&n.fire.at)).min());
+    sooner(summary_next(d, now));
     if !d.sched.held.is_empty() {
         sooner(quiet_end(d, now));
     }
@@ -133,6 +189,80 @@ pub fn reminders_word(texts: &HashMap<String, String>, n: usize) -> String {
         ("cal.n.rem5", "reminders")
     };
     text(texts, key, en, &[])
+}
+
+/// A word with its number by the Russian forms (key + "1", "2" or "5"), "{n}" filled in.
+pub fn counted(texts: &HashMap<String, String>, n: usize, key: &str, en1: &str, en5: &str) -> String {
+    let (m10, m100) = (n % 10, n % 100);
+    let (form, en) = if m10 == 1 && m100 != 11 {
+        ("1", en1)
+    } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
+        ("2", en5)
+    } else {
+        ("5", en5)
+    };
+    text(texts, &format!("{key}{form}"), en, &[("n", n.to_string())])
+}
+
+// ------------------------------------------------------------ the morning summary
+
+/// When the summary comes next: its hour today if not shown yet, else tomorrow's.
+fn summary_next(d: &Data, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    let s = &d.settings.summary;
+    let at = hm(&s.at).filter(|_| s.on)?;
+    let today = now.date().and_hms_opt(at / 60, at % 60, 0)?;
+    let shown = d.sched.summary_day.as_deref() == Some(now.date().format("%Y-%m-%d").to_string().as_str());
+    Some(if shown || today <= now { today + Duration::days(1) } else { today })
+}
+
+/// Once a day, at its hour or at the first look after it (the computer was off), outside the quiet hours: the day's
+/// events, tasks (those moved from earlier days counted apart) and birthdays as one line.
+pub fn morning(d: &mut Data, now: NaiveDateTime) -> Option<String> {
+    let s = &d.settings.summary;
+    let at = hm(&s.at).filter(|_| s.on)?;
+    let day = now.date().format("%Y-%m-%d").to_string();
+    if now.hour() * 60 + now.minute() < at || d.sched.summary_day.as_deref() == Some(day.as_str()) || in_quiet(d, now) {
+        return None;
+    }
+    d.sched.summary_day = Some(day);
+    Some(summary_text(d, now))
+}
+
+pub fn summary_text(d: &Data, now: NaiveDateTime) -> String {
+    let from = now.date().and_time(NaiveTime::MIN);
+    let to = from + Duration::minutes(24 * 60 - 1);
+    let (mut events, mut tasks, mut moved, mut births) = (0, 0, 0, vec![]);
+    for it in d.items.iter().filter(|i| i.deleted.is_none()) {
+        for o in it.occs(from, to, 50) {
+            match it.kind {
+                Kind::Event => events += 1,
+                Kind::Birthday => births.push(it.title.clone()),
+                Kind::Task if !o.done => {
+                    tasks += 1;
+                    if it.carried_from.is_some() {
+                        moved += 1;
+                    }
+                }
+                Kind::Task => {}
+            }
+        }
+    }
+    let t = &d.texts;
+    let mut parts = vec![];
+    if events > 0 {
+        parts.push(counted(t, events, "cal.n.ev", "{n} event", "{n} events"));
+    }
+    if tasks > 0 {
+        parts.push(counted(t, tasks, "cal.n.task", "{n} task", "{n} tasks"));
+    }
+    if moved > 0 {
+        parts.push(counted(t, moved, "cal.n.moved", "{n} moved from earlier days", "{n} moved from earlier days"));
+    }
+    let mut msg = if parts.is_empty() { text(t, "cal.n.sumNone", "Nothing planned for today", &[]) } else { text(t, "cal.n.sum", "Today: {list}", &[("list", parts.join(", "))]) };
+    if !births.is_empty() {
+        msg = format!("{msg}. {}", text(t, "cal.n.sumBirth", "Birthday: {names}", &[("names", births.join(", "))]));
+    }
+    msg
 }
 
 /// "in 15 min, 15:00–16:30", "tomorrow, 9:00", "all day".
@@ -195,7 +325,7 @@ pub fn note_for(d: &Data, f: &Fire, now: NaiveDateTime) -> Option<Note> {
         }
     }
     let body: String = it.note.lines().filter(|l| !l.trim().is_empty()).take(2).collect::<Vec<_>>().join("\n").chars().take(160).collect();
-    Some(Note { item: it.id.clone(), occ: f.occ.clone(), title, when: when_text(&d.texts, &f.occ, end.as_deref(), now), body, task: it.kind == Kind::Task, urgent: it.priority >= 2 })
+    Some(Note { item: it.id.clone(), occ: f.occ.clone(), title, when: when_text(&d.texts, &f.occ, end.as_deref(), now), body, task: it.kind == Kind::Task, urgent: it.priority >= 2 || it.nag })
 }
 
 // ------------------------------------------------------------ the thread
@@ -219,9 +349,10 @@ pub fn start(app: AppHandle) {
                 let n = if let Show::One(f, _) = &s { note_for(d, f, now) } else { None };
                 (s, n)
             }).collect();
-            Ok((notes, next_look(d, now), d.texts.clone(), moved))
+            let day = morning(d, now).map(|m| (m, d.settings.summary.speak));
+            Ok((notes, next_look(d, now), d.texts.clone(), moved || day.is_some(), day))
         });
-        let Ok((notes, next, texts, moved)) = r else {
+        let Ok((notes, next, texts, moved, day)) = r else {
             std::thread::sleep(std::time::Duration::from_secs(5));
             continue;
         };
@@ -237,9 +368,14 @@ pub fn start(app: AppHandle) {
                 _ => {}
             }
         }
+        if let Some((msg, speak)) = day {
+            toast::morning(&app, &texts, &msg);
+            let _ = tauri::Emitter::emit(&app, "calendar-summary", serde_json::json!({ "text": msg, "speak": speak }));
+        }
+        let focus_in = super::focus::tick(&app);
         tray::refresh(&app);
         // at most a minute, so a jump of the clock (sleep, a new time zone) is seen soon
-        let wait = next.map(|t| (t - local_now()).num_milliseconds().clamp(200, 60_000)).unwrap_or(60_000) as u64;
+        let wait = next.map(|t| (t - local_now()).num_milliseconds().clamp(200, 60_000)).unwrap_or(60_000).min(focus_in.unwrap_or(60_000).max(200)) as u64;
         let (m, c) = &WAKE;
         let g = m.lock().unwrap_or_else(|e| e.into_inner());
         let (mut g, _) = c.wait_timeout_while(g, std::time::Duration::from_millis(wait), |woken| !*woken).unwrap_or_else(|e| e.into_inner());
@@ -252,11 +388,20 @@ pub fn start(app: AppHandle) {
 pub fn act(app: &AppHandle, act: &str, item: &str, occ: &str, choice: &str) {
     let now = local_now();
     match act {
-        "open" => super::show_main(app, Some(serde_json::json!({ "id": item, "occ": occ }))),
+        "open" => {
+            let _ = store::with(|d| {
+                stop_nag(d, item, occ);
+                Ok(())
+            });
+            store::save();
+            super::show_main(app, Some(serde_json::json!({ "id": item, "occ": occ })));
+        }
+        "today" => super::show_main(app, Some(serde_json::json!({}))),
         "missed" => super::show_main(app, Some(serde_json::json!({ "missed": true }))),
         "done" => {
             let one = !occ.is_empty();
             let r = store::undoable(|d| {
+                stop_nag(d, item, occ);
                 let occ = (one && d.items.iter().any(|i| i.id == item && i.rrule.is_some())).then_some(occ);
                 super::set_done(d, item, true, occ, now)
             });
@@ -270,6 +415,7 @@ pub fn act(app: &AppHandle, act: &str, item: &str, occ: &str, choice: &str) {
         "snooze" => {
             let _ = store::with(|d| {
                 let at = snooze_until(choice, d.settings.day_at, now);
+                stop_nag(d, item, occ);
                 d.sched.snoozed.retain(|f| !(f.item == item && f.occ == occ));
                 d.sched.snoozed.push(Fire { item: item.into(), occ: occ.into(), at: fmt(at) });
                 Ok(())
@@ -359,6 +505,72 @@ mod tests {
         assert!(scan(&mut d, dt("2027-01-04T10:04")).is_empty());
         assert!(matches!(&scan(&mut d, dt("2027-01-04T10:05"))[..], [Show::One(f, false)] if f.item == a));
         assert_eq!(snooze_until("tomorrow", 540, dt("2027-01-04T22:00")), dt("2027-01-05T09:00"));
+    }
+
+    #[test]
+    fn keeps_at_you_until_answered() {
+        let mut d = Data::default();
+        d.sched.last_scan = Some("2027-01-04T09:59".into());
+        let a = add(&mut d, Item { title: "pills".into(), kind: Kind::Task, start: Some("2027-01-04T10:00".into()), reminders: Some(vec![0]), nag: true, ..Default::default() }, dt("2027-01-01T00:00")).id;
+        assert_eq!(scan(&mut d, dt("2027-01-04T10:00")).len(), 1);
+        assert_eq!(next_look(&d, dt("2027-01-04T10:00")), Some(dt("2027-01-04T10:05")));
+        assert!(scan(&mut d, dt("2027-01-04T10:04")).is_empty());
+        assert!(matches!(&scan(&mut d, dt("2027-01-04T10:05"))[..], [Show::One(f, false)] if f.item == a));
+        // every 5 minutes, at most 12 times
+        let mut t = dt("2027-01-04T10:05");
+        let mut n = 1;
+        for _ in 0..20 {
+            t += Duration::minutes(5);
+            n += scan(&mut d, t).len();
+        }
+        assert_eq!(n, NAG_MAX as usize);
+        assert!(d.sched.nags.is_empty());
+        // Done stops it
+        d.sched.last_scan = Some("2027-01-05T09:59".into());
+        let b = add(&mut d, Item { title: "call".into(), kind: Kind::Task, start: Some("2027-01-05T10:00".into()), reminders: Some(vec![0]), nag: true, ..Default::default() }, dt("2027-01-01T00:00")).id;
+        scan(&mut d, dt("2027-01-05T10:00"));
+        crate::calendar::set_done(&mut d, &b, true, None, dt("2027-01-05T10:01")).unwrap();
+        assert!(scan(&mut d, dt("2027-01-05T10:05")).is_empty());
+        // Snooze stops it too
+        d.sched.last_scan = Some("2027-01-06T09:59".into());
+        let c = add(&mut d, Item { title: "x".into(), start: Some("2027-01-06T10:00".into()), reminders: Some(vec![0]), nag: true, ..Default::default() }, dt("2027-01-01T00:00")).id;
+        scan(&mut d, dt("2027-01-06T10:00"));
+        stop_nag(&mut d, &c, "2027-01-06T10:00");
+        assert!(scan(&mut d, dt("2027-01-06T10:05")).is_empty());
+        // in the quiet hours it waits for their end
+        d.settings.quiet = Quiet { on: true, from: "23:00".into(), to: "08:00".into() };
+        d.sched.last_scan = Some("2027-01-06T22:59".into());
+        let q = add(&mut d, Item { title: "q".into(), start: Some("2027-01-06T22:59".into()), reminders: Some(vec![0]), nag: true, ..Default::default() }, dt("2027-01-01T00:00")).id;
+        d.sched.last_scan = Some("2027-01-06T22:58".into());
+        assert_eq!(scan(&mut d, dt("2027-01-06T22:59")).len(), 1);
+        assert!(scan(&mut d, dt("2027-01-06T23:04")).is_empty());
+        assert!(d.sched.nags.iter().any(|n| n.fire.item == q && n.fire.at == "2027-01-07T08:00"));
+    }
+
+    #[test]
+    fn the_morning_summary() {
+        let mut d = Data::default();
+        d.sched.last_scan = Some("2027-01-04T07:00".into());
+        let now = dt("2027-01-04T08:30");
+        add(&mut d, Item { title: "call".into(), start: Some("2027-01-04T15:00".into()), ..Default::default() }, now);
+        add(&mut d, Item { title: "standup".into(), start: Some("2027-01-03T10:00".into()), rrule: Some("FREQ=DAILY".into()), ..Default::default() }, now);
+        add(&mut d, Item { title: "wash".into(), kind: Kind::Task, start: Some("2027-01-04".into()), ..Default::default() }, now);
+        add(&mut d, Item { title: "old".into(), kind: Kind::Task, start: Some("2027-01-04".into()), carried_from: Some("2027-01-02".into()), ..Default::default() }, now);
+        add(&mut d, Item { title: "done".into(), kind: Kind::Task, start: Some("2027-01-04".into()), done: true, ..Default::default() }, now);
+        add(&mut d, Item { title: "Sasha".into(), kind: Kind::Birthday, start: Some("2000-01-04".into()), rrule: Some("FREQ=YEARLY".into()), ..Default::default() }, now);
+        // not before its hour, then once
+        assert_eq!(morning(&mut d, now), None);
+        assert_eq!(summary_next(&d, now), Some(dt("2027-01-04T09:00")));
+        assert_eq!(morning(&mut d, dt("2027-01-04T09:00")).as_deref(), Some("Today: 2 events, 2 tasks, 1 moved from earlier days. Birthday: Sasha"));
+        assert_eq!(morning(&mut d, dt("2027-01-04T12:00")), None);
+        assert_eq!(summary_next(&d, dt("2027-01-04T12:00")), Some(dt("2027-01-05T09:00")));
+        // the computer was off at 9: it comes at the first look after
+        assert!(morning(&mut d, dt("2027-01-05T13:40")).is_some());
+        // off: never
+        d.settings.summary.on = false;
+        assert_eq!(morning(&mut d, dt("2027-01-06T09:00")), None);
+        let ru: HashMap<String, String> = [("cal.n.ev1", "{n} событие"), ("cal.n.ev2", "{n} события"), ("cal.n.ev5", "{n} событий")].into_iter().map(|(a, b)| (a.into(), b.into())).collect();
+        assert_eq!([1, 3, 5, 21].map(|n| counted(&ru, n, "cal.n.ev", "", "")), ["1 событие", "3 события", "5 событий", "21 событие"]);
     }
 
     #[test]
