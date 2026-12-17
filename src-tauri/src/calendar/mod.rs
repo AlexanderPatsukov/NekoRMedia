@@ -153,7 +153,6 @@ pub struct Settings {
     pub quiet: Quiet,
     /// closing the window hides it in the tray while reminders are ahead
     pub keep_in_tray: bool,
-    pub tray_hint_shown: bool,
     /// tasks not done on their day move to today by themselves
     pub carry: bool,
     /// the key that opens the quick-add window anywhere in Windows ("Ctrl+Alt+KeyN"; "" none)
@@ -176,7 +175,6 @@ impl Default for Settings {
             day_at: 9 * 60,
             quiet: Quiet::default(),
             keep_in_tray: true,
-            tray_hint_shown: false,
             carry: true,
             quick_key: "Ctrl+Alt+KeyN".into(),
             work_from: "09:00".into(),
@@ -1029,24 +1027,14 @@ pub fn calendar_missed_clear(app: AppHandle) -> Result<()> {
 #[tauri::command]
 pub fn calendar_to_tray(app: AppHandle) -> Result<bool> {
     let now = local_now();
-    let (keep, first, texts) = with(|d| {
-        // the widget and a running focus timer live on with the window closed too
-        let keep = d.settings.keep_in_tray && (next_reminder(d, now).is_some() || d.settings.widget.on || focus::running());
-        let first = keep && !d.settings.tray_hint_shown;
-        if first {
-            d.settings.tray_hint_shown = true;
-        }
-        Ok((keep, first, d.texts.clone()))
-    })?;
+    // the widget and a running focus timer live on with the window closed too; going to the tray says nothing (a
+    // notification about it was only noise)
+    let keep = with(|d| Ok(d.settings.keep_in_tray && (next_reminder(d, now).is_some() || d.settings.widget.on || focus::running())))?;
     if !keep {
         return Ok(false);
     }
     if let Some(w) = app.get_webview_window("main") {
         w.hide().map_err(|e| e.to_string())?;
-    }
-    if first {
-        store::save();
-        toast::hint(&app, &texts);
     }
     Ok(true)
 }
