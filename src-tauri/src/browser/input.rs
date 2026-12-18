@@ -27,6 +27,13 @@ pub enum Step {
     Keys {
         keys: String,
     },
+    /// keys pressed and left held (a game moves while an arrow is down); `Up` lets them go
+    Down {
+        keys: String,
+    },
+    Up {
+        keys: String,
+    },
     Wheel {
         x: f64,
         y: f64,
@@ -155,20 +162,31 @@ pub fn calls(step: &Step) -> Result<Vec<(&'static str, Value)>, String> {
         Step::Keys { keys } => {
             let mut v = Vec::new();
             for k in parse_keys(keys)? {
-                let mut down = json!({ "type": if k.text.is_empty() { "rawKeyDown" } else { "keyDown" }, "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk, "nativeVirtualKeyCode": k.vk });
-                if !k.text.is_empty() {
-                    down["text"] = json!(k.text);
-                    down["unmodifiedText"] = json!(k.text);
-                }
-                if let Some(c) = k.command {
-                    down["commands"] = json!([c]);
-                }
-                v.push((K, down));
-                v.push((K, json!({ "type": "keyUp", "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk, "nativeVirtualKeyCode": k.vk })));
+                v.push((K, key_down(&k)));
+                v.push((K, key_up(&k)));
             }
             v
         }
+        Step::Down { keys } => parse_keys(keys)?.iter().map(|k| (K, key_down(k))).collect(),
+        // let go in the other order, the way fingers do
+        Step::Up { keys } => parse_keys(keys)?.iter().rev().map(|k| (K, key_up(k))).collect(),
     })
+}
+
+fn key_down(k: &Key) -> Value {
+    let mut down = json!({ "type": if k.text.is_empty() { "rawKeyDown" } else { "keyDown" }, "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk, "nativeVirtualKeyCode": k.vk });
+    if !k.text.is_empty() {
+        down["text"] = json!(k.text);
+        down["unmodifiedText"] = json!(k.text);
+    }
+    if let Some(c) = k.command {
+        down["commands"] = json!([c]);
+    }
+    down
+}
+
+fn key_up(k: &Key) -> Value {
+    json!({ "type": "keyUp", "modifiers": k.modifiers, "key": k.key, "code": k.code, "windowsVirtualKeyCode": k.vk, "nativeVirtualKeyCode": k.vk })
 }
 
 #[cfg(test)]
@@ -201,6 +219,11 @@ mod tests {
         assert_eq!(k[0].1["type"], "keyDown");
         assert_eq!(k[0].1["text"], "\r");
         assert_eq!(k[1].1["type"], "keyUp");
+        // held keys: all down, then all up in the other order
+        let d = calls(&Step::Down { keys: "ArrowRight ArrowUp".into() }).unwrap();
+        assert_eq!(d.iter().map(|c| (c.1["type"].as_str().unwrap(), c.1["key"].as_str().unwrap())).collect::<Vec<_>>(), vec![("rawKeyDown", "ArrowRight"), ("rawKeyDown", "ArrowUp")]);
+        let u = calls(&Step::Up { keys: "ArrowRight ArrowUp".into() }).unwrap();
+        assert_eq!(u.iter().map(|c| (c.1["type"].as_str().unwrap(), c.1["key"].as_str().unwrap())).collect::<Vec<_>>(), vec![("keyUp", "ArrowUp"), ("keyUp", "ArrowRight")]);
         let t = calls(&Step::Text { text: "котик".into() }).unwrap();
         assert_eq!(t[0], ("Input.insertText", json!({ "text": "котик" })));
         let all = [Step::Move { x: 0.0, y: 0.0 }, Step::Wheel { x: 1.0, y: 1.0, dx: 0.0, dy: 300.0 }, Step::Keys { keys: "Ctrl+V".into() }];

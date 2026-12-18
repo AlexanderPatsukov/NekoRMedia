@@ -335,7 +335,7 @@ export interface Read {
   pictures: { n: number; w: number; h: number; alt: string; inView: boolean }[];
   text: string;
 }
-export type Step = { kind: "click"; x: number; y: number; button?: string; count?: number } | { kind: "move"; x: number; y: number } | { kind: "text"; text: string } | { kind: "keys"; keys: string } | { kind: "wheel"; x: number; y: number; dx: number; dy: number };
+export type Step = { kind: "click"; x: number; y: number; button?: string; count?: number } | { kind: "move"; x: number; y: number } | { kind: "text"; text: string } | { kind: "keys"; keys: string } | { kind: "down"; keys: string } | { kind: "up"; keys: string } | { kind: "wheel"; x: number; y: number; dx: number; dy: number };
 
 const J = JSON.stringify;
 export const page = {
