@@ -3,6 +3,7 @@
 import { invoke } from "../applog";
 import { isTauri } from "../backend";
 import type { ToolCall } from "../browser/ai";
+import type { Shown } from "./tools";
 
 /** One entry of a talk, as the person sees it and as it goes to the model. */
 export type Entry =
@@ -30,7 +31,7 @@ export type Entry =
       /** only for the person (the talk was squeezed): never sent to the model */
       note?: boolean;
     }
-  | { role: "tool"; id: string; name: string; args: string; result: string; line: string; ok: boolean; at: number; old?: boolean; image?: string };
+  | { role: "tool"; id: string; name: string; args: string; result: string; line: string; ok: boolean; at: number; old?: boolean; image?: string; shown?: Shown };
 export interface Chat {
   id: string;
   title: string;

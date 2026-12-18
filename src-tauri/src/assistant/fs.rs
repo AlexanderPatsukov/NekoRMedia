@@ -629,6 +629,35 @@ pub async fn assistant_fs_stat(path: String, from: Option<String>) -> Result<Val
     .await
 }
 
+/// A picture file as a data URL, to show it to the person in the talk (the model does not get it).
+#[tauri::command]
+pub async fn assistant_fs_picture(path: String) -> Result<Value> {
+    off(move || {
+        let p = expand(&path);
+        let mime = picture_mime(&p).ok_or_else(|| format!("{} is not a picture (png, jpg, webp, gif, bmp)", p.display()))?;
+        let len = std::fs::metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?.len();
+        if len > 40 * 1024 * 1024 {
+            return Err(format!("{} is too big to show ({} MB)", p.display(), len / 1024 / 1024));
+        }
+        let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        use base64::Engine;
+        Ok(json!({ "path": p.display().to_string(), "data": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)) }))
+    })
+    .await
+}
+
+/// The kind of a picture file by its name, for a data URL.
+pub fn picture_mime(p: &std::path::Path) -> Option<&'static str> {
+    match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" | "jfif" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub async fn assistant_fs_list(path: String, max: Option<usize>) -> Result<Value> {
     off(move || list(&expand(&path), max.unwrap_or(200).min(1000))).await
