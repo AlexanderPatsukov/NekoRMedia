@@ -1117,6 +1117,7 @@ pub fn run() {
             assistant::fs::assistant_fs_stat,
             assistant::fs::assistant_fs_list,
             assistant::fs::assistant_fs_read,
+            assistant::fs::assistant_fs_picture,
             assistant::fs::assistant_fs_search,
             assistant::fs::assistant_fs_write,
             assistant::fs::assistant_fs_lines,
