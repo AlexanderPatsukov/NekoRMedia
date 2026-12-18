@@ -386,19 +386,33 @@ const PAGE: ATool[] = [
   {
     name: "page_key",
     group: "browser",
-    description: 'Presses keys on a page, where its keyboard focus is: "Enter", "Tab", "Escape", "ArrowDown", "PageDown", "Ctrl+A", "Shift+Tab"; several one after another with spaces between ("Tab Tab Enter"). Enter in a form or a chat box sends it and asks the person first.',
-    parameters: obj({ keys: str("the keys"), ...tabArg }, ["keys"]),
+    description:
+      'Presses keys on a page, where its keyboard focus is: "Enter", "Tab", "Escape", "ArrowDown", "PageDown", "Ctrl+A", "Shift+Tab"; several one after another with spaces between ("Tab Tab Enter"). Enter in a form or a chat box sends it and asks the person first. Games: a key pressed this way is let go at once, and a game moves only while a key is held, so give hold (milliseconds): the keys are then held down together for that long ("ArrowRight" with hold 800 walks right; "ArrowRight ArrowUp" with hold 500 jumps to the right). Click the game first so it has the keyboard, and look at page_screenshot after each move: page_read does not see what a game draws.',
+    parameters: obj({ keys: str("the keys"), hold: int("games: hold the keys down together for this many milliseconds (50 to 5000)"), ...tabArg }, ["keys"]),
     async run(a, ctx) {
       const tab = await tabOf(a, ctx);
       const keys = optStr(a, "keys") ?? "";
+      const hold = optNum(a, "hold");
       const f = await page.focused(tab.id).catch(() => null);
       await allowed(ctx, tab, "key", f, { keys });
       (await browser()).bring(tab.id);
+      if (hold !== undefined && hold > 0) {
+        const ms = Math.round(Math.min(5000, Math.max(50, hold)));
+        await page.input(tab.id, [{ kind: "down", keys }]);
+        // the keys are let go even when the wait is cut short, or the game keeps walking
+        try {
+          await pause(ms);
+        } finally {
+          await page.input(tab.id, [{ kind: "up", keys }]);
+        }
+        await pause(150);
+        return { held: keys, ms };
+      }
       await page.input(tab.id, [{ kind: "keys", keys }]);
       await pause(250);
       return { pressed: keys };
     },
-    line: (a) => tt("as.line.key", { k: String(a.keys ?? "") }),
+    line: (a) => (optNum(a, "hold") ? tt("as.line.keyHold", { k: String(a.keys ?? ""), s: (Math.min(5000, Math.max(50, Number(a.hold))) / 1000).toFixed(1) }) : tt("as.line.key", { k: String(a.keys ?? "") })),
   },
   {
     name: "page_scroll",
