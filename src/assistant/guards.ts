@@ -84,7 +84,8 @@ export async function guardBefore(name: string, a: Json, read: boolean): Promise
 
   switch (name) {
     case "screen_shot": {
-      if (typeof a.save === "string" && a.save) return null;
+      // a closer look, another monitor, or the notes in it: not the picture already in sight
+      if ((typeof a.save === "string" && a.save) || a.region !== undefined || a.notes === true || (typeof a.monitor === "string" && a.monitor)) return null;
       const w = num(a.window);
       const k = String(w ?? "");
       const prev = st.shots.get(k);
