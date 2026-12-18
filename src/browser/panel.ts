@@ -205,16 +205,21 @@ coverTarget({
     if (!shown || !x || ownPage(x)) return null;
     return invoke<string>("browser_capture", { id: x.id });
   },
+  // a menu or a dialog can open before the Browser tab was ever opened: there is no picture element yet then
   hide: (pic) => {
     picture = pic;
-    picEl.src = pic ?? "";
-    picEl.hidden = !pic || ownPage(cur());
+    if (picEl) {
+      picEl.src = pic ?? "";
+      picEl.hidden = !pic || ownPage(cur());
+    }
     syncShown();
   },
   show: () => {
     picture = null;
-    picEl.hidden = true;
-    picEl.removeAttribute("src");
+    if (picEl) {
+      picEl.hidden = true;
+      picEl.removeAttribute("src");
+    }
     syncShown();
   },
 });
