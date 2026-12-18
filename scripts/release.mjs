@@ -5,7 +5,7 @@
 // 2. sets the version in package.json, src-tauri/Cargo.toml, src-tauri/tauri.conf.json and src-tauri/Cargo.lock,
 //    commits "Release vX.Y.Z" and tags vX.Y.Z
 // 3. builds the signed installer (npm run app:build with the update artifacts on, the key read from
-//    F:\HardCoding\nekormedia-updater\ or NEKORMEDIA_UPDATER_DIR, never printed)
+//    F:\SelfCode\nekormedia-updater\ or NEKORMEDIA_UPDATER_DIR, never printed)
 // 4. makes the portable zip (the program as NekoRMedia.exe and the files the installer puts beside it) and signs it
 // 5. writes latest.json, with the release notes taken from the ROADMAP.md lines added since the last tag
 // 6. pushes the commit and the tag and publishes the release with the installer, the zip, their signatures and
@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const tauriDir = join(root, "src-tauri");
 const REPO = "AlexanderPatsukov/NekoRMedia";
-const keyDir = process.env.NEKORMEDIA_UPDATER_DIR || "F:\\HardCoding\\nekormedia-updater";
+const keyDir = process.env.NEKORMEDIA_UPDATER_DIR || "F:\\SelfCode\\nekormedia-updater";
 const keyFile = join(keyDir, "nekormedia.key");
 const pwFile = join(keyDir, "password.txt");
 const win = process.platform === "win32";
