@@ -712,7 +712,7 @@ export const COMPUTER: ATool[] = [
   {
     name: "ui_type",
     group: "computer",
-    description: "Types text into an element of a program's window (a box, a document) by its number from ui_tree: where the cursor is, or in place of what is there with replace true. New lines are typed as Enter. Never into password boxes, or codes, card or ID details.",
+    description: "Types text into an element of a program's window (a box, a document) by its number from ui_tree: where the cursor is, or in place of what is there with replace true. New lines in the text are typed as Shift+Enter (a new line in a chat box, a document or an editor, never sending); to send a message or confirm, press Enter afterwards with ui_key, on its own. Never into password boxes, or codes, card or ID details.",
     parameters: obj({ ref: int("the element's number from ui_tree"), text: str("what to type"), replace: bool("put it in place of what the box has") }, ["ref", "text"]),
     async run(a, ctx) {
       const id = needNum(a, "ref");

@@ -157,13 +157,17 @@ pub fn key_strokes(keys: &str) -> Result<Vec<Stroke>> {
     Ok(out)
 }
 
-/// Text as key presses: new lines are Enter, tabs are Tab, the rest typed as it is.
+/// Text as key presses: new lines are Shift+Enter, tabs are Tab, the rest typed as it is. A plain Enter sends the
+/// message in a messenger or a chat box, so a text of several lines would go out line by line (and without the
+/// person's yes to sending); Shift+Enter is a new line there, in editors and in documents. To send, Enter is pressed
+/// as a key, on its own.
 pub fn text_strokes(text: &str) -> Vec<Stroke> {
     let mut out = Vec::new();
-    for c in text.chars() {
+    // a new line at the very end would be a lone Shift+Enter after the words: left out, it means nothing typed
+    for c in text.trim_end_matches(['\r', '\n']).chars() {
         match c {
             '\r' => {}
-            '\n' => out.extend([Stroke::Vk(0x0D, true), Stroke::Vk(0x0D, false)]),
+            '\n' => out.extend([Stroke::Vk(0x10, true), Stroke::Vk(0x0D, true), Stroke::Vk(0x0D, false), Stroke::Vk(0x10, false)]),
             '\t' => out.extend([Stroke::Vk(0x09, true), Stroke::Vk(0x09, false)]),
             c => {
                 let mut b = [0u16; 2];
@@ -839,9 +843,11 @@ mod tests {
         assert!(alt_f4.contains(&Stroke::Vk(0x73, true)));
         assert_eq!(key_strokes("Enter Enter").unwrap().len(), 4);
         let t = text_strokes("Хлеб\n2");
-        assert_eq!(t.len(), 12);
+        assert_eq!(t.len(), 14);
         assert_eq!(t[0], Stroke::Unit('Х' as u16, true));
-        assert_eq!(t[8], Stroke::Vk(0x0D, true));
+        // a new line is Shift+Enter: a plain Enter would send a chat message half written
+        assert_eq!(&t[8..12], &[Stroke::Vk(0x10, true), Stroke::Vk(0x0D, true), Stroke::Vk(0x0D, false), Stroke::Vk(0x10, false)]);
+        assert_eq!(text_strokes("Привет\n\n"), text_strokes("Привет"));
         // letters outside the basic plane are two units each
         assert_eq!(text_strokes("😀").len(), 4);
     }
