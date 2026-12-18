@@ -1,6 +1,6 @@
 // Makes the key that signs NekoRMedia's updates, once, on the computer releases are made from:
 //   npm run updater:key
-// The secret key goes to F:\HardCoding\nekormedia-updater\nekormedia.key (another folder: NEKORMEDIA_UPDATER_DIR),
+// The secret key goes to F:\SelfCode\nekormedia-updater\nekormedia.key (another folder: NEKORMEDIA_UPDATER_DIR),
 // never into the repository. Its public half goes into src-tauri/tauri.conf.json (plugins.updater.pubkey), which is
 // what every built copy checks downloads against. Tauri's own signer asks for the key's password (Enter: none).
 // With a key already there it only copies the public key into tauri.conf.json again: a key is never replaced,
@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const dir = process.env.NEKORMEDIA_UPDATER_DIR || "F:\\HardCoding\\nekormedia-updater";
+const dir = process.env.NEKORMEDIA_UPDATER_DIR || "F:\\SelfCode\\nekormedia-updater";
 const key = join(dir, "nekormedia.key");
 const conf = join(root, "src-tauri", "tauri.conf.json");
 

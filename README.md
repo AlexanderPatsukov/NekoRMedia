@@ -89,7 +89,7 @@ An installed copy and a portable folder update themselves from this repository's
 npm run updater:key
 ```
 
-It writes the secret key to `F:\HardCoding\nekormedia-updater\nekormedia.key` (another folder: `NEKORMEDIA_UPDATER_DIR`), asks for its password (Enter: none), and puts the public key into `tauri.conf.json`, which then needs a commit. The secret key and its password never go into the repository. Keep that folder backed up: **without `nekormedia.key` no new version can reach installed copies**, and a new key would need everyone to install by hand once. To release without typing the password, put it in `password.txt` in the same folder. Until the public key is in `tauri.conf.json`, builds say in Settings that they cannot update themselves.
+It writes the secret key to `F:\SelfCode\nekormedia-updater\nekormedia.key` (another folder: `NEKORMEDIA_UPDATER_DIR`), asks for its password (Enter: none), and puts the public key into `tauri.conf.json`, which then needs a commit. The secret key and its password never go into the repository. Keep that folder backed up: **without `nekormedia.key` no new version can reach installed copies**, and a new key would need everyone to install by hand once. To release without typing the password, put it in `password.txt` in the same folder. Until the public key is in `tauri.conf.json`, builds say in Settings that they cannot update themselves.
 
 **A release:**
 
