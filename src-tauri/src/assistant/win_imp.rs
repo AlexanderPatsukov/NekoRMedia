@@ -637,6 +637,34 @@ pub fn cursor() -> (i32, i32) {
 
 /// The program an instant command goes to: the window in front, or, when that is this app (the person typed or spoke
 /// here), the next one down that is not minimized.
+/// The monitors (left, top, right, bottom), as Windows lists them, and which one has the program in front.
+pub fn monitors() -> (Vec<(i32, i32, i32, i32)>, Option<usize>) {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let list = &mut *(data.0 as *mut Vec<(i32, i32, i32, i32)>);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut info).as_bool() {
+            let r = info.rcMonitor;
+            list.push((r.left, r.top, r.right, r.bottom));
+        }
+        BOOL(1)
+    }
+    let mut list: Vec<(i32, i32, i32, i32)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut list as *mut _ as isize));
+    }
+    let front = front_facts().ok().and_then(|f| f["id"].as_i64()).and_then(|id| unsafe {
+        let m = MonitorFromWindow(HWND(id as isize as *mut _), MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(m, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcMonitor;
+        list.iter().position(|x| *x == (r.left, r.top, r.right, r.bottom))
+    });
+    (list, front)
+}
+
 pub fn front_facts() -> Result<Value> {
     let fg = unsafe { GetForegroundWindow() };
     if !fg.0.is_null() && pid_of(fg) != std::process::id() {

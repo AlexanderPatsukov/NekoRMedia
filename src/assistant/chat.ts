@@ -268,7 +268,7 @@ function systemPrompt(auto = false): ApiMsg {
   // Skydive's notes on the screen: last, so the start of the request stays the same for the server's cache
   if (p.skydive && p.skyNotes && p.groups.computer)
     lines.push(
-      "Notes on the screen (screen_note): when the person asks to show, find, label, mark or explain what is on the screen (\"покажи\", \"где\", \"подпиши\", \"отметь\", \"объясни, что тут\"), answer with notes on the screen over the place itself, and keep the answer in the talk to a line. After you find what they looked for (an error in a line, a setting), put a box around it. Do not clutter the screen: about 12 notes at most, and take the old ones away (screen_note_clear) before a new set.",
+      "Notes on the screen (screen_note): when the person asks to show, find, label, mark or explain what is on the screen (\"покажи\", \"где\", \"подпиши\", \"отметь\", \"объясни, что тут\"), answer with notes on the screen over the place itself, and keep the answer in the talk to a line. Put them on a fresh picture: take screen_shot right before (things move), and for small things (a face in a preview, a small button) look closer with screen_shot region first and give the note on that closer picture. To check them, or when the person wants a picture of them, screen_shot with notes: true (and save); never draw boxes on pictures yourself with scripts. After you find what they looked for (an error in a line, a setting), put a box around it. Do not clutter the screen: about 12 notes at most, and take the old ones away (screen_note_clear) before a new set.",
     );
   return { role: "system", content: lines.join("\n") };
 }
@@ -753,7 +753,11 @@ async function work(c: Chat, origin: Origin, spoken: boolean, auto = false) {
   const sky = p.skydive;
   let unEsc = () => {};
   if (sky) {
-    const grid = gridFor(p.grid, await modelFor("chat").catch(() => ""));
+    // the model's name may not come (a busy server answers the list late): the talk keeps the way it pointed before,
+    // or its points would change meaning in the middle of the talk
+    const model = await modelFor("chat").catch(() => null);
+    const grid = p.grid !== "auto" || model !== null ? gridFor(p.grid, model ?? "") : (c.grid ?? false);
+    c.grid = grid;
     setSkydive({ grid, quiet: true });
     if (grid) schema = gridSchema(schema);
     await invoke("assistant_hands", { on: true }).catch((e) => log("warn", "assistant", `the keyboard watch: ${e}`));
