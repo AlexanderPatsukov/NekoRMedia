@@ -15,6 +15,7 @@ import { rasterRatio, renderText } from "./text";
 import { dialog, field, h, icon, iconButton, select, shortDuration, toast } from "./ui";
 import { mcpDialog } from "./mcp";
 import { logDialog } from "./logview";
+import { updatesSettings } from "./update";
 
 export let status: AppStatus | null = null;
 export async function loadStatus() {
@@ -167,6 +168,7 @@ export function settingsDialog() {
     h("p", { class: "keys-note", style: "margin:0" }, t("auto.explain")),
     field(t("mcp.setting"), h("div", { class: "form-row" }, h("button", { class: "btn btn-sm mcp-own", onclick: () => void mcpDialog() }, icon("sparkle", 13), t("mcp.open")))),
     field(t("log.title"), h("div", { class: "form-row" }, h("button", { class: "btn btn-sm", onclick: () => logDialog() }, t("log.open")))),
+    ...updatesSettings(),
   );
   const d = dialog(t("settings.title"), body, [h("button", { class: "btn primary", onclick: () => d.close() }, t("dlg.close"))]);
 }
@@ -306,6 +308,8 @@ const PRESETS: Preset[] = [
 ];
 
 let exporting = false;
+/** an export from the export window runs (an update waits for it, src/update.ts) */
+export const exportBusy = () => exporting;
 
 export async function exportDialog() {
   const p = S.project;

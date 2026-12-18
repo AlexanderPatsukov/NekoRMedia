@@ -273,6 +273,18 @@ button.tl-crumb:hover { color: var(--text); background: var(--blue-dim); }
 .toast.error { border-color: #7a3431; color: #f0c2bf; }
 .toast-act { margin-left: 4px; background: none; border: 1px solid var(--blue); color: var(--blue-hi); border-radius: var(--r); padding: 2px 8px; cursor: default; }
 .toast-act:hover { background: var(--blue); color: #fff; }
+/* the update notice (src/update.ts): stays in the corner above the toasts until answered */
+.upd-card { position: fixed; right: 16px; bottom: 16px; z-index: 999; width: 320px; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: #2f2f2f; border: 1px solid #474747; border-radius: 4px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
+body.upd-on .toasts { bottom: 150px; }
+.upd-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.upd-title svg { color: var(--blue-hi); flex: none; }
+.upd-row { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.upd-meta { margin-right: auto; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.upd-skip { align-self: flex-start; background: none; border: 0; padding: 0; color: var(--text-2); font: inherit; text-decoration: underline; cursor: default; }
+.upd-skip:hover { color: var(--text); }
+.upd-line { color: var(--text-2); }
+.upd-notes { white-space: pre-wrap; max-height: 50vh; overflow: auto; line-height: 1.5; }
+.upd-busy ul { margin: 6px 0 10px; padding-left: 20px; }
 .dlg { padding: 0; min-width: 440px; max-width: min(640px, 92vw); background: var(--panel); color: var(--text); border: 1px solid #444; border-radius: 6px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6); }
 .dlg::backdrop { background: rgba(0, 0, 0, 0.5); }
 .dlg header { display: flex; align-items: center; justify-content: space-between; padding: 10px 10px 10px 16px; border-bottom: 1px solid var(--line); }
