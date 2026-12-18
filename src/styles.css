@@ -1553,7 +1553,7 @@ html.nv-hole body::before {
 .gb-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .gb-top { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .gb-modes { display: flex; gap: 2px; flex-wrap: wrap; }
-.gb-mode { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; background: none; border: 1px solid transparent; border-radius: var(--r); color: var(--text-2); cursor: default; }
+.gb-mode { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 14px; background: none; border: 1px solid transparent; border-radius: var(--r); color: var(--text-2); cursor: default; }
 .gb-mode:hover { background: var(--hover); color: var(--text); }
 .gb-mode.on { background: var(--blue-dim); border-color: rgba(45, 140, 235, 0.45); color: var(--text); }
 .gb-mode.on .ic { color: var(--blue); }
@@ -2402,7 +2402,7 @@ button.gb-check { padding: 0; cursor: default; }
 .gb.yt .btn, .gb.yt .inp, .gb.yt .sel { border-radius: 18px; }
 .gb.yt .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
 .gb.yt .gb-top { gap: 10px; padding: 12px 18px; border-bottom: 0; background: var(--app); }
-.gb.yt .gb-mode { height: 32px; padding: 0 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.1); color: var(--text); font-weight: 500; }
+.gb.yt .gb-mode { height: 36px; padding: 0 16px; border-radius: 8px; background: rgba(255, 255, 255, 0.1); color: var(--text); font-weight: 500; }
 .gb.yt .gb-mode:hover { background: rgba(255, 255, 255, 0.2); }
 .gb.yt .gb-mode.on { background: #f1f1f1; border-color: transparent; color: #0f0f0f; }
 .gb.yt .gb-mode.on .ic { color: #0f0f0f; }
