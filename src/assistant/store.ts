@@ -41,6 +41,8 @@ export interface Chat {
   summary?: string;
   /** the title is no longer the first message's words: the quick model named the talk, or the person did */
   named?: boolean;
+  /** Skydive: the model points on the 0–1000 grid in this talk (kept while its name cannot be had) */
+  grid?: boolean;
 }
 export interface ChatInfo {
   id: string;

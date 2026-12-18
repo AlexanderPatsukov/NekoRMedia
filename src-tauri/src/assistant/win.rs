@@ -371,9 +371,30 @@ pub async fn assistant_app_open(name: String) -> Result<Value> {
 
 /// A picture of the whole screen or of one window, at most `max` pixels on its longer side.
 #[tauri::command]
-pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>, save: Option<String>) -> Result<Value> {
+pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>, save: Option<String>, monitor: Option<String>, region: Option<Vec<f64>>, notes: Option<bool>) -> Result<Value> {
     off(move || {
-        let (bgra, w, h, left, top) = super::overlay::unseen(window.is_none(), || imp::grab(window))?;
+        let (mons, front) = imp::monitors();
+        // a part of the screen (left, top, right, bottom): a region of the last picture (to look closer), or a monitor
+        let part = if window.is_some() {
+            None
+        } else if let Some(r) = region.as_ref() {
+            Some(region_on_screen(last_shot()?, r)?)
+        } else {
+            match monitor.as_deref().map(str::trim) {
+                None | Some("") | Some("all") => None,
+                Some("front") => front.and_then(|i| mons.get(i).copied()),
+                Some(n) => {
+                    let i: usize = n.parse().map_err(|_| "monitor: all, front, or a monitor's number from 1".to_string())?;
+                    Some(*mons.get(i.wrapping_sub(1)).ok_or_else(|| format!("there is no monitor {i}: there are {}", mons.len()))?)
+                }
+            }
+        };
+        let grab = || imp::grab(window);
+        let (bgra, w, h, left, top) = if notes == Some(true) && window.is_none() { super::overlay::seen(grab)? } else { super::overlay::unseen(window.is_none(), grab)? };
+        let (bgra, w, h, left, top) = match part {
+            Some(p) => crop(&bgra, w, h, left, top, p)?,
+            None => (bgra, w, h, left, top),
+        };
         let (w2, h2, scale) = fit(w, h, max.unwrap_or(1600).clamp(400, 2400));
         let rgba = if scale < 1.0 {
             shrink_bgra(&bgra, w, h, w2, h2)
@@ -408,9 +429,46 @@ pub async fn assistant_screen_shot(window: Option<i64>, max: Option<u32>, save: 
         let shot = Shot { left, top, scale };
         *LAST_SHOT.lock().map_err(|e| e.to_string())? = Some(shot);
         use base64::Engine;
-        Ok(json!({ "png": base64::engine::general_purpose::STANDARD.encode(&png_bytes), "width": w2, "height": h2, "screen": { "left": left, "top": top, "width": w, "height": h } }))
+        let monitors: Vec<Value> = mons
+            .iter()
+            .enumerate()
+            .map(|(i, m)| json!({ "n": i + 1, "left": m.0, "top": m.1, "width": m.2 - m.0, "height": m.3 - m.1, "front": front == Some(i) }))
+            .collect();
+        Ok(json!({ "png": base64::engine::general_purpose::STANDARD.encode(&png_bytes), "width": w2, "height": h2, "screen": { "left": left, "top": top, "width": w, "height": h }, "monitors": monitors }))
     })
     .await
+}
+
+/// A region of the last picture (x, y, x2, y2 in its pixels) on the screen.
+fn region_on_screen(shot: Shot, r: &[f64]) -> Result<(i32, i32, i32, i32)> {
+    if r.len() != 4 || r.iter().any(|v| !v.is_finite()) {
+        return Err("region: four numbers, x, y, x2, y2 on the last picture".into());
+    }
+    let (l, t) = to_screen(shot, r[0].min(r[2]), r[1].min(r[3]));
+    let (rr, b) = to_screen(shot, r[0].max(r[2]), r[1].max(r[3]));
+    if rr - l < 16 || b - t < 16 {
+        return Err("region: too small; give a box around the place, with some room".into());
+    }
+    Ok((l, t, rr, b))
+}
+
+/// The part (left, top, right, bottom on the screen) of a picture taken at left, top.
+fn crop(bgra: &[u8], w: u32, h: u32, left: i32, top: i32, p: (i32, i32, i32, i32)) -> Result<(Vec<u8>, u32, u32, i32, i32)> {
+    let l = p.0.max(left);
+    let t = p.1.max(top);
+    let r = p.2.min(left + w as i32);
+    let b = p.3.min(top + h as i32);
+    if r - l < 8 || b - t < 8 {
+        return Err("that part is off the screen".into());
+    }
+    let (cw, ch) = ((r - l) as usize, (b - t) as usize);
+    let (x0, y0) = ((l - left) as usize, (t - top) as usize);
+    let mut out = Vec::with_capacity(cw * ch * 4);
+    for y in y0..y0 + ch {
+        let row = (y * w as usize + x0) * 4;
+        out.extend_from_slice(&bgra[row..row + cw * 4]);
+    }
+    Ok((out, cw as u32, ch as u32, l, t))
 }
 
 /// The elements of a window, numbered; the numbers are used by ui_act until the next read.
@@ -682,6 +740,9 @@ pub(super) mod imp {
     pub fn cursor() -> (i32, i32) {
         (0, 0)
     }
+    pub fn monitors() -> (Vec<(i32, i32, i32, i32)>, Option<usize>) {
+        (Vec::new(), None)
+    }
     pub fn front_facts() -> Result<Value> {
         Err(NO.into())
     }
@@ -736,6 +797,37 @@ pub(super) mod imp;
 
 #[cfg(test)]
 mod tests {
+    /// On a real desktop: the monitors are listed and one of them is cut from the whole screen's picture.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn live_one_monitor_is_cut_from_the_screen() {
+        let (mons, front) = super::imp::monitors();
+        assert!(!mons.is_empty());
+        let (px, w, h, l, t) = super::imp::grab(None).unwrap();
+        let m = mons[front.unwrap_or(0)];
+        let (out, cw, ch, cl, ct) = super::crop(&px, w, h, l, t, m).unwrap();
+        assert_eq!((cw as i32, ch as i32, cl, ct), (m.2 - m.0, m.3 - m.1, m.0, m.1));
+        assert_eq!(out.len(), (cw * ch * 4) as usize);
+        println!("screen {w}x{h} at {l},{t}; monitors {mons:?}; front {front:?}");
+    }
+
+    #[test]
+    fn a_region_of_the_picture_is_cut_from_the_screen() {
+        // a 4480-wide screen in a 1600-wide picture: 2.8 screen pixels to one of the picture
+        let shot = Shot { left: -1920, top: 0, scale: 1600.0 / 4480.0 };
+        let r = super::region_on_screen(shot, &[1000.0, 100.0, 800.0, 300.0]).unwrap();
+        assert_eq!(r, (-1920 + 2240, 280, -1920 + 2800, 840));
+        assert!(super::region_on_screen(shot, &[10.0, 10.0, 12.0, 12.0]).is_err());
+        // a 4x3 picture at 10, 20: its 2x2 middle-right
+        let px: Vec<u8> = (0..12u8).flat_map(|i| [i, 0, 0, 255]).collect();
+        assert!(super::crop(&px, 4, 3, 10, 20, (12, 21, 14, 23)).is_err());
+        let big: Vec<u8> = (0..(40 * 30)).flat_map(|i| [(i % 256) as u8, 0, 0, 255]).collect();
+        let (out, w, h, l, t) = super::crop(&big, 40, 30, 10, 20, (20, 25, 60, 40)).unwrap();
+        assert_eq!((w, h, l, t), (30, 15, 20, 25));
+        assert_eq!(out[0], ((5 * 40 + 10) % 256) as u8);
+    }
+
     use super::*;
 
     #[test]

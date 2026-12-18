@@ -849,6 +849,28 @@ pub fn unseen<T>(whole_screen: bool, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// A picture of the screen with the layer in it (the Assistant checks its notes, or shows them to the person): the
+/// shown windows are let into pictures for that moment.
+pub fn seen<T>(f: impl FnOnce() -> T) -> T {
+    if SEEN_IN_PICTURES.load(Relaxed) {
+        return f();
+    }
+    let shown: Vec<isize> = st().as_ref().map(|s| s.wins.iter().filter(|w| w.shown).map(|w| w.hwnd).collect()).unwrap_or_default();
+    if shown.is_empty() {
+        return f();
+    }
+    for &h in &shown {
+        sys::in_pictures(h, true);
+    }
+    // a frame for the screen to be drawn with them
+    std::thread::sleep(Duration::from_millis(100));
+    let r = f();
+    for &h in &shown {
+        sys::in_pictures(h, false);
+    }
+    r
+}
+
 fn screen_area(r: (i32, i32, i32, i32)) -> Area {
     Area::new(r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64)
 }
@@ -1143,6 +1165,16 @@ mod sys {
         }
     }
 
+    /// In pictures of the screen, or left out of them (as it is made).
+    pub fn in_pictures(hw: isize, on: bool) {
+        if hw == 0 {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowDisplayAffinity(h(hw), if on { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
+        }
+    }
+
     /// Windows' "Show animations" is off: nothing flies or fades.
     pub fn reduce_motion() -> bool {
         let mut on = BOOL(1);
@@ -1160,6 +1192,7 @@ mod sys {
     pub fn place(_: isize, _: &Mon) {}
     pub fn show(_: isize) {}
     pub fn hide(_: isize) {}
+    pub fn in_pictures(_: isize, _: bool) {}
     pub fn reduce_motion() -> bool {
         false
     }
