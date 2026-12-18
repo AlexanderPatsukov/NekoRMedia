@@ -7,8 +7,8 @@ import { buildMotion, keyMotion, motionActive, showMotion } from "./motion/shell
 import { buildVtuber, showVtuber, vtuberActive, vtuberDrop, vtuberKey } from "./vtuber/panel";
 import { buildMusic, musicActive, musicDrop, musicKey, showMusic } from "./music/panel";
 import { buildGrab, grabActive, grabDrop, showGrab } from "./grab/panel";
-import { browserActive, browserConfirmClose, browserDrop, browserKey, buildBrowser, showBrowser } from "./browser/panel";
-import { buildConvert, convertActive, convertConfirmClose, convertDrop, convertPaste, showConvert } from "./convert/panel";
+import { browserActive, browserBusy, browserConfirmClose, browserDrop, browserKey, buildBrowser, showBrowser } from "./browser/panel";
+import { buildConvert, convertActive, convertBusy, convertConfirmClose, convertDrop, convertPaste, showConvert } from "./convert/panel";
 import { buildVoice, showVoice, voiceActive } from "./voice/panel";
 import { assistantActive, buildAssistant, showAssistant } from "./assistant/panel";
 import { startAssistantWidget } from "./assistant/widget";
@@ -30,7 +30,7 @@ import { api, isTauri } from "./backend";
 import { buildBin } from "./bin";
 import { copyClips, paste, placeSequential } from "./clipboard";
 import { editFileOutside, savePicture } from "./extedit";
-import { exportDialog, loadStatus, sequenceDialog, settingsDialog, shortcutsDialog, status, applySequence } from "./dialogs";
+import { exportBusy, exportDialog, loadStatus, sequenceDialog, settingsDialog, shortcutsDialog, status, applySequence } from "./dialogs";
 import { deleteSelectedKeys, deleteSelectedTransition, buildEffects, setSelectedInterp } from "./effects";
 import { deleteClips, editPoints, rippleDelete, rippleTrimEnd, rippleTrimStart, splitLinked } from "./edits";
 import { getLang, t, type I18nKey } from "./i18n";
@@ -47,7 +47,9 @@ import { buildMonitor, markIn, markOut, monitorRect, step } from "./monitor";
 import { pause, play, rebaseClock, shuttle, startLoop, togglePlay } from "./player";
 import { clearRecent, openRecent, projectFiles, recentProjects, refreshProjectFiles, autosaveNow, autosaveOpts, autosaveState, newProjDialog, openProj, restoreSession, saveProj, saveProjTemplate, shortsVersion, startAutosave, confirmDiscard, versionsDialog } from "./project";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { queueDialog, queueSize } from "./exportqueue";
+import { queueDialog, queueRunning, queueSize } from "./exportqueue";
+import { rec } from "./recstate";
+import { setUpdateHost, startUpdates } from "./update";
 import { relinkDialog } from "./relink";
 import { parityCheck } from "./parity";
 import { logDialog } from "./logview";
@@ -988,20 +990,22 @@ buildTimeline(pTl.body);
 startLoop();
 installColorInputs();
 // AI apps (MCP, src/mcp): what they need from the shell
+/** a program's work not yet saved */
+const unsavedIn = (id: string) =>
+  id === "video" ? S.dirty
+  : id === "paint" ? built.has("paint") && paintDirty()
+  : id === "model3d" ? built.has("model3d") && dirty3D()
+  : id === "docs" ? built.has("docs") && docsDirty()
+  : id === "sheets" ? built.has("sheets") && sheetsDirty()
+  : id === "slides" ? built.has("slides") && slidesDirty()
+  : false;
 setMcpHost({
   apps: () =>
     APPS.map((x) => ({
       id: x.id,
       name: t(x.key),
       open: openApps.includes(x.id),
-      unsaved:
-        x.id === "video" ? S.dirty
-        : x.id === "paint" ? built.has("paint") && paintDirty()
-        : x.id === "model3d" ? built.has("model3d") && dirty3D()
-        : x.id === "docs" ? built.has("docs") && docsDirty()
-        : x.id === "sheets" ? built.has("sheets") && sheetsDirty()
-        : x.id === "slides" ? built.has("slides") && slidesDirty()
-        : false,
+      unsaved: unsavedIn(x.id),
     })),
   current: () => ({ app: appOf(activeWs) ?? "home", tab: activeWs }),
   show(id, tab) {
@@ -1082,11 +1086,41 @@ emit("project", "selection", "time", "status", "media", "tool");
     if (built.has("convert") && !(await convertConfirmClose())) return;
     if (built.has("browser") && !(await browserConfirmClose())) return;
     closing = true;
-    const work = Promise.all([S.dirty ? autosaveNow() : true, built.has("paint") ? paintAutosave() : true, autosave3D()]);
-    await Promise.race([work, new Promise((r) => setTimeout(r, 4000))]).catch(() => {});
+    await saveForQuit();
     await getCurrentWindow().destroy();
   });
+  // updates (src/update.ts): what a restart would cut, and the same saving as closing the window
+  setUpdateHost({
+    busy: () => {
+      const out: string[] = [];
+      if (exportBusy() || queueRunning()) out.push(t("upd.busy.export"));
+      const cv = built.has("convert") ? convertBusy() : 0;
+      if (cv) out.push(t("upd.busy.convert", { n: cv }));
+      if (rec.recording) out.push(t("upd.busy.record"));
+      if (rec.streaming) out.push(t("upd.busy.stream"));
+      if (asst.busy()) out.push(t("upd.busy.assistant"));
+      const dl = built.has("browser") ? browserBusy() : 0;
+      if (dl) out.push(t("upd.busy.download", { n: dl }));
+      const unsaved = APPS.filter((x) => unsavedIn(x.id)).map((x) => t(x.key));
+      if (unsaved.length) out.push(t("upd.busy.unsaved", { list: unsaved.join(", ") }));
+      return out;
+    },
+    prepare: async () => {
+      if (built.has("docs") && !(await docsConfirmClose())) return false;
+      if (built.has("sheets") && !(await sheetsConfirmClose())) return false;
+      if (built.has("slides") && !(await slidesConfirmClose())) return false;
+      await saveForQuit();
+      return true;
+    },
+  });
+  void startUpdates();
 })();
+
+/** What closing the window saves (at most a few seconds), so the last minute of work is never lost. */
+async function saveForQuit() {
+  const work = Promise.all([S.dirty ? autosaveNow() : true, built.has("paint") ? paintAutosave() : true, autosave3D()]);
+  await Promise.race([work, new Promise((r) => setTimeout(r, 4000))]).catch(() => {});
+}
 
 // keep references used only for side effects
 void confirmDiscard;

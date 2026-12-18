@@ -79,6 +79,26 @@ ffmpeg and ffprobe are over 90% of it: the "full" static build of ffmpeg 7.1 car
 
 Any of these means downloading a different ffmpeg build into `src-tauri/binaries/` and updating its licence text and the table under Third-party licences.
 
+## Updates and releases
+
+An installed copy and a portable folder update themselves from this repository's GitHub Releases (Settings → Updates; `src/update.ts`, `src-tauri/src/update.rs`). They read `latest.json` of the newest release, at start (after 20 s) and every 6 hours, and download only files of `https://github.com/AlexanderPatsukov/NekoRMedia/releases/download/…`, each checked against the signing key's public half in `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`). The installed copy runs the new installer; the portable folder replaces only its own program files (`NekoRMedia.exe`, `ffmpeg.exe`, `ffprobe.exe`, `nv-raw.exe`, the three DLLs and the licence texts) and never touches the data beside them (`assistant\`, `browser\`, `Projects\`, …). A dev build never checks.
+
+**The signing key.** Make it once, on the computer releases are built on:
+
+```powershell
+npm run updater:key
+```
+
+It writes the secret key to `F:\HardCoding\nekormedia-updater\nekormedia.key` (another folder: `NEKORMEDIA_UPDATER_DIR`), asks for its password (Enter: none), and puts the public key into `tauri.conf.json`, which then needs a commit. The secret key and its password never go into the repository. Keep that folder backed up: **without `nekormedia.key` no new version can reach installed copies**, and a new key would need everyone to install by hand once. To release without typing the password, put it in `password.txt` in the same folder. Until the public key is in `tauri.conf.json`, builds say in Settings that they cannot update themselves.
+
+**A release:**
+
+```powershell
+npm run release -- patch          # or minor, major, 1.2.3; --prerelease, --draft to try it out
+```
+
+From `main`, clean and equal to `origin/main`: sets the version in `package.json`, `Cargo.toml`, `tauri.conf.json` and `Cargo.lock`, commits "Release vX.Y.Z" and tags it, builds the signed installer, makes and signs `NekoRMedia_X.Y.Z_x64-portable.zip`, writes `latest.json` (its notes are the ROADMAP.md rows added since the last tag), pushes, and publishes the release with all five files. It needs `gh` signed in. When a step fails it says which and takes back the draft release, the tag and the commit it made. A prerelease is not what installed copies see as the newest; to check one, start the app with `NEKORMEDIA_UPDATE_TAG=vX.Y.Z` set, and it reads that release's `latest.json` instead.
+
 ## Third-party licences
 
 What matters before the app is **distributed** (an installer given or sold to others). Nothing here applies while it is only built and used yourself. This is a summary, not legal advice.
@@ -98,6 +118,7 @@ What matters before the app is **distributed** (an installer given or sold to ot
 | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (its ready-made `whisper-server`, the Assistant's voice input) | MIT | Not shipped: downloaded from its GitHub release into `assistant\engine\` beside the program when the person asks, in the Assistant's settings | Keep its licence text |
 | Whisper models (GGML files from Hugging Face `ggerganov/whisper.cpp`, OpenAI's weights) | MIT | Downloaded by the user from the Assistant's settings into `assistant\models\` beside the app; not shipped | Nothing while they are not shipped |
 | [windows-sys](https://github.com/microsoft/windows-rs) (DPAPI for stream keys) | MIT or Apache-2.0 | Compiled into the app | Keep its licence text |
+| [tauri-plugin-updater](https://github.com/tauri-apps/plugins-workspace) 2.14 and [minisign-verify](https://github.com/jedisct1/rust-minisign-verify) (updates and their signatures), with rustls and ring for the downloads | MIT or Apache-2.0 (minisign-verify: MIT; ring: Apache-2.0 and ISC) | Compiled into the app | Keep their licence texts |
 | Inter (`@fontsource-variable/inter`) | OFL-1.1 | Bundled font | Keep its licence text; the font may not be sold on its own |
 | Dela Gothic One (`@fontsource/dela-gothic-one`, the Player's Anime look; its vertical text uses a small subset of it, `src/music/art/tategaki.woff`) | OFL-1.1 | Bundled font | Keep its licence text; the font may not be sold on its own |
 

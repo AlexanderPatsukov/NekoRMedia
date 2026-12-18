@@ -44,6 +44,14 @@ adblock = { version = "0.13", default-features = false, features = ["embedded-do
 sha2 = "0.10"
 # the Calendar's dates in the computer's own time zone (already in the build through serde_with)
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# updates from GitHub Releases: the installer through the plugin, the portable folder by hand (see src/update.rs);
+# zip and reqwest are already in the build through the plugin, named here to unpack the portable zip and to
+# keep the download's redirects on GitHub
+tauri-plugin-updater = "2.14.1"
+minisign-verify = "0.3.2"
+semver = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+reqwest = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["directml"] }

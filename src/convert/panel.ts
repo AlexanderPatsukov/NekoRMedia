@@ -30,6 +30,11 @@ const thumbs = new Map<string, string>();
 
 export const convertActive = () => shown;
 /** Closing the window while files are converting: asks first; the unfinished files are deleted (convert.rs). */
+/** conversions running or waiting (an update waits for them, src/update.ts) */
+export function convertBusy(): number {
+  return J.rows().filter((r) => r.state === "running" || r.state === "waiting").length;
+}
+
 export function convertConfirmClose(): Promise<boolean> {
   const n = J.rows().filter((r) => r.state === "running" || r.state === "waiting").length;
   if (!n) return Promise.resolve(true);

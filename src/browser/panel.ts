@@ -994,6 +994,9 @@ function clearDownloads() {
 }
 
 /** Closing the window while files are downloading: asks first; the unfinished files are deleted (browser/win.rs). */
+/** downloads running or paused (an update waits for them, src/update.ts) */
+export const browserBusy = () => running().length;
+
 export function browserConfirmClose(): Promise<boolean> {
   const n = running().length;
   if (!n) return Promise.resolve(true);

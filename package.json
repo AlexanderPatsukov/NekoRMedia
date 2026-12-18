@@ -12,7 +12,9 @@
     "test:instant": "node scripts/test-instant.mjs",
     "bench": "node scripts/bench.mjs",
     "app:dev": "node scripts/build-raw.mjs && tauri dev",
-    "app:build": "node scripts/build-raw.mjs release && tauri build --config src-tauri/tauri.bundle.json"
+    "app:build": "node scripts/build-raw.mjs release && tauri build --config src-tauri/tauri.bundle.json",
+    "release": "node scripts/release.mjs",
+    "updater:key": "node scripts/updater-key.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "0.21.0",

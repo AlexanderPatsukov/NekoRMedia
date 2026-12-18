@@ -33,6 +33,7 @@ mod raw;
 mod vdec;
 #[cfg(windows)]
 mod vshare;
+mod update;
 
 use serde::Serialize;
 use std::path::PathBuf;
@@ -947,8 +948,26 @@ pub fn mcp_stdio() -> i32 {
     mcp::stdio_bridge()
 }
 
+/// What the app stops and saves on its way out: on a normal exit, and before an update restarts it (update.rs).
+pub(crate) fn shutdown(app: &AppHandle) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // downloads (curl, yt-dlp), conversions (ffmpeg) and the live voice do not outlive the app
+    browser::shutdown();
+    browser::data::save_history(app);
+    grab::cancel_all();
+    convert::cancel_all();
+    voice_live::halt();
+    assistant::whisper::halt();
+    llm::cancel_all();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // a copy started by a portable update: waits for the old one, removes its `.old` files (see update.rs)
+    update::startup();
     // the copy Windows started elevated to set up the music-to-microphone effect: does only that
     if let Some(code) = micfx::elevated() {
         std::process::exit(code);
@@ -958,11 +977,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        // updates from GitHub Releases: the page asks through update.rs, not through the plugin's own commands
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .setup(|app| {
             if let Ok(d) = app.path().app_local_data_dir() {
                 applog::init(&d.join("logs"));
             }
+            update::setup(app.handle());
             #[cfg(windows)]
             if let Some(w) = app.get_webview_window("main") {
                 page_clear(&w);
@@ -1234,7 +1256,12 @@ pub fn run() {
             calendar::ics::calendar_sub_refresh,
             calendar::store::calendar_backups,
             calendar::store::calendar_backup_restore,
-            calendar::tray::calendar_autostart
+            calendar::tray::calendar_autostart,
+            update::update_info,
+            update::update_check,
+            update::update_download,
+            update::update_cancel,
+            update::update_install
         ])
         .build(tauri::generate_context!())
         .expect("error while running NekoVideo")
@@ -1253,20 +1280,11 @@ pub fn run() {
                     }
                 }
             }
-            // downloads (curl, yt-dlp), conversions (ffmpeg) and the live voice do not outlive the app
             // WebView2 places a page's own pop-ups (a select's list) from where it last knew the window to be
             tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Moved(_), .. } if label == "main" => {
                 browser::parent_moved(app);
             }
-            tauri::RunEvent::Exit => {
-                browser::shutdown();
-                browser::data::save_history(app);
-                grab::cancel_all();
-                convert::cancel_all();
-                voice_live::halt();
-                assistant::whisper::halt();
-                llm::cancel_all();
-            }
+            tauri::RunEvent::Exit => shutdown(app),
             _ => {}
         });
 }
