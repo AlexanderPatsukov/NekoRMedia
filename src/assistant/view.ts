@@ -2,12 +2,14 @@
 // tools' lines that open to show what was called and what came back, the model's reasoning folded under "Thought…"),
 // a question waiting for the person's yes, and the box to write in. The Assistant's tab and the Browser's side panel
 // each make one; both show the same talk.
+import { invoke } from "../applog";
 import { api } from "../backend";
 import { aiPrefs } from "../browser/ai";
 import { t, type I18nKey } from "../i18n";
 import { h, icon, iconButton, toast } from "../ui";
 import { addViewer, asst, asstReady, onAsst, revOf, send, stop, type Origin } from "./chat";
 import { picUrl, type Entry } from "./store";
+import type { Shown } from "./tools";
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
 
@@ -95,12 +97,14 @@ function entryEl(e: Entry, last: boolean, openSettings: () => void): HTMLElement
   }
   if (e.role === "tool") {
     const running = !e.result && asst.busy();
-    return h(
+    const step = h(
       "details",
       { class: `as-tool${e.ok ? "" : " bad"}${running ? " run" : ""}` },
       h("summary", {}, running ? h("span", { class: "as-spin" }) : icon(e.ok ? "wand" : "warn", 12), h("span", {}, e.line || e.name)),
       h("div", { class: "as-tool-body" }, h("div", { class: "as-tool-k" }, e.name), h("pre", {}, pretty(e.args || "{}")), e.result ? h("pre", {}, e.result.length > 4000 ? `${e.result.slice(0, 4000)}…` : e.result) : null, e.image ? h("img", { src: picUrl(e.image), alt: "" }) : null),
     );
+    // a picture the Assistant showed the person: in sight, not folded with the step
+    return e.shown ? h("div", { class: "as-showstep" }, step, shownEl(e.shown)) : step;
   }
   const working = last && asst.busy() && !e.text && !e.error;
   const kids: (HTMLElement | null)[] = [];
@@ -118,6 +122,44 @@ function entryEl(e: Entry, last: boolean, openSettings: () => void): HTMLElement
   if (!kids.length) return null;
   const text = e.text;
   return h("div", { class: "as-msg ai" }, ...kids, text && !(last && asst.busy()) ? iconButton("copy", t("as.copy"), () => copyText(text), "as-copy") : null);
+}
+
+/** A picture the Assistant showed: in the talk at a readable size, full size on a click. */
+function shownEl(s: Shown): HTMLElement {
+  const img = h("img", { src: s.src, alt: s.caption ?? "", loading: "lazy" });
+  return h(
+    "figure",
+    { class: "as-shown", tabindex: 0, role: "button", title: s.path ?? s.caption ?? "", onclick: () => viewPicture(s), onkeydown: (e: KeyboardEvent) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), viewPicture(s)) },
+    img,
+    s.caption ? h("figcaption", {}, s.caption) : null,
+  );
+}
+
+/** The picture over the whole window; a click on the dark or Esc closes it. */
+function viewPicture(s: Shown) {
+  const back = document.activeElement as HTMLElement | null;
+  const close = () => {
+    box.remove();
+    document.removeEventListener("keydown", onKey, true);
+    back?.focus?.();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  };
+  const bar = h(
+    "div",
+    { class: "as-viewer-bar" },
+    s.caption ? h("span", {}, s.caption) : h("span"),
+    s.path ? h("button", { class: "btn btn-sm", onclick: () => void invoke("assistant_open", { target: s.path }).catch((e) => toast(String(e))) }, t("as.shown.open")) : null,
+    iconButton("x", t("as.shown.close"), close),
+  );
+  const box = h("div", { class: "as-viewer", role: "dialog", "aria-modal": "true", "aria-label": s.caption ?? "", onclick: (e: MouseEvent) => e.target === box && close() }, h("img", { src: s.src, alt: s.caption ?? "" }), bar);
+  document.body.append(box);
+  document.addEventListener("keydown", onKey, true);
+  (bar.querySelector("button:last-child") as HTMLElement | null)?.focus();
 }
 
 // ------------------------------------------------------------------ the whole talk and its box

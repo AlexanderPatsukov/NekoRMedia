@@ -5,7 +5,7 @@
 import { invoke } from "../applog";
 import { t, type I18nKey } from "../i18n";
 import type { ImageResult } from "../mcp/tools";
-import type { ATool, ToolCtx, ToolOut } from "./tools";
+import type { ATool, ShowResult, ToolCtx, ToolOut } from "./tools";
 import { asstPrefs, sendsFreely } from "./prefs";
 import { scrolled, type Instant } from "./instant";
 import { clearLayer, clearNotes, fly, putNotes, type Spot } from "./overlay";
@@ -123,6 +123,8 @@ let grid = false;
 let quiet = false;
 /** the size of the last screen_shot picture, in pixels */
 let lastPic = { w: 0, h: 0, closer: false };
+/** the last screen_shot picture itself (PNG, base64), to show it to the person (chat_show) */
+let lastPng = "";
 export function setSkydive(o: { grid: boolean; quiet: boolean }) {
   grid = o.grid;
   quiet = o.quiet;
@@ -538,7 +540,7 @@ export const COMPUTER: ATool[] = [
     name: "screen_shot",
     group: "computer",
     description:
-      "A picture of the screen, of one monitor, of one window (window), or a closer look at a part of the last picture (region), to see it. Points for mouse_click, mouse_drag, scroll and screen_note are given on the last such picture. To point at something small (a face in a video's preview, a small button, a line of text), look closer first: region around it gives that part in full detail, and the points then go on that picture. To press things in a program, ui_tree and ui_click are surer than the mouse. To show the person a picture with your notes on it, notes: true with save (never draw on pictures yourself with scripts).",
+      "A picture of the screen, of one monitor, of one window (window), or a closer look at a part of the last picture (region), to see it. Points for mouse_click, mouse_drag, scroll and screen_note are given on the last such picture. To point at something small (a face in a video's preview, a small button, a line of text), look closer first: region around it gives that part in full detail, and the points then go on that picture. To press things in a program, ui_tree and ui_click are surer than the mouse. To show the person a picture with your notes on it: notes: true, then chat_show (never draw on pictures yourself with scripts).",
     parameters: obj({
       window: int("a window's id from windows_list; leave out for the screen"),
       monitor: str("all: every monitor in one picture; front: the monitor with the program in front; or a monitor's number from 1 (the answer lists them)"),
@@ -568,6 +570,7 @@ export const COMPUTER: ATool[] = [
       type Mon = { n: number; width: number; height: number; front: boolean };
       const r = await invoke<{ png: string; width: number; height: number; screen: { left: number; top: number; width: number; height: number }; monitors?: Mon[] }>("assistant_screen_shot", { window, save, monitor, region, notes: a.notes === true });
       lastPic = { w: r.width, h: r.height, closer: !!region };
+      lastPng = r.png;
       const what = window !== undefined ? "the window" : region ? "a part of the last picture, closer" : monitor && monitor !== "all" ? `monitor ${monitor === "front" ? (r.monitors?.find((m) => m.front)?.n ?? "in front") : monitor}` : "the screen";
       const mons = (r.monitors?.length ?? 0) > 1 ? ` Monitors: ${r.monitors!.map((m) => `${m.n} (${m.width}x${m.height}${m.front ? ", the program in front is here" : ""})`).join(", ")}.` : "";
       const shrunk = r.screen.width / r.width;
@@ -821,6 +824,32 @@ export const COMPUTER: ATool[] = [
     },
     line: (a) => tt(optStr(a, "id") ? "as.line.noteClearOne" : "as.line.noteClear"),
   },
+  // ---------------------------------------------------------------- pictures in the talk
+  {
+    name: "chat_show",
+    group: "computer",
+    description:
+      "Shows a picture to the person right here in the talk, under your answer (they click it to see it full size): a picture file (path: png, jpg, webp, gif, bmp), or with no path your last screen_shot picture (with your notes in it if it was taken with notes: true). When the person asks to see a picture, a screenshot or what you marked, use this, not open: it does not send them to another program.",
+    parameters: obj({ path: pathArg("a picture file; leave out for your last screen_shot picture"), caption: str("a few words under it") }),
+    read: true,
+    async run(a) {
+      const path = optStr(a, "path");
+      const caption = optStr(a, "caption")?.trim().slice(0, 200) || undefined;
+      let src: string;
+      let file: string | undefined;
+      if (path) {
+        const r = await invoke<{ path: string; data: string }>("assistant_fs_picture", { path });
+        src = r.data;
+        file = r.path;
+      } else {
+        if (!lastPng) throw new Error("no picture yet: take screen_shot first, or give a picture file's path");
+        src = `data:image/png;base64,${lastPng}`;
+      }
+      const shown = await forTalk(src);
+      return { chatShow: { src: shown.src, caption, path: file }, text: `Shown to the person in the talk (${shown.w}x${shown.h})${file ? `: ${file}` : ": your last screen_shot picture"}. Do not open it again; say in a line what it shows if they need it.` } satisfies ShowResult;
+    },
+    line: (a) => (optStr(a, "caption") ? tt("as.line.showOf", { what: cut(String(a.caption), 40) }) : tt("as.line.show")),
+  },
   // ---------------------------------------------------------------- the rest
   {
     name: "clipboard_get",
@@ -927,3 +956,20 @@ export const COMPUTER: ATool[] = [
     },
   },
 ];
+
+/** A picture made light enough to keep in the talk: at most 1920 px across, WebP (a GIF stays as it is, it may move). */
+async function forTalk(src: string): Promise<{ src: string; w: number; h: number }> {
+  const img = new Image();
+  img.src = src;
+  await img.decode().catch(() => {
+    throw new Error("that picture could not be read");
+  });
+  const { naturalWidth: w, naturalHeight: h } = img;
+  if (src.startsWith("data:image/gif") && src.length < 4_000_000) return { src, w, h };
+  const k = Math.min(1, 1920 / Math.max(w, h));
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(w * k));
+  c.height = Math.max(1, Math.round(h * k));
+  c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+  return { src: c.toDataURL("image/webp", 0.9), w: c.width, h: c.height };
+}

@@ -41,6 +41,19 @@ export interface ToolOut {
   line: string;
   ok: boolean;
   image?: string;
+  /** a picture shown to the person in the talk (chat_show) */
+  shown?: Shown;
+}
+/** a picture in the talk for the person: a data URL, what it is, and its file when it has one */
+export interface Shown {
+  src: string;
+  caption?: string;
+  path?: string;
+}
+/** what a tool returns to show a picture in the talk */
+export interface ShowResult {
+  chatShow: Shown;
+  text: string;
 }
 
 const tt = (k: string, p?: Record<string, string | number>) => t(k as I18nKey, p);
@@ -532,6 +545,11 @@ export async function runTool(name: string, rawArgs: string, ctx: ToolCtx, offer
       const r = out as ImageResult;
       await guardAfter(name, a, true, r.text ?? "", true);
       return { text: r.text ?? "The picture is attached below.", line: line(out), ok: true, image: r.mcpImage };
+    }
+    if (out && typeof out === "object" && (out as ShowResult).chatShow) {
+      const r = out as ShowResult;
+      await guardAfter(name, a, true, r.text, false);
+      return { text: r.text, line: line(out), ok: true, shown: r.chatShow };
     }
     const s = text(out);
     await guardAfter(name, a, true, s, false);
