@@ -19,3 +19,9 @@ y.mkv
 *.log
 .env
 .env.*
+
+# the update signing key lives in F:\HardCoding\nekormedia-updater, never here
+*.key
+nekormedia-updater/
+password.txt
+latest.json
